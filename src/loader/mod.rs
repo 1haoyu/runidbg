@@ -7,6 +7,8 @@ pub mod trampoline;
 
 #[cfg(feature = "apk")]
 pub use apk::ApkPackage;
+#[cfg(feature = "apk")]
+pub use dex::extract_dex_entries_from_apk_bytes;
 pub use dex::{DexClassInfo, DexFieldInfo, DexIndex, DexMethodInfo, DexValue};
 pub use elf::{ElfLoader, LoadedModule};
 pub use linker::DynamicLinker;

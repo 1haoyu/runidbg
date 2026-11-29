@@ -289,6 +289,34 @@
         writeCString(addr, str) {
           return __native.memWriteCString(emuId, toAddr(addr), String(str));
         },
+        readU8(addr) {
+          return __native.memReadU8(emuId, addr);
+        },
+        writeU8(addr, val) {
+          let v;
+          if (typeof val === "bigint") {
+            v = Number(BigInt.asUintN(8, val));
+          } else if (typeof val === "number" && Number.isSafeInteger(val)) {
+            v = val & 0xff;
+          } else {
+            throw new TypeError("mem.writeU8 expects a safe integer number or bigint");
+          }
+          __native.memWriteU8(emuId, addr, v);
+        },
+        readU16(addr) {
+          return __native.memReadU16(emuId, addr);
+        },
+        writeU16(addr, val) {
+          let v;
+          if (typeof val === "bigint") {
+            v = Number(BigInt.asUintN(16, val));
+          } else if (typeof val === "number" && Number.isSafeInteger(val)) {
+            v = val & 0xffff;
+          } else {
+            throw new TypeError("mem.writeU16 expects a safe integer number or bigint");
+          }
+          __native.memWriteU16(emuId, addr, v);
+        },
         readU32(addr) {
           return __native.memReadU32(emuId, toAddr(addr));
         },
@@ -890,6 +918,12 @@
           deviceProfile() {
             return __native.vfsDeviceProfile(emuId);
           },
+          setAuxv(atType, value) {
+            __native.vfsSetAuxv(emuId, atType, value);
+          },
+          setPopenOutput(cmd, data) {
+            __native.vfsSetPopenOutput(emuId, String(cmd), data);
+          },
         },
         net: {
           enable(netOpts = true) {
@@ -1368,6 +1402,13 @@
     const mem = {
       readBytes(addr, len) {
         return __native.ttMemReadBytes(ttId, addr, Number(len));
+      },
+      readU8(addr) {
+        return __native.ttMemReadBytes(ttId, addr, 1)[0];
+      },
+      readU16(addr) {
+        const b = __native.ttMemReadBytes(ttId, addr, 2);
+        return (b[0] | (b[1] << 8)) & 0xffff;
       },
       readU32(addr) {
         const b = __native.ttMemReadBytes(ttId, addr, 4);

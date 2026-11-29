@@ -289,6 +289,10 @@ impl NetManager {
         self.fds.contains_key(&fd)
     }
 
+    pub fn active_fds(&self) -> Vec<i32> {
+        self.fds.keys().copied().collect()
+    }
+
     pub(crate) fn export_tape_state(&self) -> NetTapeState {
         let mut virtual_fds = Vec::new();
         for (&fd, nfd) in &self.fds {

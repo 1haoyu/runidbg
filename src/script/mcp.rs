@@ -2337,13 +2337,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "emu_load_dex",
-            "description": "Load a single .dex file, a directory of classes*.dex files, or an array of .dex paths into the lightweight DEX metadata index.",
+            "description": "Load a single .dex file, an .apk/.zip archive (auto-extracting all classes*.dex), a directory of classes*.dex files, or an array of paths into the lightweight DEX metadata index (including <clinit> static array constants).",
             "inputSchema": {
                 "type": "object",
                 "required": ["emuId"],
                 "properties": {
                     "emuId": { "type": "integer" },
-                    "path": { "type": "string", "description": "Path to a .dex file or directory containing *.dex" },
+                    "path": { "type": "string", "description": "Path to a .dex, .apk/.zip, or directory containing *.dex" },
                     "paths": { "type": "array", "items": { "type": "string" } }
                 }
             }

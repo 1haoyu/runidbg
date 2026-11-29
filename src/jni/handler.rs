@@ -96,13 +96,9 @@ pub trait JniHandler {
     fn get_static_object_field(
         &mut self,
         _ctx: &mut JniContext<'_>,
-        class_name: &str,
-        field: &FieldDesc,
+        _class_name: &str,
+        _field: &FieldDesc,
     ) -> JObjectRef {
-        tracing::warn!(target: "runidbg::jni", 
-            "[JNI] 未处理的 GetStaticObjectField: {}.{} ({})",
-            class_name, field.name, field.sig
-        );
         JObjectRef::NULL
     }
 
@@ -218,39 +214,27 @@ pub trait JniHandler {
     fn get_static_boolean_field(
         &mut self,
         _ctx: &mut JniContext<'_>,
-        class_name: &str,
-        field: &FieldDesc,
+        _class_name: &str,
+        _field: &FieldDesc,
     ) -> bool {
-        tracing::warn!(target: "runidbg::jni", 
-            "[JNI] 未处理的 GetStaticBooleanField: {}.{}",
-            class_name, field.name
-        );
         false
     }
 
     fn get_static_int_field(
         &mut self,
         _ctx: &mut JniContext<'_>,
-        class_name: &str,
-        field: &FieldDesc,
+        _class_name: &str,
+        _field: &FieldDesc,
     ) -> i32 {
-        tracing::warn!(target: "runidbg::jni", 
-            "[JNI] 未处理的 GetStaticIntField: {}.{}",
-            class_name, field.name
-        );
         0
     }
 
     fn get_static_long_field(
         &mut self,
         _ctx: &mut JniContext<'_>,
-        class_name: &str,
-        field: &FieldDesc,
+        _class_name: &str,
+        _field: &FieldDesc,
     ) -> i64 {
-        tracing::warn!(target: "runidbg::jni", 
-            "[JNI] 未处理的 GetStaticLongField: {}.{}",
-            class_name, field.name
-        );
         0
     }
 
@@ -522,6 +506,23 @@ pub trait JniHandler {
         _value: JValue,
     ) {
     }
+
+    /// 静态字段读取在 `setStaticField` / 专属 Hook / DEX `static_values` / 内置 `Build.*` 均未命中后的兜底回调。
+    ///
+    /// 返回 `Some(val)` 表示外部处理器（如 JS `onUnhandled`）提供了兜底值；返回 `None` 表示未处理。
+    fn on_unhandled_static_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        kind: &str,
+        class_name: &str,
+        field: &FieldDesc,
+    ) -> Option<JValue> {
+        tracing::warn!(target: "runidbg::jni",
+            "[JNI] 未处理的 {kind}: {class_name}.{} ({})",
+            field.name, field.sig
+        );
+        None
+    }
 }
 
 /// 开箱即用的默认 `JniHandler`（仅包含内置 Android/JDK 通用模型）
@@ -547,16 +548,39 @@ fn jvalue_to_java_string(ctx: &JniContext<'_>, val: &JValue) -> String {
                 return "null".to_string();
             }
             match ctx.objects.get(r) {
-                Some(JObject::String(s)) | Some(JObject::StringBuilder(s)) => s.clone(),
+                Some(JObject::String(s)) => s.clone(),
+                Some(JObject::StringBuilder { units, .. }) => String::from_utf16_lossy(units),
                 Some(JObject::CharArray(c)) => String::from_utf16_lossy(c),
-                Some(JObject::Custom { fields, .. }) => match fields.get("value") {
+                Some(JObject::Custom { class_name, .. }) if is_string_builder_class(class_name) => {
+                    String::new()
+                }
+                Some(JObject::Custom {
+                    class_name,
+                    fields,
+                }) => match fields.get("value") {
                     Some(v) => jvalue_to_java_string(ctx, v),
-                    None => format!("{}@{:x}", ctx.objects.get(r).map(|o| o.class_name()).unwrap_or("Object"), r.0),
+                    None => format!("{class_name}@{:x}", r.0),
                 },
                 Some(o) => format!("{}@{:x}", o.class_name(), r.0),
                 None => "null".to_string(),
             }
         }
+    }
+}
+
+/// 内部工具：将任意 `JValue` 转为 Java UTF-16 码元序列（无损保留未配对代理项）
+fn jvalue_to_utf16_units(ctx: &JniContext<'_>, val: &JValue) -> Vec<u16> {
+    match *val {
+        JValue::Char(c) => vec![c],
+        JValue::Object(r) if !r.is_null() => match ctx.objects.get(r) {
+            Some(JObject::StringBuilder { units, .. }) => units.clone(),
+            Some(JObject::CharArray(c)) => c.clone(),
+            Some(JObject::Custom { class_name, .. }) if is_string_builder_class(class_name) => {
+                Vec::new()
+            }
+            _ => jvalue_to_java_string(ctx, val).encode_utf16().collect(),
+        },
+        _ => jvalue_to_java_string(ctx, val).encode_utf16().collect(),
     }
 }
 
@@ -646,6 +670,72 @@ fn android_base64_decode(input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn is_string_builder_class(cls: &str) -> bool {
+    matches!(cls, "java/lang/StringBuilder" | "java/lang/StringBuffer")
+}
+
+/// 若对象当前为 `Custom { class_name: "java/lang/StringBuilder" | "java/lang/StringBuffer" }`，原地提升为 `JObject::StringBuilder`（保留原类名）
+fn promote_string_builder_if_custom(ctx: &mut JniContext<'_>, obj: JObjectRef) {
+    let promoted_cls = match ctx.objects.get(obj) {
+        Some(JObject::Custom { class_name, .. }) if is_string_builder_class(class_name) => {
+            Some(class_name.clone())
+        }
+        _ => None,
+    };
+    if let Some(class_name) = promoted_cls {
+        if let Some(slot) = ctx.objects.get_mut(obj) {
+            *slot = JObject::StringBuilder {
+                class_name,
+                units: Vec::new(),
+            };
+        }
+    }
+}
+
+/// 格式化 `StringBuilder.append` / `insert` 传入的参数为 UTF-16 码元（仅匹配参数列表，兼容 `[CII` 与 `CharSequence, start, end` 切片重载）
+fn format_sb_slice_units(ctx: &JniContext<'_>, sig: &str, args: &[JValue]) -> Vec<u16> {
+    if args.is_empty() {
+        return Vec::new();
+    }
+    let params = sig.split(')').next().unwrap_or(sig);
+    if params.ends_with("[CII") && args.len() >= 3 {
+        let chars = args[0]
+            .as_object()
+            .and_then(|r| ctx.objects.get_chars(r))
+            .map(|c| c.to_vec())
+            .unwrap_or_default();
+        let offset_raw = args[1].as_int().unwrap_or(-1);
+        let len_raw = args[2].as_int().unwrap_or(-1);
+        if offset_raw < 0 || len_raw <= 0 {
+            return Vec::new();
+        }
+        let offset = offset_raw as usize;
+        let len = len_raw as usize;
+        let end = offset.saturating_add(len).min(chars.len());
+        return if offset <= end {
+            chars[offset..end].to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+    if params.ends_with("Ljava/lang/CharSequence;II") && args.len() >= 3 {
+        let units = jvalue_to_utf16_units(ctx, &args[0]);
+        let start_raw = args[1].as_int().unwrap_or(-1);
+        let end_raw = args[2].as_int().unwrap_or(-1);
+        if start_raw < 0 || end_raw < start_raw {
+            return Vec::new();
+        }
+        let start = start_raw as usize;
+        let end = (end_raw as usize).min(units.len());
+        return if start <= end {
+            units[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+    jvalue_to_utf16_units(ctx, &args[0])
+}
+
 /// 内置高频 `CallObjectMethod` 默认分发
 pub fn default_call_object_method(
     ctx: &mut JniContext<'_>,
@@ -653,6 +743,7 @@ pub fn default_call_object_method(
     method: &MethodDesc,
     args: &[JValue],
 ) -> JObjectRef {
+    promote_string_builder_if_custom(ctx, obj);
     let target = ctx.objects.get(obj).cloned();
     match (target, method.name.as_str()) {
         (Some(JObject::String(s)), "getBytes") => ctx.objects.add_byte_array(s.into_bytes()),
@@ -688,25 +779,148 @@ pub fn default_call_object_method(
             }
             ctx.objects.add_string(s)
         }
-        (Some(JObject::String(_)), "toString") => obj,
-        (Some(JObject::StringBuilder(_)), "append") => {
-            let text = args
-                .first()
-                .map(|v| jvalue_to_java_string(ctx, v))
-                .unwrap_or_default();
-            if let Some(JObject::StringBuilder(buf)) = ctx.objects.get_mut(obj) {
-                buf.push_str(&text);
+        (Some(JObject::String(_)), "toString") => ctx.objects.retain_local(obj),
+        (Some(JObject::StringBuilder { .. }), "append") => {
+            let add_units = format_sb_slice_units(ctx, &method.sig, args);
+            if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                units.extend_from_slice(&add_units);
             }
-            obj
+            ctx.objects.retain_local(obj)
         }
-        (Some(JObject::StringBuilder(s)), "toString") => ctx.objects.add_string(s),
-        (Some(JObject::List { items, .. }), "get") => {
+        (Some(JObject::StringBuilder { .. }), "appendCodePoint") => {
+            let cp = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            if (0..=0xFFFF).contains(&cp) {
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    units.push(cp as u16);
+                }
+            } else if cp > 0xFFFF {
+                if let Some(ch) = char::from_u32(cp as u32) {
+                    let mut buf = [0u16; 2];
+                    let encoded = ch.encode_utf16(&mut buf);
+                    if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                        units.extend_from_slice(encoded);
+                    }
+                }
+            }
+            ctx.objects.retain_local(obj)
+        }
+        (Some(JObject::StringBuilder { units, .. }), "toString") => {
+            ctx.objects.add_string(String::from_utf16_lossy(&units))
+        }
+        (Some(JObject::StringBuilder { units, .. }), "substring" | "subSequence") => {
+            let start_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let end_raw = args.get(1).and_then(|v| v.as_int());
+            let sub = if start_raw >= 0 {
+                let start = start_raw as usize;
+                let end_opt = match end_raw {
+                    Some(e) if e >= start_raw => Some((e as usize).min(units.len())),
+                    Some(_) => None,
+                    None => Some(units.len()),
+                };
+                if let Some(end) = end_opt {
+                    if start <= end {
+                        String::from_utf16_lossy(&units[start..end])
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            ctx.objects.add_string(sub)
+        }
+        (Some(JObject::StringBuilder { .. }), "delete") => {
+            let start_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let end_raw = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+            if start_raw >= 0 && end_raw >= start_raw {
+                let start = start_raw as usize;
+                let end = end_raw as usize;
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    if start <= units.len() {
+                        let e = end.min(units.len());
+                        if start < e {
+                            units.drain(start..e);
+                        }
+                    }
+                }
+            }
+            ctx.objects.retain_local(obj)
+        }
+        (Some(JObject::StringBuilder { .. }), "deleteCharAt") => {
             let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
             if idx >= 0 {
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    if (idx as usize) < units.len() {
+                        units.remove(idx as usize);
+                    }
+                }
+            }
+            ctx.objects.retain_local(obj)
+        }
+        (Some(JObject::StringBuilder { .. }), "insert") => {
+            let offset_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            if offset_raw >= 0 {
+                let pos = offset_raw as usize;
+                let ins = if args.len() > 1 {
+                    format_sb_slice_units(ctx, &method.sig, &args[1..])
+                } else {
+                    Vec::new()
+                };
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    if pos <= units.len() {
+                        units.splice(pos..pos, ins);
+                    }
+                }
+            }
+            ctx.objects.retain_local(obj)
+        }
+        (Some(JObject::StringBuilder { .. }), "replace") => {
+            let start_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let end_raw = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+            if start_raw >= 0 && end_raw >= start_raw {
+                let start = start_raw as usize;
+                let end = end_raw as usize;
+                let rep = args
+                    .get(2)
+                    .map(|v| jvalue_to_utf16_units(ctx, v))
+                    .unwrap_or_default();
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    if start <= units.len() {
+                        let e = end.min(units.len());
+                        units.splice(start..e, rep);
+                    }
+                }
+            }
+            ctx.objects.retain_local(obj)
+        }
+        (Some(JObject::StringBuilder { .. }), "reverse") => {
+            if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                units.reverse();
+                // 按 Java AbstractStringBuilder.reverse() 规范还原被翻转的合法 UTF-16 代理对
+                let mut i = 0;
+                while i + 1 < units.len() {
+                    if (0xDC00..=0xDFFF).contains(&units[i])
+                        && (0xD800..=0xDBFF).contains(&units[i + 1])
+                    {
+                        units.swap(i, i + 1);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            ctx.objects.retain_local(obj)
+        }
+        (Some(JObject::List { items, .. }), "get") => {
+            let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let res = if idx >= 0 {
                 items.get(idx as usize).copied().unwrap_or(JObjectRef::NULL)
             } else {
                 JObjectRef::NULL
-            }
+            };
+            ctx.objects.retain_local(res)
         }
         (Some(JObject::List { .. }), "set") => {
             let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
@@ -714,27 +928,28 @@ pub fn default_call_object_method(
                 .get(1)
                 .and_then(|v| v.as_object())
                 .unwrap_or(JObjectRef::NULL);
+            let mut prev = JObjectRef::NULL;
             if idx >= 0 {
                 if let Some(JObject::List { items, .. }) = ctx.objects.get_mut(obj) {
                     if let Some(slot) = items.get_mut(idx as usize) {
-                        let prev = *slot;
+                        prev = *slot;
                         *slot = elem;
-                        return prev;
                     }
                 }
             }
-            JObjectRef::NULL
+            ctx.objects.retain_local(prev)
         }
         (Some(JObject::List { .. }), "remove") => {
             let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let mut removed = JObjectRef::NULL;
             if idx >= 0 {
                 if let Some(JObject::List { items, .. }) = ctx.objects.get_mut(obj) {
                     if (idx as usize) < items.len() {
-                        return items.remove(idx as usize);
+                        removed = items.remove(idx as usize);
                     }
                 }
             }
-            JObjectRef::NULL
+            ctx.objects.retain_local(removed)
         }
         (Some(JObject::List { items, .. }), "toArray") => {
             ctx.objects.add_local(JObject::ObjectArray(items))
@@ -747,11 +962,12 @@ pub fn default_call_object_method(
                 .first()
                 .and_then(|v| v.as_object())
                 .unwrap_or(JObjectRef::NULL);
-            entries
+            let res = entries
                 .iter()
                 .find(|(k, _)| jobject_keys_equal(ctx.objects, *k, key))
                 .map(|(_, v)| *v)
-                .unwrap_or(JObjectRef::NULL)
+                .unwrap_or(JObjectRef::NULL);
+            ctx.objects.retain_local(res)
         }
         (Some(JObject::Map { entries, .. }), "put") => {
             let key = args
@@ -765,15 +981,16 @@ pub fn default_call_object_method(
             let existing_idx = entries
                 .iter()
                 .position(|(k, _)| jobject_keys_equal(ctx.objects, *k, key));
+            let mut prev = JObjectRef::NULL;
             if let Some(JObject::Map { entries: map_e, .. }) = ctx.objects.get_mut(obj) {
                 if let Some(idx) = existing_idx {
-                    let prev = map_e[idx].1;
+                    prev = map_e[idx].1;
                     map_e[idx].1 = val;
-                    return prev;
+                } else {
+                    map_e.push((key, val));
                 }
-                map_e.push((key, val));
             }
-            JObjectRef::NULL
+            ctx.objects.retain_local(prev)
         }
         (Some(JObject::Map { entries, .. }), "remove") => {
             let key = args
@@ -783,12 +1000,13 @@ pub fn default_call_object_method(
             let existing_idx = entries
                 .iter()
                 .position(|(k, _)| jobject_keys_equal(ctx.objects, *k, key));
+            let mut removed = JObjectRef::NULL;
             if let Some(idx) = existing_idx {
                 if let Some(JObject::Map { entries: map_e, .. }) = ctx.objects.get_mut(obj) {
-                    return map_e.remove(idx).1;
+                    removed = map_e.remove(idx).1;
                 }
             }
-            JObjectRef::NULL
+            ctx.objects.retain_local(removed)
         }
         (Some(JObject::Map { entries, .. }), "keySet") => {
             let keys: Vec<JObjectRef> = entries.into_iter().map(|(k, _)| k).collect();
@@ -805,48 +1023,52 @@ pub fn default_call_object_method(
             })
         }
         (Some(JObject::Iterator { .. }), "next") => {
+            let mut item = JObjectRef::NULL;
             if let Some(JObject::Iterator { items, pos }) = ctx.objects.get_mut(obj) {
                 if *pos < items.len() {
-                    let item = items[*pos];
+                    item = items[*pos];
                     *pos += 1;
-                    return item;
                 }
             }
-            JObjectRef::NULL
+            ctx.objects.retain_local(item)
         }
         (Some(JObject::Custom { class_name, fields }), "getValue")
             if class_name == "kotlin/Lazy"
                 || class_name.ends_with("LazyImpl")
                 || method.class_name == "kotlin/Lazy" =>
         {
-            fields
+            let res = fields
                 .get("value")
                 .and_then(|v| v.as_object())
-                .unwrap_or(JObjectRef::NULL)
+                .unwrap_or(JObjectRef::NULL);
+            ctx.objects.retain_local(res)
         }
         (Some(JObject::Custom { class_name, fields }), "getFirst" | "component1")
             if class_name == "kotlin/Pair" || class_name == "kotlin/Triple" =>
         {
-            fields
+            let res = fields
                 .get("first")
                 .and_then(|v| v.as_object())
-                .unwrap_or(JObjectRef::NULL)
+                .unwrap_or(JObjectRef::NULL);
+            ctx.objects.retain_local(res)
         }
         (Some(JObject::Custom { class_name, fields }), "getSecond" | "component2")
             if class_name == "kotlin/Pair" || class_name == "kotlin/Triple" =>
         {
-            fields
+            let res = fields
                 .get("second")
                 .and_then(|v| v.as_object())
-                .unwrap_or(JObjectRef::NULL)
+                .unwrap_or(JObjectRef::NULL);
+            ctx.objects.retain_local(res)
         }
         (Some(JObject::Custom { class_name, fields }), "getThird" | "component3")
             if class_name == "kotlin/Triple" =>
         {
-            fields
+            let res = fields
                 .get("third")
                 .and_then(|v| v.as_object())
-                .unwrap_or(JObjectRef::NULL)
+                .unwrap_or(JObjectRef::NULL);
+            ctx.objects.retain_local(res)
         }
         (Some(JObject::Context { package_name }), "getPackageName") => {
             ctx.objects.add_string(package_name)
@@ -916,6 +1138,7 @@ pub fn try_default_call_int_method(
     method: &MethodDesc,
     args: &[JValue],
 ) -> Option<i32> {
+    promote_string_builder_if_custom(ctx, obj);
     let target = ctx.objects.get(obj).cloned();
     match (target, method.name.as_str()) {
         (Some(JObject::String(s)), "length") => Some(s.encode_utf16().count() as i32),
@@ -963,7 +1186,73 @@ pub fn try_default_call_int_method(
                 Some(0)
             }
         }
-        (Some(JObject::StringBuilder(s)), "length") => Some(s.encode_utf16().count() as i32),
+        (Some(JObject::StringBuilder { units, .. }), "length") => Some(units.len() as i32),
+        (Some(JObject::StringBuilder { units, .. }), "capacity") => {
+            Some((units.len() + 16) as i32)
+        }
+        (Some(JObject::StringBuilder { units, .. }), "indexOf") => {
+            let needle = args
+                .first()
+                .and_then(|v| v.as_object())
+                .and_then(|r| ctx.objects.get_string(r))
+                .map(|s| s.to_string());
+            let from_idx = args.get(1).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
+            if let Some(sub) = needle {
+                let pat: Vec<u16> = sub.encode_utf16().collect();
+                if pat.is_empty() {
+                    Some(from_idx.min(units.len()) as i32)
+                } else if from_idx.saturating_add(pat.len()) > units.len() {
+                    Some(-1)
+                } else {
+                    Some(
+                        units[from_idx..]
+                            .windows(pat.len())
+                            .position(|w| w == pat.as_slice())
+                            .map(|p| (from_idx + p) as i32)
+                            .unwrap_or(-1),
+                    )
+                }
+            } else {
+                Some(-1)
+            }
+        }
+        (Some(JObject::StringBuilder { units, .. }), "lastIndexOf") => {
+            let needle = args
+                .first()
+                .and_then(|v| v.as_object())
+                .and_then(|r| ctx.objects.get_string(r))
+                .map(|s| s.to_string());
+            if let Some(sub) = needle {
+                let pat: Vec<u16> = sub.encode_utf16().collect();
+                let max_from = args
+                    .get(1)
+                    .and_then(|v| v.as_int())
+                    .map(|v| {
+                        if v < 0 {
+                            return None;
+                        }
+                        Some((v as usize).min(units.len()))
+                    })
+                    .unwrap_or(Some(units.len()));
+                match max_from {
+                    None => Some(-1),
+                    Some(limit) if pat.is_empty() => Some(limit as i32),
+                    Some(_) if pat.len() > units.len() => Some(-1),
+                    Some(limit) => {
+                        let start_max = limit.min(units.len() - pat.len());
+                        Some(
+                            (0..=start_max)
+                                .rev()
+                                .find(|&i| units[i..i + pat.len()] == pat[..])
+                                .map(|i| i as i32)
+                                .unwrap_or(-1),
+                        )
+                    }
+                }
+            } else {
+                Some(-1)
+            }
+        }
         (Some(JObject::List { items, .. }), "size") => Some(items.len() as i32),
         (Some(JObject::Map { entries, .. }), "size") => Some(entries.len() as i32),
         (Some(JObject::Custom { class_name, .. }), "nextInt")
@@ -1012,11 +1301,20 @@ pub fn try_default_call_char_method(
     method: &MethodDesc,
     args: &[JValue],
 ) -> Option<u16> {
+    promote_string_builder_if_custom(ctx, obj);
     match (ctx.objects.get(obj), method.name.as_str()) {
-        (Some(JObject::String(s)) | Some(JObject::StringBuilder(s)), "charAt") => {
+        (Some(JObject::String(s)), "charAt") => {
             let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
             if idx >= 0 {
                 Some(s.encode_utf16().nth(idx as usize).unwrap_or(0))
+            } else {
+                Some(0)
+            }
+        }
+        (Some(JObject::StringBuilder { units, .. }), "charAt") => {
+            let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            if idx >= 0 {
+                Some(units.get(idx as usize).copied().unwrap_or(0))
             } else {
                 Some(0)
             }
@@ -1133,16 +1431,92 @@ pub fn try_default_call_void_method(
     method: &MethodDesc,
     args: &[JValue],
 ) -> bool {
+    promote_string_builder_if_custom(ctx, obj);
     let target = ctx.objects.get(obj).cloned();
     match (target, method.name.as_str()) {
-        (Some(JObject::StringBuilder(_)), "setLength") => {
-            let new_len = args.first().and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
-            if let Some(JObject::StringBuilder(s)) = ctx.objects.get_mut(obj) {
-                let units: Vec<u16> = s.encode_utf16().take(new_len).collect();
-                *s = String::from_utf16_lossy(&units);
+        (Some(JObject::StringBuilder { .. }), "<init>") => {
+            let init = if method.sig == "(Ljava/lang/String;)V"
+                || method.sig == "(Ljava/lang/CharSequence;)V"
+            {
+                args.first()
+                    .map(|v| jvalue_to_utf16_units(ctx, v))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                *units = init;
             }
             true
         }
+        (Some(JObject::String(_)), "<init>") => {
+            let dummy_m = method.clone();
+            if let Some(built_ref) = try_default_new_object(ctx, "java/lang/String", &dummy_m, args)
+            {
+                if let Some(new_s) = ctx.objects.get_string(built_ref).map(str::to_string) {
+                    if let Some(JObject::String(s)) = ctx.objects.get_mut(obj) {
+                        *s = new_s;
+                    }
+                }
+                ctx.objects.delete_local(built_ref);
+            }
+            true
+        }
+        (Some(JObject::List { .. }), "<init>") | (Some(JObject::Map { .. }), "<init>") => true,
+        (Some(JObject::StringBuilder { .. }), "setLength") => {
+            const MAX_SB_LEN: usize = 16 * 1024 * 1024;
+            let new_len_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            if new_len_raw >= 0 {
+                let new_len = (new_len_raw as usize).min(MAX_SB_LEN);
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    units.resize(new_len, 0);
+                }
+            }
+            true
+        }
+        (Some(JObject::StringBuilder { .. }), "setCharAt") => {
+            let idx = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let ch = match args.get(1) {
+                Some(JValue::Char(c)) => *c,
+                Some(JValue::Int(v)) => *v as u16,
+                _ => 0,
+            };
+            if idx >= 0 {
+                if let Some(JObject::StringBuilder { units, .. }) = ctx.objects.get_mut(obj) {
+                    if (idx as usize) < units.len() {
+                        units[idx as usize] = ch;
+                    }
+                }
+            }
+            true
+        }
+        (Some(JObject::StringBuilder { units, .. }), "getChars") => {
+            let src_begin_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let src_end_raw = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+            let dst_ref = args
+                .get(2)
+                .and_then(|v| v.as_object())
+                .unwrap_or(JObjectRef::NULL);
+            let dst_begin_raw = args.get(3).and_then(|v| v.as_int()).unwrap_or(-1);
+            if src_begin_raw >= 0 && src_end_raw >= src_begin_raw && dst_begin_raw >= 0 {
+                let src_begin = src_begin_raw as usize;
+                let src_end = src_end_raw as usize;
+                let dst_begin = dst_begin_raw as usize;
+                if src_end <= units.len() {
+                    let slice = &units[src_begin..src_end];
+                    if let Some(JObject::CharArray(dst)) = ctx.objects.get_mut(dst_ref) {
+                        if dst_begin <= dst.len() {
+                            let count = slice.len().min(dst.len() - dst_begin);
+                            if count > 0 {
+                                dst[dst_begin..dst_begin + count].copy_from_slice(&slice[..count]);
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        (Some(JObject::StringBuilder { .. }), "ensureCapacity" | "trimToSize") => true,
         (Some(JObject::List { .. }), "clear") => {
             if let Some(JObject::List { items, .. }) = ctx.objects.get_mut(obj) {
                 items.clear();
@@ -1220,8 +1594,10 @@ pub fn try_default_call_boolean_method(
     method: &MethodDesc,
     args: &[JValue],
 ) -> Option<bool> {
+    promote_string_builder_if_custom(ctx, obj);
     let target = ctx.objects.get(obj).cloned();
     match (target, method.name.as_str()) {
+        (Some(JObject::StringBuilder { units, .. }), "isEmpty") => Some(units.is_empty()),
         (Some(JObject::String(lhs)), "equals") => {
             let rhs = args
                 .first()
@@ -1338,24 +1714,24 @@ pub fn default_get_object_field(
     obj: JObjectRef,
     field: &FieldDesc,
 ) -> JObjectRef {
-    match ctx.objects.get(obj) {
-        Some(JObject::Custom { fields, .. }) => fields
-            .get(&field.name)
-            .and_then(|v| v.as_object())
-            .unwrap_or(JObjectRef::NULL),
+    let target = ctx.objects.get(obj).cloned();
+    match target {
+        Some(JObject::Custom { fields, .. }) => {
+            let res = fields
+                .get(&field.name)
+                .and_then(|v| v.as_object())
+                .unwrap_or(JObjectRef::NULL);
+            ctx.objects.retain_local(res)
+        }
         Some(JObject::PackageInfo {
             package_name,
             version_name,
             ..
-        }) => {
-            let pkg = package_name.clone();
-            let ver = version_name.clone();
-            match field.name.as_str() {
-                "packageName" => ctx.objects.add_string(pkg),
-                "versionName" => ctx.objects.add_string(ver),
-                _ => JObjectRef::NULL,
-            }
-        }
+        }) => match field.name.as_str() {
+            "packageName" => ctx.objects.add_string(package_name),
+            "versionName" => ctx.objects.add_string(version_name),
+            _ => JObjectRef::NULL,
+        },
         _ => JObjectRef::NULL,
     }
 }
@@ -1493,7 +1869,7 @@ pub fn default_call_static_object_method(
                     _ => None,
                 })
                 .unwrap_or(JObjectRef::NULL);
-            Some(res)
+            Some(ctx.objects.retain_local(res))
         }
         ("kotlin/collections/CollectionsKt", "last" | "lastOrNull") => {
             let res = args
@@ -1505,7 +1881,7 @@ pub fn default_call_static_object_method(
                     _ => None,
                 })
                 .unwrap_or(JObjectRef::NULL);
-            Some(res)
+            Some(ctx.objects.retain_local(res))
         }
         ("kotlin/collections/CollectionsKt", "joinToString" | "joinToString$default") => {
             let items: Vec<JObjectRef> = args
@@ -1649,13 +2025,16 @@ pub fn default_call_static_object_method(
     }
 }
 
-/// 内置高频 `NewObject` 默认分发（支持 `java/lang/String` 从 `byte[]`/`String` 构造）
-pub fn default_new_object(
+/// 尝试匹配内置高频 JDK / Kotlin 类的 `NewObject` 构造（命中返回 `Some`）
+///
+/// 供 `JsJniHandler::new_object` 按优先级 `专属 Hook > 内置模型 > onUnhandled > 兜底 Custom` 分发，
+/// 避免 `onUnhandled` 抢先拦截 `StringBuilder` / `String` / `ArrayList` / `HashMap` 等基础类构造。
+pub fn try_default_new_object(
     ctx: &mut JniContext<'_>,
     class_name: &str,
     method: &MethodDesc,
     args: &[JValue],
-) -> JObjectRef {
+) -> Option<JObjectRef> {
     if class_name == "java/lang/String" {
         if method.sig.starts_with("([BII") {
             let bytes = args
@@ -1670,9 +2049,10 @@ pub fn default_new_object(
             let count = args.get(2).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
             let end = offset.saturating_add(count).min(bytes.len());
             let slice = if offset <= end { &bytes[offset..end] } else { &[] };
-            return ctx
-                .objects
-                .add_string(String::from_utf8_lossy(slice).into_owned());
+            return Some(
+                ctx.objects
+                    .add_string(String::from_utf8_lossy(slice).into_owned()),
+            );
         }
         if method.sig.starts_with("([B") {
             let bytes = args
@@ -1683,21 +2063,23 @@ pub fn default_new_object(
                     _ => None,
                 })
                 .unwrap_or_default();
-            return ctx
-                .objects
-                .add_string(String::from_utf8_lossy(&bytes).into_owned());
+            return Some(
+                ctx.objects
+                    .add_string(String::from_utf8_lossy(&bytes).into_owned()),
+            );
         }
-        if method.sig == "(Ljava/lang/String;)V" {
+        if method.sig == "(Ljava/lang/String;)V"
+            || method.sig == "(Ljava/lang/StringBuilder;)V"
+            || method.sig == "(Ljava/lang/StringBuffer;)V"
+        {
             let s = args
                 .first()
-                .and_then(|v| v.as_object())
-                .and_then(|r| ctx.objects.get_string(r))
-                .unwrap_or("")
-                .to_string();
-            return ctx.objects.add_string(s);
+                .map(|v| jvalue_to_java_string(ctx, v))
+                .unwrap_or_default();
+            return Some(ctx.objects.add_string(s));
         }
         if method.sig == "()V" {
-            return ctx.objects.add_string("");
+            return Some(ctx.objects.add_string(""));
         }
         if method.sig.starts_with("([CII") {
             let chars = args
@@ -1710,7 +2092,7 @@ pub fn default_new_object(
             let count = args.get(2).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
             let end = offset.saturating_add(count).min(chars.len());
             let slice = if offset <= end { &chars[offset..end] } else { &[] };
-            return ctx.objects.add_string(String::from_utf16_lossy(slice));
+            return Some(ctx.objects.add_string(String::from_utf16_lossy(slice)));
         }
         if method.sig.starts_with("([C") {
             let chars = args
@@ -1719,23 +2101,26 @@ pub fn default_new_object(
                 .and_then(|r| ctx.objects.get_chars(r))
                 .map(|c| c.to_vec())
                 .unwrap_or_default();
-            return ctx.objects.add_string(String::from_utf16_lossy(&chars));
+            return Some(ctx.objects.add_string(String::from_utf16_lossy(&chars)));
         }
     }
     if matches!(
         class_name,
         "java/lang/StringBuilder" | "java/lang/StringBuffer"
     ) {
-        let init = if method.sig == "(Ljava/lang/String;)V"
+        let units = if method.sig == "(Ljava/lang/String;)V"
             || method.sig == "(Ljava/lang/CharSequence;)V"
         {
             args.first()
-                .map(|v| jvalue_to_java_string(ctx, v))
+                .map(|v| jvalue_to_utf16_units(ctx, v))
                 .unwrap_or_default()
         } else {
-            String::new()
+            Vec::new()
         };
-        return ctx.objects.add_local(JObject::StringBuilder(init));
+        return Some(ctx.objects.add_local(JObject::StringBuilder {
+            class_name: class_name.to_string(),
+            units,
+        }));
     }
     if matches!(
         class_name,
@@ -1745,19 +2130,19 @@ pub fn default_new_object(
             | "java/util/HashSet"
             | "java/util/LinkedHashSet"
     ) {
-        return ctx.objects.add_local(JObject::List {
+        return Some(ctx.objects.add_local(JObject::List {
             class_name: class_name.to_string(),
             items: Vec::new(),
-        });
+        }));
     }
     if matches!(
         class_name,
         "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap"
     ) {
-        return ctx.objects.add_local(JObject::Map {
+        return Some(ctx.objects.add_local(JObject::Map {
             class_name: class_name.to_string(),
             entries: Vec::new(),
-        });
+        }));
     }
     if class_name == "java/util/Date" {
         let ms = args
@@ -1766,10 +2151,10 @@ pub fn default_new_object(
             .unwrap_or(1_700_000_000_000);
         let mut fields = HashMap::new();
         fields.insert("time".to_string(), JValue::Long(ms));
-        return ctx.objects.add_local(JObject::Custom {
+        return Some(ctx.objects.add_local(JObject::Custom {
             class_name: class_name.to_string(),
             fields,
-        });
+        }));
     }
     if class_name == "kotlin/Pair" {
         let mut fields = HashMap::new();
@@ -1779,10 +2164,10 @@ pub fn default_new_object(
         if let Some(second) = args.get(1).copied() {
             fields.insert("second".to_string(), second);
         }
-        return ctx.objects.add_local(JObject::Custom {
+        return Some(ctx.objects.add_local(JObject::Custom {
             class_name: class_name.to_string(),
             fields,
-        });
+        }));
     }
     if class_name == "kotlin/Triple" {
         let mut fields = HashMap::new();
@@ -1795,20 +2180,20 @@ pub fn default_new_object(
         if let Some(third) = args.get(2).copied() {
             fields.insert("third".to_string(), third);
         }
-        return ctx.objects.add_local(JObject::Custom {
+        return Some(ctx.objects.add_local(JObject::Custom {
             class_name: class_name.to_string(),
             fields,
-        });
+        }));
     }
     if class_name == "kotlin/InitializedLazyImpl" {
         let mut fields = HashMap::new();
         if let Some(val) = args.first().copied() {
             fields.insert("value".to_string(), val);
         }
-        return ctx.objects.add_local(JObject::Custom {
+        return Some(ctx.objects.add_local(JObject::Custom {
             class_name: class_name.to_string(),
             fields,
-        });
+        }));
     }
     if class_name == "java/util/Random" {
         let seed = args
@@ -1818,10 +2203,10 @@ pub fn default_new_object(
             .unwrap_or(0x0000_1234_ABCD_330E);
         let mut fields = HashMap::new();
         fields.insert("seed".to_string(), JValue::Long(seed as i64));
-        return ctx.objects.add_local(JObject::Custom {
+        return Some(ctx.objects.add_local(JObject::Custom {
             class_name: class_name.to_string(),
             fields,
-        });
+        }));
     }
     if matches!(
         class_name,
@@ -1838,10 +2223,23 @@ pub fn default_new_object(
         if let Some(v) = args.first().cloned() {
             fields.insert("value".to_string(), v);
         }
-        return ctx.objects.add_local(JObject::Custom {
+        return Some(ctx.objects.add_local(JObject::Custom {
             class_name: class_name.to_string(),
             fields,
-        });
+        }));
+    }
+    None
+}
+
+/// 内置高频 `NewObject` 默认分发（支持 `java/lang/String`/`StringBuilder`/`ArrayList`/`HashMap` 等构造）
+pub fn default_new_object(
+    ctx: &mut JniContext<'_>,
+    class_name: &str,
+    method: &MethodDesc,
+    args: &[JValue],
+) -> JObjectRef {
+    if let Some(r) = try_default_new_object(ctx, class_name, method, args) {
+        return r;
     }
     ctx.objects.add_local(JObject::Custom {
         class_name: class_name.to_string(),

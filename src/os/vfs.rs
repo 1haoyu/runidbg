@@ -12,6 +12,7 @@ use crate::os::net::NetManager;
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
 pub const EEXIST: i64 = -17;
+pub const ENOTDIR: i64 = -20;
 pub const EINVAL: i64 = -22;
 pub const ENOSYS: i64 = -38;
 
@@ -35,6 +36,13 @@ pub(crate) enum OpenFileKind {
         entries: Vec<(String, u8)>,
         cursor: usize,
     },
+}
+
+/// VFS 打开文件描述符表的轻量快照（供 `EmuSnapshot` 与 `TrampolineSnapshot` 同步回滚，避免 `FILE*` 指向已关闭或泄露的 VFS FD）
+#[derive(Debug, Clone)]
+pub(crate) struct VfsFdSnapshot {
+    fds: BTreeMap<i32, OpenFile>,
+    next_fd: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +72,8 @@ pub(crate) struct VfsTapeState {
     pub mono_clock_ns: u64,
     pub use_real_clock: bool,
     pub net: crate::os::net::NetTapeState,
+    pub popen_outputs: Vec<(String, Vec<u8>)>,
+    pub auxv_overrides: Vec<(u64, u64)>,
 }
 
 /// Overlay 虚拟文件系统与进程/设备属性上下文
@@ -106,6 +116,10 @@ pub struct VirtualFs {
     breadcrumbs: BreadcrumbRing,
     /// 宿主机 Socket 透传 + Epoll/EventFD/Pipe + 虚拟网卡子系统
     pub net: NetManager,
+    /// 可选 `popen(cmd, mode)` 自定义命令输出覆写表（未配置命令默认返回空输出流）
+    popen_outputs: HashMap<String, Vec<u8>>,
+    /// 可选 `getauxval(type)` 覆写表（如 `AT_HWCAP=16`, `AT_HWCAP2=26`）
+    auxv_overrides: HashMap<u64, u64>,
     /// 可选二期时间旅行确定性事件总线（关闭时为 `None`，零开销）
     tt_bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>,
     /// 二期时间旅行离线回放专用只读宿主机文件映射（与 `overlay_files` 隔离，保持只读语义）
@@ -191,9 +205,42 @@ impl VirtualFs {
             diag: EnvDiag::new(),
             breadcrumbs: BreadcrumbRing::new(),
             net: NetManager::new(),
+            popen_outputs: HashMap::new(),
+            auxv_overrides: HashMap::new(),
             tt_bus: None,
             replay_host_files: HashMap::new(),
         }
+    }
+
+    /// 注册 `popen(cmd, ...)` 的自定义命令输出（用于按需模拟 shell 命令返回）
+    pub fn set_popen_output(&mut self, cmd: impl Into<String>, output: impl Into<Vec<u8>>) {
+        self.popen_outputs.insert(cmd.into(), output.into());
+    }
+
+    /// 查询 `popen(cmd, ...)` 覆写输出（优先精确匹配，其次按首尾去空白匹配）
+    pub fn get_popen_output(&self, cmd: &str) -> Option<&[u8]> {
+        self.popen_outputs
+            .get(cmd)
+            .or_else(|| self.popen_outputs.get(cmd.trim()))
+            .map(Vec::as_slice)
+    }
+
+    /// 按 `AT_*` 类型覆写 `getauxval(type)` 返回值（如 `16 = AT_HWCAP`, `26 = AT_HWCAP2`）
+    pub fn set_auxv(&mut self, at_type: u64, value: u64) {
+        self.auxv_overrides.insert(at_type, value);
+    }
+
+    /// 查询用户覆写的 `getauxval(type)` 值
+    pub fn get_auxv(&self, at_type: u64) -> Option<u64> {
+        self.auxv_overrides.get(&at_type).copied()
+    }
+
+    /// 分配一个内存缓冲只读/读写虚拟 FD（供 `popen` 等 HLE 管道流使用）
+    pub fn open_memory_buffer(&mut self, virtual_path: impl Into<String>, data: Vec<u8>) -> i32 {
+        self.alloc_fd(
+            virtual_path.into(),
+            OpenFileKind::Buffer { data, cursor: 0 },
+        ) as i32
     }
 
     pub(crate) fn set_tt_bus(&mut self, bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>) {
@@ -222,6 +269,20 @@ impl VirtualFs {
 
     pub fn diag(&self) -> &EnvDiag {
         &self.diag
+    }
+
+    /// 捕获当前打开 FD 表快照（供 `EmuSnapshot` 恢复时与 `stdio_streams`/`dir_streams` 保持一致）
+    pub(crate) fn capture_fd_snapshot(&self) -> VfsFdSnapshot {
+        VfsFdSnapshot {
+            fds: self.fds.clone(),
+            next_fd: self.next_fd,
+        }
+    }
+
+    /// 恢复打开 FD 表快照
+    pub(crate) fn restore_fd_snapshot(&mut self, snap: &VfsFdSnapshot) {
+        self.fds = snap.fds.clone();
+        self.next_fd = snap.next_fd;
     }
 
     pub(crate) fn export_tape_state(&self) -> VfsTapeState {
@@ -255,6 +316,12 @@ impl VirtualFs {
             mono_clock_ns: self.mono_clock_ns,
             use_real_clock: self.use_real_clock,
             net: self.net.export_tape_state(),
+            popen_outputs: self
+                .popen_outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            auxv_overrides: self.auxv_overrides.iter().map(|(&k, &v)| (k, v)).collect(),
         }
     }
 
@@ -297,6 +364,8 @@ impl VirtualFs {
         self.mono_clock_ns = state.mono_clock_ns;
         self.use_real_clock = state.use_real_clock;
         self.net.restore_tape_state(state.net);
+        self.popen_outputs = state.popen_outputs.into_iter().collect();
+        self.auxv_overrides = state.auxv_overrides.into_iter().collect();
     }
 
     pub fn breadcrumbs(&self) -> &BreadcrumbRing {
@@ -358,8 +427,9 @@ impl VirtualFs {
 
     /// 挂载宿主机只读目录到虚拟路径（例如 `/system` -> `./sysroot/system`）
     pub fn mount_readonly(&mut self, guest_prefix: impl Into<String>, host_dir: impl AsRef<Path>) {
+        let cleaned = Self::clean_path(&guest_prefix.into());
         self.sysroot_mounts
-            .push((guest_prefix.into(), host_dir.as_ref().to_path_buf()));
+            .push((cleaned, host_dir.as_ref().to_path_buf()));
     }
 
     /// 记录路径的所有父目录到虚拟目录集合
@@ -438,35 +508,117 @@ impl VirtualFs {
         }
     }
 
-    /// 折叠重复斜杠并去除非根路径的末尾斜杠
+    /// 词法规范化路径：折叠重复斜杠、消除 `.` 与 `..`（绝对路径 `..` 钳位在 `/`）并去除非根末尾斜杠
     fn clean_path(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let mut prev_slash = false;
-        for ch in raw.chars() {
-            if ch == '/' {
-                if !prev_slash {
-                    out.push('/');
+        let is_abs = raw.starts_with('/');
+        let mut stack: Vec<&str> = Vec::new();
+        for comp in raw.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    if is_abs || stack.last().is_some_and(|&c| c != "..") {
+                        stack.pop();
+                    } else {
+                        stack.push("..");
+                    }
                 }
-                prev_slash = true;
-            } else {
-                out.push(ch);
-                prev_slash = false;
+                other => stack.push(other),
             }
         }
-        if out.len() > 1 && out.ends_with('/') {
-            out.pop();
+        if is_abs {
+            if stack.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", stack.join("/"))
+            }
+        } else if stack.is_empty() {
+            ".".to_string()
+        } else {
+            stack.join("/")
         }
-        out
     }
 
-    /// 规范化 `/proc/<pid>/...` 为 `/proc/self/...` 并清理斜杠
+    /// 严格按路径组件边界剥离只读挂载前缀（要求绝对路径、禁止 `..` 组件、避免 `/system` 误匹配 `/system2`）
+    fn strip_mount_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+        if !path.starts_with('/') {
+            return None;
+        }
+        let norm = Self::clean_path(prefix);
+        let rel = if norm == "/" {
+            path.trim_start_matches('/')
+        } else if path == norm {
+            ""
+        } else {
+            path.strip_prefix(&norm)
+                .and_then(|rest| rest.strip_prefix('/'))?
+        };
+        if rel.split('/').any(|c| c == "..") {
+            return None;
+        }
+        Some(rel)
+    }
+
+    /// 规范化 `/proc/<pid>` 与 `/proc/<pid>/...` 为 `/proc/self...` 并清理斜杠（非空相对路径统一锚定至 `/` 防 `..` 逃逸）
     fn normalize_path(&self, raw: &str) -> String {
-        let cleaned = Self::clean_path(raw);
-        let pid_prefix = format!("/proc/{}/", self.pid);
+        if raw.is_empty() {
+            return String::new();
+        }
+        let cleaned = if raw.starts_with('/') {
+            Self::clean_path(raw)
+        } else {
+            Self::clean_path(&format!("/{raw}"))
+        };
+        let pid_exact = format!("/proc/{}", self.pid);
+        if cleaned == pid_exact {
+            return "/proc/self".to_string();
+        }
+        let pid_prefix = format!("{pid_exact}/");
         if let Some(rest) = cleaned.strip_prefix(&pid_prefix) {
             return format!("/proc/self/{rest}");
         }
         cleaned
+    }
+
+    /// 将 `*at(dirfd, path, ...)` 相对路径结合 `dirfd` 规范化为绝对路径（`AT_FDCWD = -100`）
+    pub fn resolve_at_path(&self, dirfd: i32, raw_path: &str) -> Result<String, i64> {
+        if raw_path.is_empty() {
+            return Err(ENOENT);
+        }
+        if raw_path.starts_with('/') {
+            return Ok(self.normalize_path(raw_path));
+        }
+        const AT_FDCWD: i32 = -100;
+        if dirfd == AT_FDCWD {
+            let abs = format!("/{raw_path}");
+            return Ok(self.normalize_path(&abs));
+        }
+        if self.net.contains_fd(dirfd) {
+            return Err(ENOTDIR);
+        }
+        let base = self.fds.get(&dirfd).ok_or(EBADF)?;
+        if !matches!(base.kind, OpenFileKind::Directory { .. }) {
+            return Err(ENOTDIR);
+        }
+        let joined = if base.path == "/" {
+            format!("/{raw_path}")
+        } else {
+            format!("{}/{raw_path}", base.path.trim_end_matches('/'))
+        };
+        Ok(self.normalize_path(&joined))
+    }
+
+    /// 返回符合 Linux `TASK_COMM_LEN=16`（最多 15 字节）的线程名（Android 按包名尾 15 字节截断）
+    fn task_comm(&self) -> &str {
+        const MAX_COMM: usize = 15;
+        let s = self.package_name.as_str();
+        if s.len() <= MAX_COMM {
+            return s;
+        }
+        let mut start = s.len() - MAX_COMM;
+        while start < s.len() && !s.is_char_boundary(start) {
+            start += 1;
+        }
+        &s[start..]
     }
 
     /// 打开虚拟文件并返回 FD（只读模式便捷封装）
@@ -500,23 +652,48 @@ impl VirtualFs {
             let maps = mem.format_proc_maps().into_bytes();
             return self.alloc_fd(path, OpenFileKind::Buffer { data: maps, cursor: 0 });
         }
-        if path == "/proc/self/status" {
+        if path == "/proc/self/status"
+            || path == format!("/proc/self/task/{}/status", self.pid)
+            || path == format!("/proc/self/task/{}/status", self.tid)
+        {
+            let is_tid_path =
+                self.tid != self.pid && path == format!("/proc/self/task/{}/status", self.tid);
+            let reported_pid = if is_tid_path { self.tid } else { self.pid };
+            let thread_count = if self.tid != self.pid { 2 } else { 1 };
             let status = format!(
-                "Name:\t{}\nUmask:\t0077\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\n",
-                self.package_name,
+                "Name:\t{}\nUmask:\t0077\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\nSeccomp:\t2\n",
+                self.task_comm(),
                 self.pid,
-                self.pid,
+                reported_pid,
                 self.ppid,
                 self.uid,
                 self.uid,
                 self.uid,
-                self.uid
+                self.uid,
+                self.uid,
+                self.uid,
+                self.uid,
+                self.uid,
+                thread_count
             )
             .into_bytes();
             return self.alloc_fd(
                 path,
                 OpenFileKind::Buffer {
                     data: status,
+                    cursor: 0,
+                },
+            );
+        }
+        if path == "/proc/self/comm"
+            || path == format!("/proc/self/task/{}/comm", self.pid)
+            || path == format!("/proc/self/task/{}/comm", self.tid)
+        {
+            let comm = format!("{}\n", self.task_comm()).into_bytes();
+            return self.alloc_fd(
+                path,
+                OpenFileKind::Buffer {
+                    data: comm,
                     cursor: 0,
                 },
             );
@@ -609,9 +786,8 @@ impl VirtualFs {
             }
         } else {
             for (prefix, host_root) in &self.sysroot_mounts {
-                if let Some(rel) = path.strip_prefix(prefix) {
-                    let rel_trimmed = rel.trim_start_matches('/');
-                    let host_path = host_root.join(rel_trimmed);
+                if let Some(rel) = Self::strip_mount_prefix(&path, prefix) {
+                    let host_path = host_root.join(rel);
                     if let Ok(data) = fs::read(&host_path) {
                         if let Some(bus) = &self.tt_bus {
                             bus.record_host_file(&path, &data);
@@ -629,8 +805,7 @@ impl VirtualFs {
             return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
         }
 
-        self.diag.record_missing_file(&path);
-        // 5. 若目标为已知目录，返回目录 FD（支持 openat(..., O_DIRECTORY) + getdents64）
+        // 6. 若目标为已知目录，返回目录 FD（支持 openat(..., O_DIRECTORY) + getdents64）
         if let Some(entries) = self.list_dir(&path) {
             return self.alloc_fd(path, OpenFileKind::Directory { entries, cursor: 0 });
         }
@@ -845,14 +1020,37 @@ impl VirtualFs {
         }
     }
 
-    /// 查询 FD 的 `(st_mode, st_size)`
+    /// 查询 FD 的 `(st_mode, st_size)`（区分目录 `S_IFDIR`、套接字 `S_IFSOCK`、字符设备 `S_IFCHR` 与普通文件 `S_IFREG`）
     pub fn fstat_fd(&self, fd: i32) -> Result<(u32, u64), i64> {
-        let size = self.file_size(fd)?;
-        Ok((0o100644, size))
+        if self.net.contains_fd(fd) {
+            return Ok((0o140777, 0));
+        }
+        let file = self.fds.get(&fd).ok_or(EBADF)?;
+        match &file.kind {
+            OpenFileKind::Directory { .. } => Ok((0o040755, 4096)),
+            OpenFileKind::Urandom | OpenFileKind::StdStream { .. } => Ok((0o020666, 0)),
+            OpenFileKind::Buffer { data, .. } => Ok((0o100644, data.len() as u64)),
+            OpenFileKind::Overlay { .. } => Ok((
+                0o100644,
+                self.overlay_files
+                    .get(&file.path)
+                    .map_or(0, |v| v.len() as u64),
+            )),
+        }
     }
 
-    /// 查询路径的 `(st_mode, st_size)`（区分目录 `S_IFDIR|0755` 与普通文件 `S_IFREG|0644`）
+    /// 查询路径的 `(st_mode, st_size)`（默认跟随符号链接，区分目录 `S_IFDIR|0755` 与普通文件 `S_IFREG|0644`）
     pub fn stat_path(&self, raw_path: &str, mem: &MemoryManager) -> Result<(u32, u64), i64> {
+        self.stat_path_with_follow(raw_path, mem, true)
+    }
+
+    /// 查询路径的 `(st_mode, st_size)`，显式控制是否跟随符号链接（供 `lstat` / `fstatat(AT_SYMLINK_NOFOLLOW)` 使用）
+    pub fn stat_path_with_follow(
+        &self,
+        raw_path: &str,
+        mem: &MemoryManager,
+        follow_symlinks: bool,
+    ) -> Result<(u32, u64), i64> {
         let path = self.normalize_path(raw_path);
         if self.overlay_dirs.contains(&path) {
             return Ok((0o040755, 4096));
@@ -863,10 +1061,34 @@ impl VirtualFs {
         if path == "/proc/self/maps" {
             return Ok((0o100444, mem.format_proc_maps().len() as u64));
         }
+        if path == "/proc/self/task"
+            || path == format!("/proc/self/task/{}", self.pid)
+            || path == format!("/proc/self/task/{}", self.tid)
+            || path == "/proc/self/fd"
+        {
+            return Ok((0o040755, 4096));
+        }
+        if path == "/proc/self/exe" {
+            if !follow_symlinks {
+                return Ok((0o120777, "/system/bin/app_process64".len() as u64));
+            }
+            return Ok((0o100755, 4096));
+        }
+        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
+            if let Ok(fd) = fd_str.parse::<i32>() {
+                if self.fds.contains_key(&fd) || self.net.contains_fd(fd) {
+                    if !follow_symlinks {
+                        return Ok((0o120777, 64));
+                    }
+                    return self.fstat_fd(fd);
+                }
+            }
+        }
         if matches!(
             path.as_str(),
             "/proc/self/status"
                 | "/proc/self/cmdline"
+                | "/proc/self/comm"
                 | "/proc/cpuinfo"
                 | "/proc/meminfo"
                 | "/proc/version"
@@ -877,6 +1099,10 @@ impl VirtualFs {
                 | "/dev/null"
                 | "/dev/ashmem"
         ) || path.starts_with("/dev/log/")
+            || path == format!("/proc/self/task/{}/comm", self.pid)
+            || path == format!("/proc/self/task/{}/status", self.pid)
+            || path == format!("/proc/self/task/{}/comm", self.tid)
+            || path == format!("/proc/self/task/{}/status", self.tid)
         {
             return Ok((0o100444, 0));
         }
@@ -899,11 +1125,22 @@ impl VirtualFs {
             return Err(ENOENT);
         }
         for (prefix, host_root) in &self.sysroot_mounts {
-            if let Some(rel) = path.strip_prefix(prefix) {
-                let host_path = host_root.join(rel.trim_start_matches('/'));
-                if let Ok(meta) = fs::metadata(&host_path) {
-                    let mode = if meta.is_dir() { 0o040755 } else { 0o100644 };
-                    if !meta.is_dir() {
+            if let Some(rel) = Self::strip_mount_prefix(&path, prefix) {
+                let host_path = host_root.join(rel);
+                let meta_res = if follow_symlinks {
+                    fs::metadata(&host_path)
+                } else {
+                    fs::symlink_metadata(&host_path)
+                };
+                if let Ok(meta) = meta_res {
+                    let mode = if !follow_symlinks && meta.file_type().is_symlink() {
+                        0o120777
+                    } else if meta.is_dir() {
+                        0o040755
+                    } else {
+                        0o100644
+                    };
+                    if follow_symlinks && !meta.is_dir() {
                         if let Some(bus) = &self.tt_bus {
                             if let Ok(data) = fs::read(&host_path) {
                                 bus.record_host_file(&path, &data);
@@ -1019,11 +1256,21 @@ impl VirtualFs {
         }
     }
 
-    /// 读取符号链接（如 `/proc/self/exe`）
+    /// 读取符号链接（支持 `/proc/self/exe` 与 `/proc/self/fd/<fd>`）
     pub fn readlink(&self, raw_path: &str) -> Result<String, i64> {
         let path = self.normalize_path(raw_path);
         if path == "/proc/self/exe" {
             return Ok("/system/bin/app_process64".to_string());
+        }
+        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
+            if let Ok(fd) = fd_str.parse::<i32>() {
+                if let Some(f) = self.fds.get(&fd) {
+                    return Ok(f.path.clone());
+                }
+                if self.net.contains_fd(fd) {
+                    return Ok(format!("socket:[{fd}]"));
+                }
+            }
         }
         Err(ENOENT)
     }
@@ -1101,15 +1348,32 @@ impl VirtualFs {
         for f in self.overlay_files.keys() {
             add_path(f, false);
         }
-        // `/proc/self/fd` 动态合成当前打开的 FD 列表
+        // `/proc/self/fd` 与 `/proc/self/task` 动态合成当前进程 FD（含虚拟网络/管道/epoll FD）与主线程目录
         if dir == "/proc/self/fd" {
             exists = true;
             for &fd in self.fds.keys() {
                 map.insert(fd.to_string(), 10); // DT_LNK
             }
+            for fd in self.net.active_fds() {
+                map.insert(fd.to_string(), 10); // DT_LNK
+            }
+        } else if dir == "/proc/self/task" {
+            exists = true;
+            map.insert(self.pid.to_string(), 4); // DT_DIR
+            if self.tid != self.pid {
+                map.insert(self.tid.to_string(), 4);
+            }
+        } else if dir == format!("/proc/self/task/{}", self.pid)
+            || dir == format!("/proc/self/task/{}", self.tid)
+        {
+            exists = true;
+            map.insert("comm".to_string(), 8); // DT_REG
+            map.insert("status".to_string(), 8); // DT_REG
         } else if dir == "/proc/self" {
             exists = true;
             map.insert("fd".to_string(), 4);
+            map.insert("task".to_string(), 4);
+            map.insert("comm".to_string(), 8);
         }
 
         // 只读宿主机挂载目录（离线回放时仅从 replay_host_files 枚举，不访问宿主机磁盘）

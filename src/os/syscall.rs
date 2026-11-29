@@ -168,8 +168,13 @@ where
     match nr {
         SYS_OPENAT => {
             // openat(dirfd, pathname, flags, mode)
-            let path = read_guest_c_string(uc, args[1], 512);
+            let dirfd = args[0] as i32;
+            let raw_path = read_guest_c_string(uc, args[1], 512);
             let (mem, vfs) = get_state(uc.get_data_mut());
+            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             vfs.open_with_flags(&path, args[2] as u32, mem)
         }
         SYS_CLOSE => {
@@ -208,9 +213,14 @@ where
             vfs.write(fd, &buf)
         }
         SYS_READLINKAT => {
-            let path = read_guest_c_string(uc, args[1], 512);
+            let dirfd = args[0] as i32;
+            let raw_path = read_guest_c_string(uc, args[1], 512);
             let target = {
                 let (_, vfs) = get_state(uc.get_data_mut());
+                let path = match vfs.resolve_at_path(dirfd, &raw_path) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
                 match vfs.readlink(&path) {
                     Ok(t) => t,
                     Err(e) => return e,
@@ -297,13 +307,23 @@ where
             vfs.ftruncate(fd, len)
         }
         SYS_MKDIRAT => {
-            let path = read_guest_c_string(uc, args[1], 512);
+            let dirfd = args[0] as i32;
+            let raw_path = read_guest_c_string(uc, args[1], 512);
             let (_, vfs) = get_state(uc.get_data_mut());
+            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             vfs.mkdir(&path)
         }
         SYS_UNLINKAT => {
-            let path = read_guest_c_string(uc, args[1], 512);
+            let dirfd = args[0] as i32;
+            let raw_path = read_guest_c_string(uc, args[1], 512);
             let (_, vfs) = get_state(uc.get_data_mut());
+            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             vfs.unlink(&path)
         }
         SYS_STATFS | SYS_FSTATFS => {
@@ -322,13 +342,35 @@ where
             0
         }
         SYS_NEWFSTATAT => {
-            let path = read_guest_c_string(uc, args[1], 512);
+            let dirfd = args[0] as i32;
+            let raw_path = read_guest_c_string(uc, args[1], 512);
             let stat_buf = args[2];
+            let flags = args[3];
+            const AT_FDCWD: i32 = -100;
+            const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+            const AT_EMPTY_PATH: u64 = 0x1000;
+            let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
             let (mode, size) = {
                 let (mem, vfs) = get_state(uc.get_data_mut());
-                match vfs.stat_path(&path, mem) {
-                    Ok(s) => s,
-                    Err(e) => return e,
+                if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+                    let res = if dirfd == AT_FDCWD {
+                        vfs.stat_path_with_follow("/", mem, follow_symlinks)
+                    } else {
+                        vfs.fstat_fd(dirfd)
+                    };
+                    match res {
+                        Ok(s) => s,
+                        Err(e) => return e,
+                    }
+                } else {
+                    let path = match vfs.resolve_at_path(dirfd, &raw_path) {
+                        Ok(p) => p,
+                        Err(e) => return e,
+                    };
+                    match vfs.stat_path_with_follow(&path, mem, follow_symlinks) {
+                        Ok(s) => s,
+                        Err(e) => return e,
+                    }
                 }
             };
             let mut st = [0u8; 128];

@@ -22,6 +22,8 @@ use crate::jni::{
 thread_local! {
     pub(crate) static CURRENT_JS_CTX: Cell<Option<NonNull<JSContext>>> = const { Cell::new(None) };
     static ACTIVE_OBJECTS: Cell<Option<NonNull<ObjectTable>>> = const { Cell::new(None) };
+    /// 进入 JS JNI 回调前的 `ObjectTable.next_handle()` 水位，用于区分“返回既有句柄”与“回调内新建句柄”
+    static HOOK_PRE_NEXT_HANDLE: Cell<u64> = const { Cell::new(0) };
 }
 
 /// RAII 守卫：在 Rust 调入 Unicorn 执行期间暴露当前线程的 QuickJS `JSContext`
@@ -50,19 +52,26 @@ pub(crate) fn current_js_ctx() -> Option<NonNull<JSContext>> {
 /// RAII 守卫：在 JS JNI 回调执行期间暴露当前活跃的 `ObjectTable`，避免 `ScriptHost` 重入借用冲突
 struct ActiveObjectsGuard {
     prev: Option<NonNull<ObjectTable>>,
+    prev_next_handle: u64,
 }
 
 impl ActiveObjectsGuard {
     fn enter(objects: &mut ObjectTable) -> Self {
+        let pre_next = objects.next_handle();
         let ptr = NonNull::from(objects);
         let prev = ACTIVE_OBJECTS.with(|cell| cell.replace(Some(ptr)));
-        Self { prev }
+        let prev_next_handle = HOOK_PRE_NEXT_HANDLE.with(|cell| cell.replace(pre_next));
+        Self {
+            prev,
+            prev_next_handle,
+        }
     }
 }
 
 impl Drop for ActiveObjectsGuard {
     fn drop(&mut self) {
         ACTIVE_OBJECTS.with(|cell| cell.set(self.prev));
+        HOOK_PRE_NEXT_HANDLE.with(|cell| cell.set(self.prev_next_handle));
     }
 }
 
@@ -339,13 +348,18 @@ impl JsJniHandler {
                     return true;
                 }
                 Err(err) => {
+                    let detail = crate::script::hooks::format_js_error(&js_ctx, err);
                     tracing::error!(
                         target: "runidbg::jni",
                         class = %norm_cls,
                         method = %method.name,
                         sig = %method.sig,
-                        error = %err,
+                        error = %detail,
                         "JS JNI 回调异常"
+                    );
+                    eprintln!(
+                        "[JS JNI HOOK ERROR] {norm_cls}.{}{}: {detail}",
+                        method.name, method.sig
                     );
                     crate::jni::env::set_last_jni_hook_id(Some(hook_id));
                     return true;
@@ -402,10 +416,28 @@ impl JsJniHandler {
                     }
                     let _ = info.set("args", js_args);
                 }
-                if let Ok(ret) = func.call::<_, Value<'js>>((info,)) {
-                    if !ret.is_undefined() {
-                        f(&js_ctx, ret, ctx_jni.objects);
-                        return true;
+                match func.call::<_, Value<'js>>((info,)) {
+                    Ok(ret) => {
+                        if !ret.is_undefined() {
+                            f(&js_ctx, ret, ctx_jni.objects);
+                            return true;
+                        }
+                    }
+                    Err(err) => {
+                        let detail = crate::script::hooks::format_js_error(&js_ctx, err);
+                        tracing::error!(
+                            target: "runidbg::jni",
+                            kind = %kind,
+                            class = %norm_cls,
+                            method = %method.name,
+                            sig = %method.sig,
+                            error = %detail,
+                            "JS JNI onUnhandled 回调异常"
+                        );
+                        eprintln!(
+                            "[JS JNI onUnhandled ERROR] {kind} {class_name}.{}{}: {detail}",
+                            method.name, method.sig
+                        );
                     }
                 }
             }
@@ -467,6 +499,17 @@ fn jvalue_to_js<'js>(
 }
 
 fn js_to_jobject<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObjectRef {
+    let r = js_to_jobject_inner(val, objects);
+    let pre_next = HOOK_PRE_NEXT_HANDLE.with(Cell::get);
+    // 仅对 ObjectTable 句柄空间 (>= 0x1000_0001) 中在本次 Hook 之前已分配的句柄追加 retain_local，
+    // 保留用户手工返回的低位占位桩句柄 (< 0x1000_0001) 而不误清零
+    if r.0 >= 0x1000_0001 && pre_next != 0 && r.0 < pre_next {
+        return objects.retain_local(r);
+    }
+    r
+}
+
+fn js_to_jobject_inner<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObjectRef {
     if val.is_null() || val.is_undefined() {
         return JObjectRef::NULL;
     }
@@ -526,7 +569,7 @@ fn js_to_jobject<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObjectRef 
         for i in 0..arr.len() {
             let elem = arr
                 .get::<Value<'js>>(i)
-                .map(|v| js_to_jobject(v, objects))
+                .map(|v| js_to_jobject_inner(v, objects))
                 .unwrap_or(JObjectRef::NULL);
             elems.push(elem);
         }
@@ -974,12 +1017,25 @@ impl JniHandler for JsJniHandler {
         args: &[JValue],
     ) -> JObjectRef {
         let mut out = JObjectRef::NULL;
-        if self.invoke_js(ctx, "NewObject", class_name, None, method, args, |_, v, objs| {
+        if self.invoke_hook(ctx, class_name, None, method, args, |_, v, objs| {
             out = js_to_jobject(v, objs);
         }) {
             return out;
         }
-        crate::jni::handler::default_new_object(ctx, class_name, method, args)
+        if let Some(builtin) =
+            crate::jni::handler::try_default_new_object(ctx, class_name, method, args)
+        {
+            return builtin;
+        }
+        if self.invoke_unhandled(ctx, "NewObject", class_name, None, method, args, |_, v, objs| {
+            out = js_to_jobject(v, objs);
+        }) {
+            return out;
+        }
+        ctx.objects.add_local(crate::jni::JObject::Custom {
+            class_name: class_name.to_string(),
+            fields: Default::default(),
+        })
     }
 
     fn get_object_field(
@@ -1240,25 +1296,17 @@ impl JniHandler for JsJniHandler {
         };
         let mut out = JObjectRef::NULL;
         let is_char_array = field.sig == "[C";
-        if self.invoke_js(
-            ctx,
-            "GetStaticObjectField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, objs| {
-                if is_char_array {
-                    if let Some(s) = v.as_string() {
-                        if let Ok(rust_s) = s.to_string() {
-                            out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
-                            return;
-                        }
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, objs| {
+            if is_char_array {
+                if let Some(s) = v.as_string() {
+                    if let Ok(rust_s) = s.to_string() {
+                        out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
+                        return;
                     }
                 }
-                out = js_to_jobject(v, objs);
-            },
-        ) {
+            }
+            out = js_to_jobject(v, objs);
+        }) {
             return out;
         }
         JObjectRef::NULL
@@ -1277,15 +1325,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = false;
-        self.invoke_js(
-            ctx,
-            "GetStaticBooleanField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_bool(&v),
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_bool(&v);
+        });
         out
     }
 
@@ -1302,15 +1344,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i8;
-        self.invoke_js(
-            ctx,
-            "GetStaticByteField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_i64(&v) as i8,
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as i8;
+        });
         out
     }
 
@@ -1327,15 +1363,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0u16;
-        self.invoke_js(
-            ctx,
-            "GetStaticCharField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_i64(&v) as u16,
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as u16;
+        });
         out
     }
 
@@ -1352,15 +1382,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i16;
-        self.invoke_js(
-            ctx,
-            "GetStaticShortField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_i64(&v) as i16,
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as i16;
+        });
         out
     }
 
@@ -1377,15 +1401,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i32;
-        self.invoke_js(
-            ctx,
-            "GetStaticIntField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_i64(&v) as i32,
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as i32;
+        });
         out
     }
 
@@ -1402,15 +1420,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i64;
-        self.invoke_js(
-            ctx,
-            "GetStaticLongField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_i64(&v),
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v);
+        });
         out
     }
 
@@ -1427,15 +1439,9 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0.0f32;
-        self.invoke_js(
-            ctx,
-            "GetStaticFloatField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_f64(&v) as f32,
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_f64(&v) as f32;
+        });
         out
     }
 
@@ -1452,15 +1458,55 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0.0f64;
-        self.invoke_js(
-            ctx,
-            "GetStaticDoubleField",
-            class_name,
-            None,
-            &pseudo,
-            &[],
-            |_, v, _| out = js_to_f64(&v),
-        );
+        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_f64(&v);
+        });
         out
+    }
+
+    fn on_unhandled_static_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        kind: &str,
+        class_name: &str,
+        field: &FieldDesc,
+    ) -> Option<JValue> {
+        let pseudo = MethodDesc {
+            class_name: field.class_name.clone(),
+            name: field.name.clone(),
+            sig: field.sig.clone(),
+            is_static: true,
+        };
+        let is_char_array = field.sig == "[C";
+        let mut out: Option<JValue> = None;
+        if self.invoke_unhandled(ctx, kind, class_name, None, &pseudo, &[], |_, v, objs| {
+            out = Some(match kind {
+                "GetStaticObjectField" => {
+                    if is_char_array {
+                        if let Some(s) = v.as_string() {
+                            if let Ok(rust_s) = s.to_string() {
+                                out = Some(JValue::Object(
+                                    objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>()),
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    JValue::Object(js_to_jobject(v, objs))
+                }
+                "GetStaticBooleanField" => JValue::Boolean(js_to_bool(&v)),
+                "GetStaticByteField" => JValue::Byte(js_to_i64(&v) as i8),
+                "GetStaticCharField" => JValue::Char(js_to_i64(&v) as u16),
+                "GetStaticShortField" => JValue::Short(js_to_i64(&v) as i16),
+                "GetStaticIntField" => JValue::Int(js_to_i64(&v) as i32),
+                "GetStaticLongField" => JValue::Long(js_to_i64(&v)),
+                "GetStaticFloatField" => JValue::Float(js_to_f64(&v) as f32),
+                "GetStaticDoubleField" => JValue::Double(js_to_f64(&v)),
+                _ => JValue::Void,
+            });
+        }) {
+            return out;
+        }
+        None
     }
 }

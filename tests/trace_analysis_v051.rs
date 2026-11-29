@@ -840,3 +840,198 @@ fn test_js_trace_pause_resume_reentrant_inside_hook_attach() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_crypto_scan_suppresses_jni_onload_8b_xor_false_positives() {
+    let dir = make_temp_dir("crypto_scan_xor_fp");
+    let idx_path = dir.join("xor.idx");
+    let ext_path = dir.join("xor.ext");
+
+    let mut emu = AndroidEmulator::builder()
+        .package_name("com.test.cryptoscan")
+        .build()
+        .expect("build emu");
+
+    let code_base = 0x5200_0000u64;
+    let data_base = 0x5210_0000u64;
+    emu.uc_mut()
+        .mem_map(
+            code_base,
+            0x4000,
+            unicorn_engine::unicorn_const::Prot::READ | unicorn_engine::unicorn_const::Prot::EXEC,
+        )
+        .unwrap();
+    emu.uc_mut()
+        .mem_map(
+            data_base,
+            0x4000,
+            unicorn_engine::unicorn_const::Prot::READ | unicorn_engine::unicorn_const::Prot::WRITE,
+        )
+        .unwrap();
+
+    // 构造模拟 JNI_OnLoad 的 8B-key 字符串原地 XOR 解密：
+    // 故意让密文里包含 AES_SBOX_HEAD 的 7 个字节 (0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f) 并混入其它非 S-Box 字节，
+    // 且原地写回解密后的 ASCII 串——旧逻辑会误报 AES (S-Box)（甚至长循环时误报 RC4），新逻辑必须 0 误报！
+    let enc_buf = data_base;
+    let key_buf = data_base + 0x200;
+    let key: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut cipher = vec![0u8; 32];
+    cipher[0..7].copy_from_slice(&[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f]);
+    for (i, slot) in cipher[7..].iter_mut().enumerate() {
+        let plain = b'a' + ((i as u8) % 26);
+        *slot = plain ^ key[(i + 7) % 8];
+    }
+    emu.uc_mut().mem_write(enc_buf, &cipher).unwrap();
+    emu.uc_mut().mem_write(key_buf, &key).unwrap();
+
+    let asm = r#"
+        mov x3, #0
+    loop:
+        cmp x3, #32
+        b.ge done
+        ldrb w4, [x0, x3]
+        and x5, x3, #7
+        ldrb w6, [x1, x5]
+        eor w4, w4, w6
+        strb w4, [x0, x3]
+        add x3, x3, #1
+        b loop
+    done:
+        ret
+    "#;
+    let bytes = assemble(asm, code_base).expect("assemble xor loop");
+    emu.uc_mut().mem_write(code_base, &bytes).unwrap();
+
+    let tracer =
+        BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 8192, TraceLevel::Full).unwrap();
+    emu.set_tracer(tracer).unwrap();
+    let _ = emu.call_address(code_base, &[enc_buf, key_buf]).unwrap();
+    emu.detach_tracer().unwrap();
+
+    let reader = TraceReader::open(&idx_path, Some(&ext_path)).unwrap();
+    let groups = reader.scan_crypto();
+    assert!(
+        !groups.iter().any(|g| g.algorithm.contains("AES")),
+        "8B-key 字符串原地 XOR 解密不应误报 AES (S-Box): {groups:?}"
+    );
+    assert!(
+        !groups.iter().any(|g| g.algorithm.contains("RC4")),
+        "短字符串原地 XOR 解密不应误报 RC4: {groups:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_crypto_scan_detects_unaligned_rc4_and_high_offset_aes_sbox() {
+    let dir = make_temp_dir("crypto_scan_unaligned_rc4_sbox");
+    let idx_path = dir.join("crypto.idx");
+    let ext_path = dir.join("crypto.ext");
+
+    let mut emu = AndroidEmulator::builder()
+        .package_name("com.test.cryptoscan2")
+        .build()
+        .expect("build emu");
+
+    let code_base = 0x5300_0000u64;
+    let data_base = 0x5310_0000u64;
+    emu.uc_mut()
+        .mem_map(
+            code_base,
+            0x4000,
+            unicorn_engine::unicorn_const::Prot::READ | unicorn_engine::unicorn_const::Prot::EXEC,
+        )
+        .unwrap();
+    emu.uc_mut()
+        .mem_map(
+            data_base,
+            0x4000,
+            unicorn_engine::unicorn_const::Prot::READ | unicorn_engine::unicorn_const::Prot::WRITE,
+        )
+        .unwrap();
+
+    // 1) 在 data_base + 0x1000 放置完整 FIPS-197 AES S-Box，但仅访问偏移 20..40（覆盖旧版 16B HEAD 之外的高偏移）
+    const FIPS_AES_SBOX: [u8; 256] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+        0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+        0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+        0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+        0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+        0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+        0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+        0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+        0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+        0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+        0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+        0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+        0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+        0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+        0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+    ];
+    let sbox_addr = data_base + 0x1000;
+    emu.uc_mut().mem_write(sbox_addr, &FIPS_AES_SBOX).unwrap();
+
+    // 2) 在非 256B 对齐地址 data_base + 0x80 执行标准 RC4 KSA（256 次初始化写 + 256 次交换写 = 768 次写）
+    let rc4_addr = data_base + 0x80;
+
+    let asm = r#"
+        // Part A: 读 AES S-Box[20..40]
+        mov x2, #20
+    sbox_loop:
+        cmp x2, #40
+        b.ge rc4_init
+        ldrb w3, [x0, x2]
+        add x2, x2, #1
+        b sbox_loop
+
+    rc4_init:
+        mov x2, #0
+    init_loop:
+        cmp x2, #256
+        b.ge rc4_ksa
+        strb w2, [x1, x2]
+        add x2, x2, #1
+        b init_loop
+
+    rc4_ksa:
+        mov x2, #0
+        mov x3, #0
+    ksa_loop:
+        cmp x2, #256
+        b.ge done
+        ldrb w4, [x1, x2]
+        add w3, w3, w4
+        add w3, w3, #37
+        and w3, w3, #255
+        mov x5, x3
+        ldrb w6, [x1, x5]
+        strb w6, [x1, x2]
+        strb w4, [x1, x5]
+        add x2, x2, #1
+        b ksa_loop
+    done:
+        ret
+    "#;
+    let bytes = assemble(asm, code_base).expect("assemble sbox + unaligned rc4");
+    emu.uc_mut().mem_write(code_base, &bytes).unwrap();
+
+    let tracer =
+        BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 32768, 65536, TraceLevel::Full).unwrap();
+    emu.set_tracer(tracer).unwrap();
+    let _ = emu.call_address(code_base, &[sbox_addr, rc4_addr]).unwrap();
+    emu.detach_tracer().unwrap();
+
+    let reader = TraceReader::open(&idx_path, Some(&ext_path)).unwrap();
+    let groups = reader.scan_crypto();
+    assert!(
+        groups.iter().any(|g| g.algorithm == "AES (S-Box)"),
+        "仅查表偏移 20..40 的 AES S-Box 必须检出: {groups:?}"
+    );
+    assert!(
+        groups.iter().any(|g| g.algorithm == "RC4 (256B-State)"),
+        "跨 256B 页边界的非对齐 RC4 S[256] 必须检出: {groups:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

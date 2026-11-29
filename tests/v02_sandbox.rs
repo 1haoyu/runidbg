@@ -169,12 +169,14 @@ fn test_svc_syscall_open_read_proc_status_and_getpid() {
     let pid = uc.reg_read(RegisterARM64::X0).unwrap();
     assert_eq!(pid, 10420);
 
-    // 校验 /proc/self/status 包含 TracerPid: 0 与包名
+    // 校验 /proc/self/status 包含 TracerPid: 0、Seccomp: 2 与按 TASK_COMM_LEN(15B) 尾截断的进程名
     let mut status_buf = [0u8; 200];
     uc.mem_read(data_addr + 0x100, &mut status_buf).unwrap();
     let status_str = String::from_utf8_lossy(&status_buf);
     assert!(
-        status_str.contains("TracerPid:\t0") && status_str.contains("com.sandbox.test"),
+        status_str.contains("TracerPid:\t0")
+            && status_str.contains("Name:\tom.sandbox.test")
+            && status_str.contains("Seccomp:\t2"),
         "读取到的 /proc/self/status 内容异常:\n{status_str}"
     );
 

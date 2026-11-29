@@ -83,6 +83,7 @@ pub enum HleBuiltin {
     Lseek,
     Fstat,
     Stat,
+    Lstat,
     Ftruncate,
     Access,
     Mkdir,
@@ -247,6 +248,21 @@ pub enum HleBuiltin {
     SystemPropertyFind,
     SystemPropertyRead,
     SystemPropertyReadCallback,
+    // 进程管道 stdio API
+    Popen,
+    Pclose,
+    // 轻量 libEGL / libGLESv2 桩（关联 DeviceProfile 返回真实 GPU 指纹）
+    EglGetDisplay,
+    EglInitialize,
+    EglChooseConfig,
+    EglCreateContext,
+    EglCreatePbufferSurface,
+    EglMakeCurrent,
+    EglSimpleTrue,
+    EglGetError,
+    EglQueryString,
+    GlGetString,
+    GlGetIntegerv,
     // 未实现的外部符号占位桩（触发时打印告警并返回 0，避免直接跳空指针崩溃）
     UnimplementedStub(String),
 }
@@ -302,7 +318,8 @@ impl HleBuiltin {
             "pwrite" | "pwrite64" => Some(Self::Pwrite),
             "lseek" | "lseek64" => Some(Self::Lseek),
             "fstat" | "fstat64" => Some(Self::Fstat),
-            "stat" | "stat64" | "lstat" | "lstat64" => Some(Self::Stat),
+            "stat" | "stat64" => Some(Self::Stat),
+            "lstat" | "lstat64" => Some(Self::Lstat),
             "ftruncate" | "ftruncate64" => Some(Self::Ftruncate),
             "access" => Some(Self::Access),
             "mkdir" => Some(Self::Mkdir),
@@ -452,6 +469,8 @@ impl HleBuiltin {
             "fdopen" => Some(Self::Fdopen),
             "freopen" | "freopen64" => Some(Self::Freopen),
             "fclose" => Some(Self::Fclose),
+            "popen" => Some(Self::Popen),
+            "pclose" => Some(Self::Pclose),
             "fread" | "__fread_chk" | "fread_unlocked" => Some(Self::Fread),
             "fwrite" | "__fwrite_chk" | "fwrite_unlocked" => Some(Self::Fwrite),
             "fgets" | "fgets_unlocked" => Some(Self::Fgets),
@@ -538,6 +557,22 @@ impl HleBuiltin {
             | "pthread_condattr_getclock"
             | "pthread_condattr_destroy"
             | "pthread_key_delete" => Some(Self::NoopZero),
+            "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
+                Some(Self::EglGetDisplay)
+            }
+            "eglInitialize" => Some(Self::EglInitialize),
+            "eglChooseConfig" => Some(Self::EglChooseConfig),
+            "eglCreateContext" => Some(Self::EglCreateContext),
+            "eglCreatePbufferSurface" | "eglCreateWindowSurface" => {
+                Some(Self::EglCreatePbufferSurface)
+            }
+            "eglMakeCurrent" => Some(Self::EglMakeCurrent),
+            "eglDestroySurface" | "eglDestroyContext" | "eglTerminate" | "eglBindAPI"
+            | "eglReleaseThread" => Some(Self::EglSimpleTrue),
+            "eglGetError" => Some(Self::EglGetError),
+            "eglQueryString" => Some(Self::EglQueryString),
+            "glGetString" => Some(Self::GlGetString),
+            "glGetIntegerv" => Some(Self::GlGetIntegerv),
             _ => None,
         }
     }
@@ -549,6 +584,8 @@ pub(crate) struct StdioStream {
     pub eof: bool,
     pub err: bool,
     pub ungetc_buf: Option<u8>,
+    pub is_popen: bool,
+    pub exit_status: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +636,8 @@ pub struct DlModuleEntry {
     pub name: String,
     pub base_addr: u64,
     pub image_size: u64,
+    pub phdr_addr: u64,
+    pub phnum: u16,
     pub symbols: HashMap<String, u64>,
 }
 
@@ -631,6 +670,12 @@ pub struct TrampolineTable {
     pending_hle_len: usize,
     /// 是否已输出过 `rand()/srand()` 确定性桩告警（每个实例仅提示一次，避免刷屏）
     rand_stub_warned: bool,
+    /// `eglQueryString` / `glGetString` 常驻 Guest C 字符串缓存（避免重复调用泄漏堆）
+    egl_str_cache: HashMap<String, u64>,
+    /// `dl_iterate_phdr` 缓存的 `(dl_phdr_info_array_ptr, count)`（模块变更或快照回滚时清空）
+    dl_phdr_cache: Option<(u64, usize)>,
+    /// 最近一次 EGL 错误码（默认 `0x3000 = EGL_SUCCESS`，`eglGetError()` 读取后复位）
+    last_egl_error: u32,
 }
 
 impl Default for TrampolineTable {
@@ -684,7 +729,59 @@ impl TrampolineTable {
             pending_hle_events: [None, None, None],
             pending_hle_len: 0,
             rand_stub_warned: false,
+            egl_str_cache: HashMap::new(),
+            dl_phdr_cache: None,
+            last_egl_error: 0x3000,
         }
+    }
+
+    /// 清理所有绑定到 Guest 堆指针或瞬态设备状态的缓存（供快照回滚 / 磁带恢复 / 设备画像切换调用，防 UAF）
+    pub(crate) fn clear_transient_caches(&mut self) {
+        self.egl_str_cache.clear();
+        self.dl_phdr_cache = None;
+        self.last_egl_error = 0x3000;
+    }
+
+    /// 捕获与 Guest 堆地址强绑定的 HLE 运行时句柄/状态快照（供 `EmuSnapshot` 恢复，避免回滚后出现悬空 Guest 堆指针）
+    pub(crate) fn capture_snapshot(&self) -> TrampolineSnapshot {
+        TrampolineSnapshot {
+            pthread_keys: self.pthread_keys.clone(),
+            next_pthread_key: self.next_pthread_key,
+            next_pthread_tid: self.next_pthread_tid,
+            pending_threads: self.pending_threads.clone(),
+            pthread_exit_stack: self.pthread_exit_stack.clone(),
+            sigactions: self.sigactions.clone(),
+            sigmask: self.sigmask,
+            mmap_backings: self.mmap_backings.clone(),
+            stdio_streams: self.stdio_streams.clone(),
+            dir_streams: self.dir_streams.clone(),
+            asset_streams: self.asset_streams.clone(),
+            asset_dirs: self.asset_dirs.clone(),
+            prop_infos: self.prop_infos.clone(),
+            last_dlerror: self.last_dlerror.clone(),
+            lcg48_state: self.lcg48_state,
+        }
+    }
+
+    /// 恢复 HLE 运行时句柄/状态快照，并清理不可克隆的宿主机流与瞬态 Guest 指针缓存
+    pub(crate) fn restore_snapshot(&mut self, snap: &TrampolineSnapshot) {
+        self.pthread_keys = snap.pthread_keys.clone();
+        self.next_pthread_key = snap.next_pthread_key;
+        self.next_pthread_tid = snap.next_pthread_tid;
+        self.pending_threads = snap.pending_threads.clone();
+        self.pthread_exit_stack = snap.pthread_exit_stack.clone();
+        self.sigactions = snap.sigactions.clone();
+        self.sigmask = snap.sigmask;
+        self.mmap_backings = snap.mmap_backings.clone();
+        self.stdio_streams = snap.stdio_streams.clone();
+        self.dir_streams = snap.dir_streams.clone();
+        self.asset_streams = snap.asset_streams.clone();
+        self.asset_dirs = snap.asset_dirs.clone();
+        self.prop_infos = snap.prop_infos.clone();
+        self.zlib_streams.clear();
+        self.last_dlerror = snap.last_dlerror.clone();
+        self.lcg48_state = snap.lcg48_state;
+        self.clear_transient_caches();
     }
 
     #[inline]
@@ -715,6 +812,7 @@ impl TrampolineTable {
         } else {
             self.loaded_modules.push(entry);
         }
+        self.dl_phdr_cache = None;
     }
 
     /// 推进标准 POSIX 48-bit LCG (`X_{n+1} = (0x5DEECE66D * X_n + 0xB) mod 2^48`)
@@ -808,7 +906,7 @@ impl TrampolineTable {
             0xD280_0801, // [10] mov x1, #64
             0xAA14_03E2, // [11] mov x2, x20
             0xD63F_0260, // [12] blr x19
-            0xB500_0080, // [13] cbnz x0, [17] (done)
+            0x3500_0080, // [13] cbnz w0, [17] (done; callback returns 32-bit int)
             0x9101_02B5, // [14] add x21, x21, #64
             0xD100_06D6, // [15] sub x22, x22, #1
             0x17FF_FFF8, // [16] b [8] (loop)
@@ -946,6 +1044,7 @@ impl TrampolineTable {
         };
         self.slots.clear();
         self.name_to_addr.clear();
+        self.clear_transient_caches();
         for (idx, name) in state.slot_names.into_iter().enumerate() {
             let addr = TRAMPOLINE_BASE + (idx as u64) * 4;
             let action = HleBuiltin::from_symbol(&name)
@@ -984,6 +1083,26 @@ impl TrampolineTable {
     }
 }
 
+/// HLE 跳板表内存快照（供 `EmuSnapshot` 轻量回滚，保护 Guest 堆地址关联表不发生 UAF/错位）
+#[derive(Debug, Clone)]
+pub(crate) struct TrampolineSnapshot {
+    pthread_keys: HashMap<u32, u64>,
+    next_pthread_key: u32,
+    next_pthread_tid: u64,
+    pending_threads: HashMap<u64, (u64, u64)>,
+    pthread_exit_stack: Vec<(u64, u64)>,
+    sigactions: HashMap<i32, [u8; 32]>,
+    sigmask: u64,
+    mmap_backings: HashMap<u64, MmapFileBacking>,
+    stdio_streams: HashMap<u64, StdioStream>,
+    dir_streams: HashMap<u64, DirStream>,
+    asset_streams: HashMap<u64, AssetStream>,
+    asset_dirs: HashMap<u64, AssetDirStream>,
+    prop_infos: HashMap<u64, PropInfoEntry>,
+    last_dlerror: Option<String>,
+    lcg48_state: u64,
+}
+
 /// HLE 跳板表可序列化状态（供 `.rtape` 磁带持久化与跨后端重写）
 #[derive(Debug, Clone)]
 pub(crate) struct TrampolineTapeState {
@@ -1005,6 +1124,14 @@ pub(crate) struct TrampolineTapeState {
     pub loaded_modules: Vec<DlModuleEntry>,
     pub lcg48_state: u64,
     pub errno_addr: u64,
+}
+
+/// 清零 152 字节 Guest `FILE` 结构体并同步写入 Bionic/简化偏移的 `_file` fd 字段（`+0x00` 与 `+0x12`）
+fn write_bionic_file_struct<B: CpuBackend + ?Sized>(uc: &mut B, fp: u64, fd: i32) {
+    let mut buf = [0u8; 152];
+    buf[0..4].copy_from_slice(&fd.to_le_bytes());
+    buf[0x12..0x14].copy_from_slice(&(fd as i16).to_le_bytes());
+    let _ = uc.mem_write(fp, &buf);
 }
 
 /// 解析 C 风格十进制有符号整数前缀（兼容 `atoi` / `atol` / `atoll`）
@@ -2333,11 +2460,15 @@ where
                 Err(e) => c_errno_ret(uc, errno_addr, e),
             }
         }
-        HleBuiltin::Stat => {
+        builtin @ (HleBuiltin::Stat | HleBuiltin::Lstat) => {
+            let follow_symlinks = matches!(builtin, HleBuiltin::Stat);
             let path = read_guest_cstr(uc, x0, 512);
             let (errno_addr, res) = {
                 let (table, mem, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.stat_path(&path, mem))
+                (
+                    table.errno_addr,
+                    vfs.stat_path_with_follow(&path, mem, follow_symlinks),
+                )
             };
             match res {
                 Ok((mode, size)) => {
@@ -2566,15 +2697,32 @@ where
             let (table, _, _) = get_state(uc.get_data_mut());
             table.errno_addr
         }
-        HleBuiltin::Getauxval => match x0 {
-            6 => PAGE_SIZE, // AT_PAGESZ
-            16 | 26 => 0,   // AT_HWCAP / AT_HWCAP2（关闭可选硬件扩展以走纯兼容路径）
-            other => {
-                let (_, _, vfs) = get_state(uc.get_data_mut());
-                vfs.diag().record_missing_auxv(other);
-                0
+        HleBuiltin::Getauxval => {
+            let (val, errno_addr, errno_opt) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                let eaddr = table.errno_addr;
+                if let Some(v) = vfs.get_auxv(x0) {
+                    (v, eaddr, None)
+                } else {
+                    match x0 {
+                        6 => (PAGE_SIZE, eaddr, None),            // AT_PAGESZ
+                        11..=14 => (u64::from(vfs.uid), eaddr, None), // AT_UID / AT_EUID / AT_GID / AT_EGID
+                        16 | 26 => (0, eaddr, None),              // AT_HWCAP / AT_HWCAP2（默认 0，可用 set_auxv 覆写）
+                        23 => (0, eaddr, None),                   // AT_SECURE
+                        other => {
+                            vfs.diag().record_missing_auxv(other);
+                            (0, eaddr, Some(2i32)) // ENOENT（仅未命中时按 glibc/Bionic 语义设置 errno）
+                        }
+                    }
+                }
+            };
+            if let Some(errno_val) = errno_opt {
+                if errno_addr != 0 {
+                    let _ = uc.mem_write(errno_addr, &errno_val.to_le_bytes());
+                }
             }
-        },
+            val
+        }
         HleBuiltin::Getpagesize => PAGE_SIZE,
         HleBuiltin::Sysconf => match x0 as i32 {
             39 | 40 => PAGE_SIZE, // Bionic _SC_PAGESIZE / _SC_PAGE_SIZE
@@ -3422,16 +3570,16 @@ where
             let path = read_guest_cstr(uc, x0, 1024);
             let mode = read_guest_cstr(uc, x1, 32);
             let (flags, append) = stdio_mode_to_flags(&mode);
-            let fp = {
+            let (fp, fd_val) = {
                 let (table, mem, vfs) = get_state(uc.get_data_mut());
                 let fd = vfs.open_with_flags(&path, flags, mem);
                 if fd < 0 {
-                    0
+                    (0u64, -1i32)
                 } else {
                     if append {
                         let _ = vfs.lseek(fd as i32, 0, 2);
                     }
-                    let handle = mem.alloc_heap(16).unwrap_or(0);
+                    let handle = mem.alloc_heap(152).unwrap_or(0);
                     if handle != 0 {
                         table.stdio_streams.insert(
                             handle,
@@ -3440,20 +3588,19 @@ where
                                 eof: false,
                                 err: false,
                                 ungetc_buf: None,
+                                is_popen: false,
+                                exit_status: 0,
                             },
                         );
+                        (handle, fd as i32)
+                    } else {
+                        let _ = vfs.close(fd as i32);
+                        (0u64, -1i32)
                     }
-                    handle
                 }
             };
             if fp != 0 {
-                let fd_val = get_state(uc.get_data_mut())
-                    .0
-                    .stdio_streams
-                    .get(&fp)
-                    .map(|s| s.fd)
-                    .unwrap_or(-1);
-                let _ = uc.mem_write(fp, &fd_val.to_le_bytes());
+                write_bionic_file_struct(uc, fp, fd_val);
             }
             fp
         }
@@ -3464,7 +3611,7 @@ where
                 if fd < 0 {
                     0
                 } else {
-                    let handle = mem.alloc_heap(16).unwrap_or(0);
+                    let handle = mem.alloc_heap(152).unwrap_or(0);
                     if handle != 0 {
                         table.stdio_streams.insert(
                             handle,
@@ -3473,6 +3620,8 @@ where
                                 eof: false,
                                 err: false,
                                 ungetc_buf: None,
+                                is_popen: false,
+                                exit_status: 0,
                             },
                         );
                     }
@@ -3480,7 +3629,7 @@ where
                 }
             };
             if fp != 0 {
-                let _ = uc.mem_write(fp, &fd.to_le_bytes());
+                write_bionic_file_struct(uc, fp, fd);
             }
             fp
         }
@@ -3489,35 +3638,57 @@ where
             let mode = read_guest_cstr(uc, x1, 32);
             let fp = x2;
             let (flags, append) = stdio_mode_to_flags(&mode);
-            let (table, mem, vfs) = get_state(uc.get_data_mut());
-            if let Some(old) = table.stdio_streams.get(&fp).cloned() {
-                let _ = vfs.close(old.fd);
-            }
-            let fd = vfs.open_with_flags(&path, flags, mem);
-            if fd < 0 {
-                0
-            } else {
-                if append {
-                    let _ = vfs.lseek(fd as i32, 0, 2);
-                }
-                let target = if fp != 0 {
-                    fp
+            let (target, new_fd) = {
+                let (table, mem, vfs) = get_state(uc.get_data_mut());
+                let had_old = if let Some(old) = table.stdio_streams.remove(&fp) {
+                    let _ = vfs.close(old.fd);
+                    true
                 } else {
-                    mem.alloc_heap(16).unwrap_or(0)
+                    false
                 };
-                if target != 0 {
-                    table.stdio_streams.insert(
-                        target,
-                        StdioStream {
-                            fd: fd as i32,
-                            eof: false,
-                            err: false,
-                            ungetc_buf: None,
-                        },
-                    );
+                // 拒绝向未注册/已失效的非空 fp 写入 152 字节 FILE 结构体，防止破坏已释放或重分配的 Guest 堆块
+                if fp != 0 && !had_old {
+                    (0u64, -1i32)
+                } else {
+                    let fd = vfs.open_with_flags(&path, flags, mem);
+                    if fd < 0 {
+                        if had_old && fp != 0 {
+                            mem.free_heap(fp);
+                        }
+                        (0u64, -1i32)
+                    } else {
+                        if append {
+                            let _ = vfs.lseek(fd as i32, 0, 2);
+                        }
+                        let target = if fp != 0 {
+                            fp
+                        } else {
+                            mem.alloc_heap(152).unwrap_or(0)
+                        };
+                        if target != 0 {
+                            table.stdio_streams.insert(
+                                target,
+                                StdioStream {
+                                    fd: fd as i32,
+                                    eof: false,
+                                    err: false,
+                                    ungetc_buf: None,
+                                    is_popen: false,
+                                    exit_status: 0,
+                                },
+                            );
+                            (target, fd as i32)
+                        } else {
+                            let _ = vfs.close(fd as i32);
+                            (0u64, -1i32)
+                        }
+                    }
                 }
-                target
+            };
+            if target != 0 {
+                write_bionic_file_struct(uc, target, new_fd);
             }
+            target
         }
         HleBuiltin::Fclose => {
             let (table, mem, vfs) = get_state(uc.get_data_mut());
@@ -3528,6 +3699,86 @@ where
             } else {
                 0
             }
+        }
+        HleBuiltin::Popen => {
+            // FILE *popen(const char *command, const char *type)
+            if x0 == 0 || x1 == 0 {
+                let eaddr = get_state(uc.get_data_mut()).0.errno_addr;
+                if eaddr != 0 {
+                    let _ = uc.mem_write(eaddr, &22i32.to_le_bytes()); // EINVAL
+                }
+                0
+            } else {
+                let cmd = read_guest_cstr(uc, x0, 1024);
+                let mode = read_guest_cstr(uc, x1, 32);
+                if !matches!(mode.as_str(), "r" | "w" | "re" | "we") {
+                    let eaddr = get_state(uc.get_data_mut()).0.errno_addr;
+                    if eaddr != 0 {
+                        let _ = uc.mem_write(eaddr, &22i32.to_le_bytes()); // EINVAL
+                    }
+                    0
+                } else {
+                    let is_write = mode.starts_with('w');
+                    let (fp, fd_val) = {
+                        let (table, mem, vfs) = get_state(uc.get_data_mut());
+                        let configured = vfs.get_popen_output(&cmd).map(|b| b.to_vec());
+                        let exit_status = if is_write || configured.is_some() {
+                            0
+                        } else {
+                            // 未配置输出的只读命令（如 `which su`）：空输出 + POSIX wait status 退出码 1 (1 << 8)
+                            1 << 8
+                        };
+                        let data = if is_write {
+                            Vec::new()
+                        } else {
+                            configured.unwrap_or_default()
+                        };
+                        let fd = vfs.open_memory_buffer(format!("<popen:{cmd}>"), data);
+                        let handle = mem.alloc_heap(152).unwrap_or(0);
+                        if handle != 0 {
+                            table.stdio_streams.insert(
+                                handle,
+                                StdioStream {
+                                    fd,
+                                    eof: false,
+                                    err: false,
+                                    ungetc_buf: None,
+                                    is_popen: true,
+                                    exit_status,
+                                },
+                            );
+                        } else {
+                            let _ = vfs.close(fd);
+                        }
+                        (handle, fd)
+                    };
+                    if fp != 0 {
+                        write_bionic_file_struct(uc, fp, fd_val);
+                    }
+                    fp
+                }
+            }
+        }
+        HleBuiltin::Pclose => {
+            let (ret_val, errno_addr) = {
+                let (table, mem, vfs) = get_state(uc.get_data_mut());
+                let is_valid_popen = table.stdio_streams.get(&x0).is_some_and(|st| st.is_popen);
+                if is_valid_popen {
+                    if let Some(st) = table.stdio_streams.remove(&x0) {
+                        let _ = vfs.close(st.fd);
+                        mem.free_heap(x0);
+                        (st.exit_status as i64 as u64, 0u64)
+                    } else {
+                        ((-1i64) as u64, table.errno_addr)
+                    }
+                } else {
+                    ((-1i64) as u64, table.errno_addr)
+                }
+            };
+            if errno_addr != 0 {
+                let _ = uc.mem_write(errno_addr, &22i32.to_le_bytes()); // EINVAL
+            }
+            ret_val
         }
         HleBuiltin::Fread => {
             // size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
@@ -3860,6 +4111,10 @@ where
                         | "libc++_shared.so"
                         | "libstdc++.so"
                         | "libnativewindow.so"
+                        | "libEGL.so"
+                        | "libGLESv2.so"
+                        | "libGLESv3.so"
+                        | "libGLESv1_CM.so"
                 ) {
                     table.last_dlerror = None;
                     DL_HANDLE_SYS
@@ -4027,46 +4282,64 @@ where
             if x0 == 0 {
                 0
             } else {
-                let mods: Vec<(String, u64)> = {
-                    let (table, _, _) = get_state(uc.get_data_mut());
-                    table
-                        .loaded_modules
-                        .iter()
-                        .map(|m| (m.name.clone(), m.base_addr))
-                        .collect()
+                let cached = get_state(uc.get_data_mut()).0.dl_phdr_cache;
+                let (arr_ptr, count) = if let Some((ptr, cnt)) = cached {
+                    (ptr, cnt)
+                } else {
+                    let mods: Vec<(String, u64, u64, u16)> = {
+                        let (table, _, _) = get_state(uc.get_data_mut());
+                        table
+                            .loaded_modules
+                            .iter()
+                            .map(|m| (m.name.clone(), m.base_addr, m.phdr_addr, m.phnum))
+                            .collect()
+                    };
+                    if mods.is_empty() {
+                        (0, 0)
+                    } else {
+                        let count = mods.len();
+                        let arr_ptr = {
+                            let (_, mem, _) = get_state(uc.get_data_mut());
+                            mem.alloc_heap((count * 64) as u64).unwrap_or(0)
+                        };
+                        if arr_ptr == 0 {
+                            (0, 0)
+                        } else {
+                            for (i, (name, base, phdr_addr, phnum)) in mods.into_iter().enumerate()
+                            {
+                                let mut nb = name.into_bytes();
+                                nb.push(0);
+                                let nptr = {
+                                    let (_, mem, _) = get_state(uc.get_data_mut());
+                                    mem.alloc_heap(nb.len() as u64).unwrap_or(0)
+                                };
+                                if nptr != 0 {
+                                    let _ = uc.mem_write(nptr, &nb);
+                                }
+                                // ARM64 struct dl_phdr_info:
+                                //   +0x00: Elf64_Addr dlpi_addr (u64)
+                                //   +0x08: const char *dlpi_name (u64)
+                                //   +0x10: const Elf64_Phdr *dlpi_phdr (u64)
+                                //   +0x18: Elf64_Half dlpi_phnum (u16)
+                                let mut entry = [0u8; 64];
+                                entry[0..8].copy_from_slice(&base.to_le_bytes());
+                                entry[8..16].copy_from_slice(&nptr.to_le_bytes());
+                                entry[16..24].copy_from_slice(&phdr_addr.to_le_bytes());
+                                entry[24..26].copy_from_slice(&phnum.to_le_bytes());
+                                let _ = uc.mem_write(arr_ptr + (i as u64) * 64, &entry);
+                            }
+                            get_state(uc.get_data_mut()).0.dl_phdr_cache = Some((arr_ptr, count));
+                            (arr_ptr, count)
+                        }
+                    }
                 };
-                if mods.is_empty() {
+                if arr_ptr == 0 || count == 0 {
                     0
                 } else {
-                    let count = mods.len();
-                    let arr_ptr = {
-                        let (_, mem, _) = get_state(uc.get_data_mut());
-                        mem.alloc_heap((count * 64) as u64).unwrap_or(0)
-                    };
-                    if arr_ptr == 0 {
-                        0
-                    } else {
-                        for (i, (name, base)) in mods.into_iter().enumerate() {
-                            let mut nb = name.into_bytes();
-                            nb.push(0);
-                            let nptr = {
-                                let (_, mem, _) = get_state(uc.get_data_mut());
-                                mem.alloc_heap(nb.len() as u64).unwrap_or(0)
-                            };
-                            if nptr != 0 {
-                                let _ = uc.mem_write(nptr, &nb);
-                            }
-                            // ARM64 struct dl_phdr_info: dlpi_addr @ +0, dlpi_name @ +8, dlpi_phdr @ +16, dlpi_phnum @ +24
-                            let mut entry = [0u8; 64];
-                            entry[0..8].copy_from_slice(&base.to_le_bytes());
-                            entry[8..16].copy_from_slice(&nptr.to_le_bytes());
-                            let _ = uc.mem_write(arr_ptr + (i as u64) * 64, &entry);
-                        }
-                        let _ = uc.reg_write(RegisterARM64::X2, arr_ptr);
-                        let _ = uc.reg_write(RegisterARM64::X3, count as u64);
-                        let _ = uc.reg_write(RegisterARM64::PC, DL_ITERATE_STUB_ADDR);
-                        return;
-                    }
+                    let _ = uc.reg_write(RegisterARM64::X2, arr_ptr);
+                    let _ = uc.reg_write(RegisterARM64::X3, count as u64);
+                    let _ = uc.reg_write(RegisterARM64::PC, DL_ITERATE_STUB_ADDR);
+                    return;
                 }
             }
         }
@@ -4207,11 +4480,14 @@ where
         HleBuiltin::SystemPropertyRead => {
             // int __system_property_read(const prop_info* pi, char* name, char* value)
             let entry = {
-                let (table, _, _) = get_state(uc.get_data_mut());
-                table
-                    .prop_infos
-                    .get(&x0)
-                    .map(|p| (p.name.clone(), p.value.clone()))
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                table.prop_infos.get(&x0).map(|p| {
+                    let live_val = vfs
+                        .get_property(&p.name)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| p.value.clone());
+                    (p.name.clone(), live_val)
+                })
             };
             if let Some((name, val)) = entry {
                 if x1 != 0 {
@@ -4234,14 +4510,36 @@ where
             if x1 == 0 {
                 0
             } else {
-                let ptrs = {
-                    let (table, _, _) = get_state(uc.get_data_mut());
-                    table
-                        .prop_infos
-                        .get(&x0)
-                        .map(|p| (p.name_ptr, p.value_ptr))
+                let resolved = {
+                    let (table, mem, vfs) = get_state(uc.get_data_mut());
+                    if let Some(p) = table.prop_infos.get_mut(&x0) {
+                        let live_val = vfs.get_property(&p.name).map(str::to_string);
+                        let mut write_new: Option<(u64, String)> = None;
+                        if let Some(ref lv) = live_val {
+                            if lv != &p.value {
+                                let alloc_res = if p.value_ptr != 0 && lv.len() <= p.value.len() {
+                                    Some(p.value_ptr)
+                                } else {
+                                    mem.alloc_heap((lv.len() + 1) as u64).ok()
+                                };
+                                if let Some(new_vp) = alloc_res {
+                                    p.value = lv.clone();
+                                    p.value_ptr = new_vp;
+                                    write_new = Some((new_vp, lv.clone()));
+                                }
+                            }
+                        }
+                        Some((p.name_ptr, p.value_ptr, write_new))
+                    } else {
+                        None
+                    }
                 };
-                if let Some((nptr, vptr)) = ptrs {
+                if let Some((nptr, vptr, write_new)) = resolved {
+                    if let Some((vp, lv)) = write_new {
+                        let mut vb = lv.into_bytes();
+                        vb.push(0);
+                        let _ = uc.mem_write(vp, &vb);
+                    }
                     let _ = uc.reg_write(RegisterARM64::X9, x1); // callback
                     let _ = uc.reg_write(RegisterARM64::X0, x2); // cookie
                     let _ = uc.reg_write(RegisterARM64::X1, nptr); // name
@@ -5026,6 +5324,218 @@ where
             } else {
                 (-2i64) as u64
             }
+        }
+        // ---- 轻量 libEGL / libGLESv2 桩（关联 DeviceProfile 输出设备匹配 GPU 指纹） ----
+        HleBuiltin::EglGetDisplay => {
+            get_state(uc.get_data_mut()).0.last_egl_error = 0x3000; // EGL_SUCCESS
+            0x1
+        }
+        HleBuiltin::EglInitialize => {
+            // EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
+            if x0 == 0 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3008; // EGL_BAD_DISPLAY
+                0
+            } else {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3000;
+                if x1 != 0 {
+                    let _ = uc.mem_write(x1, &1i32.to_le_bytes());
+                }
+                if x2 != 0 {
+                    let _ = uc.mem_write(x2, &5i32.to_le_bytes());
+                }
+                1
+            }
+        }
+        HleBuiltin::EglChooseConfig => {
+            // EGLBoolean eglChooseConfig(dpy, attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config)
+            if x0 == 0 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3008; // EGL_BAD_DISPLAY
+                0
+            } else if x4 == 0 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x300C; // EGL_BAD_PARAMETER
+                0
+            } else {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3000;
+                if x2 != 0 && (x3 as i32) > 0 {
+                    let _ = uc.mem_write(x2, &1u64.to_le_bytes());
+                }
+                let _ = uc.mem_write(x4, &1i32.to_le_bytes());
+                1
+            }
+        }
+        HleBuiltin::EglCreateContext => {
+            if x0 == 0 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3008;
+                0
+            } else {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3000;
+                0x2
+            }
+        }
+        HleBuiltin::EglCreatePbufferSurface => {
+            if x0 == 0 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3008;
+                0
+            } else {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3000;
+                0x3
+            }
+        }
+        HleBuiltin::EglMakeCurrent => {
+            if x0 == 0 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3008;
+                0
+            } else {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3000;
+                1
+            }
+        }
+        HleBuiltin::EglSimpleTrue => {
+            get_state(uc.get_data_mut()).0.last_egl_error = 0x3000;
+            1
+        }
+        HleBuiltin::EglGetError => {
+            let table = get_state(uc.get_data_mut()).0;
+            let err = table.last_egl_error;
+            table.last_egl_error = 0x3000; // EGL_SUCCESS
+            u64::from(err)
+        }
+        HleBuiltin::EglQueryString => {
+            // const char *eglQueryString(EGLDisplay dpy, EGLint name)
+            let name_id = x1 as u32;
+            if x0 == 0 && name_id != 0x3055 {
+                get_state(uc.get_data_mut()).0.last_egl_error = 0x3008; // EGL_BAD_DISPLAY
+                0
+            } else {
+                let text_opt: Option<String> = {
+                    let (table, _, vfs) = get_state(uc.get_data_mut());
+                    let dev = vfs.device_profile();
+                    match name_id {
+                        0x3053 => Some(dev.egl_vendor().to_string()),     // EGL_VENDOR
+                        0x3054 => Some(dev.egl_version().to_string()),    // EGL_VERSION
+                        0x3055 => Some(dev.egl_extensions().to_string()), // EGL_EXTENSIONS
+                        0x308D => Some("OpenGL_ES".to_string()),          // EGL_CLIENT_APIS
+                        _ => {
+                            table.last_egl_error = 0x300C; // EGL_BAD_PARAMETER
+                            None
+                        }
+                    }
+                };
+                if let Some(text) = text_opt {
+                    let (ptr, need_write) = {
+                        let (table, mem, _) = get_state(uc.get_data_mut());
+                        if let Some(&cached) = table.egl_str_cache.get(&text) {
+                            table.last_egl_error = 0x3000;
+                            (cached, false)
+                        } else {
+                            let p = mem.alloc_heap((text.len() + 1) as u64).unwrap_or(0);
+                            if p != 0 {
+                                table.egl_str_cache.insert(text.clone(), p);
+                                table.last_egl_error = 0x3000;
+                            } else {
+                                table.last_egl_error = 0x3003; // EGL_BAD_ALLOC
+                            }
+                            (p, p != 0)
+                        }
+                    };
+                    if need_write {
+                        let mut bytes = text.into_bytes();
+                        bytes.push(0);
+                        let _ = uc.mem_write(ptr, &bytes);
+                    }
+                    ptr
+                } else {
+                    0
+                }
+            }
+        }
+        HleBuiltin::GlGetString => {
+            // const GLubyte *glGetString(GLenum name)
+            let name_id = x0 as u32;
+            let text_opt: Option<String> = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                let dev = vfs.device_profile();
+                match name_id {
+                    0x1F00 => Some(dev.gl_vendor().to_string()),                   // GL_VENDOR
+                    0x1F01 => Some(dev.gl_renderer().to_string()),                 // GL_RENDERER
+                    0x1F02 => Some(dev.gl_version().to_string()),                  // GL_VERSION
+                    0x1F03 => Some(dev.gl_extensions().to_string()),               // GL_EXTENSIONS
+                    0x8B8C => Some(dev.gl_shading_language_version().to_string()), // GL_SHADING_LANGUAGE_VERSION
+                    _ => None,
+                }
+            };
+            if let Some(text) = text_opt {
+                let (ptr, need_write) = {
+                    let (table, mem, _) = get_state(uc.get_data_mut());
+                    if let Some(&cached) = table.egl_str_cache.get(&text) {
+                        (cached, false)
+                    } else {
+                        let p = mem.alloc_heap((text.len() + 1) as u64).unwrap_or(0);
+                        if p != 0 {
+                            table.egl_str_cache.insert(text.clone(), p);
+                        }
+                        (p, p != 0)
+                    }
+                };
+                if need_write {
+                    let mut bytes = text.into_bytes();
+                    bytes.push(0);
+                    let _ = uc.mem_write(ptr, &bytes);
+                }
+                ptr
+            } else {
+                0
+            }
+        }
+        HleBuiltin::GlGetIntegerv => {
+            // void glGetIntegerv(GLenum pname, GLint *data)
+            if x1 != 0 {
+                let (num_ext, screen_w, screen_h) = {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    let dev = vfs.device_profile();
+                    (
+                        dev.gl_extensions().split_whitespace().count() as i32,
+                        dev.screen_width as i32,
+                        dev.screen_height as i32,
+                    )
+                };
+                match x0 as u32 {
+                    0x0D33 => {
+                        let _ = uc.mem_write(x1, &16384i32.to_le_bytes()); // GL_MAX_TEXTURE_SIZE
+                    }
+                    0x8869 => {
+                        let _ = uc.mem_write(x1, &16i32.to_le_bytes()); // GL_MAX_VERTEX_ATTRIBS
+                    }
+                    0x8872 => {
+                        let _ = uc.mem_write(x1, &16i32.to_le_bytes()); // GL_MAX_TEXTURE_IMAGE_UNITS
+                    }
+                    0x821B => {
+                        let _ = uc.mem_write(x1, &3i32.to_le_bytes()); // GL_MAJOR_VERSION
+                    }
+                    0x821C => {
+                        let _ = uc.mem_write(x1, &2i32.to_le_bytes()); // GL_MINOR_VERSION
+                    }
+                    0x821D => {
+                        let _ = uc.mem_write(x1, &num_ext.to_le_bytes()); // GL_NUM_EXTENSIONS
+                    }
+                    0x0D3A => {
+                        // GL_MAX_VIEWPORT_DIMS (2 ints)
+                        let mut out = [0u8; 8];
+                        out[0..4].copy_from_slice(&16384i32.to_le_bytes());
+                        out[4..8].copy_from_slice(&16384i32.to_le_bytes());
+                        let _ = uc.mem_write(x1, &out);
+                    }
+                    0x0BA2 => {
+                        // GL_VIEWPORT (4 ints: x, y, width, height)
+                        let mut out = [0u8; 16];
+                        out[8..12].copy_from_slice(&screen_w.to_le_bytes());
+                        out[12..16].copy_from_slice(&screen_h.to_le_bytes());
+                        let _ = uc.mem_write(x1, &out);
+                    }
+                    _ => {} // 未知 pname 保持 *data 原值不覆写
+                }
+            }
+            0
         }
         HleBuiltin::UnimplementedStub(sym) => {
             let (table, _, vfs) = get_state(uc.get_data_mut());

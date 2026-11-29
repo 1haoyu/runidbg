@@ -497,6 +497,8 @@ impl AndroidEmulator {
                     name: m.name.clone(),
                     base_addr: m.base_addr,
                     image_size: m.image_size,
+                    phdr_addr: m.phdr_addr,
+                    phnum: m.phnum,
                     symbols: m.symbols.clone(),
                 })
                 .collect();
@@ -1033,20 +1035,28 @@ impl AndroidEmulator {
         tracer.finalize()
     }
 
-    /// 捕获完整 CPU + 可写内存 + 模拟堆分配器 + JNI 引用表快照（供批量回放或常驻重置）
+    /// 捕获完整 CPU + 可写内存 + 模拟堆分配器 + JNI 引用表 + HLE 句柄表 + VFS FD 表快照（供批量回放或常驻重置）
     pub fn capture_snapshot(&self) -> EmuResult<EmuSnapshot> {
         let data = self.engine.get_data();
-        EmuSnapshot::capture_full(&self.engine, &data.mem, &data.jni)
+        EmuSnapshot::capture_full_with_trampolines(
+            &self.engine,
+            &data.mem,
+            &data.jni,
+            &data.trampolines,
+            &data.vfs,
+        )
     }
 
-    /// 完整回滚至指定快照状态（同步恢复 CPU、可写内存、堆指针/空闲链表与 JNI 引用表）
+    /// 完整回滚至指定快照状态（同步恢复 CPU、可写内存、堆指针/空闲链表、JNI 引用表、HLE 句柄表与 VFS FD 表）
     pub fn restore_snapshot(&mut self, snapshot: &EmuSnapshot) -> EmuResult<()> {
         if self.tt_recorder.is_some() {
             return Err(EmuError::Backend(
                 "时间旅行录制进行中禁止调用 restore_snapshot".to_string(),
             ));
         }
-        snapshot.restore_full(&mut self.engine, |d| (&mut d.mem, &mut d.jni))
+        snapshot.restore_full_with_trampolines(&mut self.engine, |d| {
+            (&mut d.mem, &mut d.jni, &mut d.trampolines, &mut d.vfs)
+        })
     }
 
     /// 捕获完整可持久化磁带状态（稀疏 4KB 非零页 + 通用 ARM64 寄存器 + 全子系统元数据）
@@ -1366,6 +1376,7 @@ impl AndroidEmulator {
         let data = self.engine.get_data_mut();
         data.vfs.apply_device_profile(profile.clone());
         data.jni.set_device_profile(profile);
+        data.trampolines.clear_transient_caches();
     }
 
     /// 获取缺环境自动诊断器（共享引用，可动态开启/关闭/导出补环境脚本）
@@ -1373,14 +1384,44 @@ impl AndroidEmulator {
         self.engine.get_data().vfs.diag()
     }
 
-    /// 从磁盘加载单个 `.dex` 文件到轻量元数据索引并挂载到 VFS，返回解析出的类数量
+    /// 从磁盘加载单个 `.dex` 文件（或 `.apk`/`.zip` 内全部 `classes*.dex`）到轻量元数据索引并挂载到 VFS，返回解析出的类数量
     pub fn load_dex(&mut self, path: impl AsRef<Path>) -> EmuResult<usize> {
         let path_ref = path.as_ref();
+        let bytes = std::fs::read(path_ref)?;
+        let is_zip = bytes.starts_with(b"PK\x03\x04")
+            || bytes.starts_with(b"PK\x05\x06")
+            || path_ref
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("apk") || e.eq_ignore_ascii_case("zip"));
+        if is_zip {
+            #[cfg(feature = "apk")]
+            {
+                let entries = crate::loader::extract_dex_entries_from_apk_bytes(&bytes)?;
+                if entries.is_empty() {
+                    return Err(EmuError::Backend(format!(
+                        "APK/ZIP 中未找到任何 classes*.dex: {}",
+                        path_ref.display()
+                    )));
+                }
+                let mut total = 0usize;
+                for (dex_name, dex_bytes) in entries {
+                    total += self.load_dex_bytes(&dex_name, &dex_bytes)?;
+                }
+                return Ok(total);
+            }
+            #[cfg(not(feature = "apk"))]
+            {
+                return Err(EmuError::Backend(format!(
+                    "当前构建未启用 apk 特性，无法直接从 APK/ZIP 解压 classes*.dex: {}",
+                    path_ref.display()
+                )));
+            }
+        }
         let name = path_ref
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "classes.dex".to_string());
-        let bytes = std::fs::read(path_ref)?;
         self.load_dex_bytes(&name, &bytes)
     }
 

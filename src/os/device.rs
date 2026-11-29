@@ -307,6 +307,57 @@ impl DeviceProfile {
         let max_idx = self.cpu_cores.saturating_sub(1);
         format!("0-{max_idx}\n")
     }
+
+    /// OpenGL ES `GL_VENDOR`（按 SoC 平台自动匹配主流移动 GPU）
+    pub fn gl_vendor(&self) -> &'static str {
+        match self.soc_platform.as_str() {
+            "zuma" => "ARM",
+            _ => "Qualcomm",
+        }
+    }
+
+    /// OpenGL ES `GL_RENDERER`
+    pub fn gl_renderer(&self) -> &'static str {
+        match self.soc_platform.as_str() {
+            "pineapple" => "Adreno (TM) 750",
+            "zuma" => "Mali-G715",
+            _ => "Adreno (TM) 620",
+        }
+    }
+
+    /// OpenGL ES `GL_VERSION`
+    pub fn gl_version(&self) -> &'static str {
+        match self.soc_platform.as_str() {
+            "pineapple" => "OpenGL ES 3.2 V@0744.12 (GIT@a1b2c3d4, Date:05/01/24)",
+            "zuma" => "OpenGL ES 3.2 v1.r47p0-01eac0",
+            _ => "OpenGL ES 3.2 V@0502.0 (GIT@8b7e3f1a, Date:09/15/21)",
+        }
+    }
+
+    /// OpenGL ES `GL_SHADING_LANGUAGE_VERSION`
+    pub fn gl_shading_language_version(&self) -> &'static str {
+        "OpenGL ES GLSL ES 3.20"
+    }
+
+    /// OpenGL ES `GL_EXTENSIONS`
+    pub fn gl_extensions(&self) -> &'static str {
+        "GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 GL_OES_vertex_half_float GL_EXT_texture_format_BGRA8888 GL_EXT_color_buffer_float"
+    }
+
+    /// EGL `EGL_VENDOR`
+    pub fn egl_vendor(&self) -> &'static str {
+        "Android"
+    }
+
+    /// EGL `EGL_VERSION`
+    pub fn egl_version(&self) -> &'static str {
+        "1.5 Android META-EGL"
+    }
+
+    /// EGL `EGL_EXTENSIONS`
+    pub fn egl_extensions(&self) -> &'static str {
+        "EGL_KHR_image EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_KHR_fence_sync EGL_ANDROID_image_native_buffer"
+    }
 }
 
 #[cfg(test)]

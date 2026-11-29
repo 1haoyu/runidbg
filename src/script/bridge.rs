@@ -2095,7 +2095,9 @@ pub(super) fn register_native_bridge<'js>(
                                     jni_trace_event_to_js(&js_ctx, ev),
                                 ) {
                                     if let Err(err) = f.call::<_, Value<'_>>((js_ev,)) {
-                                        eprintln!("[JS JNI EVENT ERROR] {}: {err}", ev.op);
+                                        let detail =
+                                            crate::script::hooks::format_js_error(&js_ctx, err);
+                                        eprintln!("[JS JNI EVENT ERROR] {}: {detail}", ev.op);
                                     }
                                 }
                             },
@@ -2149,13 +2151,49 @@ pub(super) fn register_native_bridge<'js>(
                         with_uc(&ctx, &host, emu_id, |uc| {
                             let mut added_sum = 0usize;
                             for p in &dex_files {
+                                let bytes = fs::read(p).map_err(|e| {
+                                    throw_err(&ctx, format!("读取 DEX 失败 {}: {e}", p.display()))
+                                })?;
+                                #[cfg(feature = "apk")]
+                                {
+                                    let is_zip = bytes.starts_with(b"PK\x03\x04")
+                                        || bytes.starts_with(b"PK\x05\x06")
+                                        || p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                                            e.eq_ignore_ascii_case("apk")
+                                                || e.eq_ignore_ascii_case("zip")
+                                        });
+                                    if is_zip {
+                                        let entries =
+                                            crate::loader::extract_dex_entries_from_apk_bytes(
+                                                &bytes,
+                                            )
+                                            .map_err(|e| throw_err(&ctx, e))?;
+                                        if entries.is_empty() {
+                                            return Err(throw_err(
+                                                &ctx,
+                                                format!("APK/ZIP 中未找到 classes*.dex: {}", p.display()),
+                                            ));
+                                        }
+                                        let data = uc.get_data_mut();
+                                        let pkg = data.vfs.package_name.clone();
+                                        for (dex_name, dex_bytes) in entries {
+                                            data.vfs.add_overlay_file(
+                                                format!("/data/app/{pkg}/{dex_name}"),
+                                                dex_bytes.clone(),
+                                            );
+                                            added_sum += data
+                                                .jni
+                                                .dex_index
+                                                .add_dex_bytes(&dex_bytes)
+                                                .map_err(|e| throw_err(&ctx, e))?;
+                                        }
+                                        continue;
+                                    }
+                                }
                                 let name = p
                                     .file_name()
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| "classes.dex".to_string());
-                                let bytes = fs::read(p).map_err(|e| {
-                                    throw_err(&ctx, format!("读取 DEX 失败 {}: {e}", p.display()))
-                                })?;
                                 let data = uc.get_data_mut();
                                 let pkg = data.vfs.package_name.clone();
                                 data.vfs.add_overlay_file(
@@ -2602,6 +2640,96 @@ pub(super) fn register_native_bridge<'js>(
     {
         let host = Rc::clone(host);
         native.set(
+            "memReadU8",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, addr: Value<'js>| -> rquickjs::Result<f64> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let mut b = [0u8; 1];
+                        uc.mem_read(a, &mut b)
+                            .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
+                        Ok(f64::from(b[0]))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memWriteU8",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      addr: Value<'js>,
+                      v: f64|
+                      -> rquickjs::Result<()> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
+                    if !v.is_finite() || v.fract() != 0.0 || v.abs() > 9_007_199_254_740_991.0 {
+                        return Err(throw_err(&ctx, "memWriteU8 数值必须为安全整数"));
+                    }
+                    let raw = (v as i64) as u8;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.mem_write(a, &[raw])
+                            .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memReadU16",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, addr: Value<'js>| -> rquickjs::Result<f64> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let mut b = [0u8; 2];
+                        uc.mem_read(a, &mut b)
+                            .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
+                        Ok(f64::from(u16::from_le_bytes(b)))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memWriteU16",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      addr: Value<'js>,
+                      v: f64|
+                      -> rquickjs::Result<()> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
+                    if !v.is_finite() || v.fract() != 0.0 || v.abs() > 9_007_199_254_740_991.0 {
+                        return Err(throw_err(&ctx, "memWriteU16 数值必须为安全整数"));
+                    }
+                    let raw = (v as i64) as u16;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.mem_write(a, &raw.to_le_bytes())
+                            .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
             "memReadU32",
             Function::new(
                 ctx.clone(),
@@ -2882,6 +3010,58 @@ pub(super) fn register_native_bridge<'js>(
     }
 
     // ---- VFS APIs ----
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetAuxv",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      at_type: Value<'js>,
+                      val: Value<'js>|
+                      -> rquickjs::Result<()> {
+                    let key = js_addr_to_u64_strict(&ctx, &at_type)?;
+                    let v = js_addr_to_u64_strict(&ctx, &val)?;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.set_auxv(key, v);
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetPopenOutput",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      cmd: String,
+                      data: Value<'_>|
+                      -> rquickjs::Result<()> {
+                    let bytes = if let Some(s) = data.as_string() {
+                        s.to_string()?.into_bytes()
+                    } else if let Ok(ta) = TypedArray::<u8>::from_value(data) {
+                        ta.as_bytes().map(|b| b.to_vec()).unwrap_or_default()
+                    } else {
+                        return Err(throw_err(
+                            &ctx,
+                            "vfs.setPopenOutput expects string or Uint8Array",
+                        ));
+                    };
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.set_popen_output(cmd, bytes);
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
     {
         let host = Rc::clone(host);
         native.set(
@@ -3224,7 +3404,15 @@ pub(super) fn register_native_bridge<'js>(
                                     let _ = pkt.set("data", ta);
                                 }
                                 let _ = pkt.set("text", String::from_utf8_lossy(data).into_owned());
-                                let ret: Value<'_> = f.call((pkt,)).ok()?;
+                                let ret: Value<'_> = match f.call((pkt,)) {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        let detail =
+                                            crate::script::hooks::format_js_error(&js_ctx, err);
+                                        eprintln!("[JS NET INTERCEPTOR ERROR] peer={peer}: {detail}");
+                                        return None;
+                                    }
+                                };
                                 if ret.is_undefined() || ret.is_null() {
                                     return None;
                                 }

@@ -487,6 +487,10 @@ interface MemNamespace {
   writeBytes(addr: number | bigint, bytes: Uint8Array): void;
   readCString(addr: number | bigint, maxLen?: number): string;
   writeCString(addr: number | bigint, str: string): number;
+  readU8(addr: number | bigint): number;
+  writeU8(addr: number | bigint, value: number | bigint): void;
+  readU16(addr: number | bigint): number;
+  writeU16(addr: number | bigint, value: number | bigint): void;
   readU32(addr: number | bigint): number;
   writeU32(addr: number | bigint, value: number): void;
   readU64(addr: number | bigint): bigint;
@@ -561,6 +565,10 @@ interface VfsNamespace {
   useRealClock(enabled?: boolean): void;
   setDevice(presetOrConfig: DevicePresetName | DeviceProfileConfig): void;
   deviceProfile(): Required<Omit<DeviceProfileConfig, "preset">>;
+  /** 按 `AT_*` 类型覆写 `getauxval(type)` 返回值（如 `16 = AT_HWCAP`, `26 = AT_HWCAP2`） */
+  setAuxv(atType: number, value: number | bigint): void;
+  /** 为 `popen(cmd, mode)` 注入自定义命令输出（未配置命令默认返回空输出流） */
+  setPopenOutput(cmd: string, output: string | Uint8Array): void;
 }
 
 interface TraceNamespace {
@@ -736,6 +744,8 @@ interface TimeTravelHandle {
   regs(): Record<string, number>;
   readonly mem: {
     readBytes(addr: number | bigint | string, len: number): Uint8Array;
+    readU8(addr: number | bigint | string): number;
+    readU16(addr: number | bigint | string): number;
     readU32(addr: number | bigint | string): number;
     readU64(addr: number | bigint | string): bigint;
     readCString(addr: number | bigint | string, maxLen?: number): string;
@@ -771,7 +781,7 @@ interface EmuHandle {
   modules(): ModuleHandle[];
   /** 按模块名查找已加载模块（适用于从 `.rtape` 磁带恢复后直接取回符号表） */
   module(name: string): ModuleHandle | null;
-  /** 加载单个 `.dex`、路径数组或包含 `classes*.dex` 的目录到轻量元数据索引并挂载到 VFS */
+  /** 加载单个 `.dex`、`.apk`/`.zip`（自动解压 `classes*.dex`）、路径数组或包含 `classes*.dex` 的目录到轻量元数据索引并挂载到 VFS（自动提取 `<clinit>` 静态数组常量） */
   loadDex(pathOrPaths: string | string[]): {
     classes: number;
     addedClasses: number;

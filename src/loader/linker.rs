@@ -15,7 +15,7 @@ use crate::backend::CpuBackend;
 use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
 use crate::error::{EmuError, EmuResult};
 use crate::loader::elf::{
-    extract_dynsyms, extract_init_array, map_pt_load_segments, LoadedModule,
+    compute_phdr_vaddr, extract_dynsyms, extract_init_array, map_pt_load_segments, LoadedModule,
 };
 use crate::loader::trampoline::{HleBuiltin, TrampolineTable};
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
@@ -25,10 +25,17 @@ const SYS_MODULE_BASE: u64 = 0x2000_0000;
 const APP_MODULE_BASE: u64 = 0x4000_0000;
 const MODULE_ALIGN: u64 = 0x0010_0000; // 1MB 模块间隔对齐
 
+struct StagedModule {
+    name: String,
+    base_addr: u64,
+    bytes: Vec<u8>,
+}
+
 /// 动态链接器可序列化状态（供 `.rtape` 磁带持久化）
 #[derive(Debug, Clone)]
 pub(crate) struct LinkerTapeState {
     pub modules: Vec<LoadedModule>,
+    pub aliases: Vec<(String, String)>,
     pub load_order: Vec<String>,
     pub next_sys_base: u64,
     pub next_app_base: u64,
@@ -49,6 +56,10 @@ pub struct DynamicLinker {
     search_paths: Vec<PathBuf>,
     memory_libs: HashMap<String, Vec<u8>>,
     modules: HashMap<String, LoadedModule>,
+    /// 模块别名表（`basename` / `DT_SONAME` -> `modules` 规范键），防止重复加载同名/同 SONAME 库
+    aliases: HashMap<String, String>,
+    /// 正在递归加载中的模块名集合（防止循环/自依赖 `DT_NEEDED` 触发栈溢出）
+    loading: HashSet<String>,
     load_order: Vec<String>,
     next_sys_base: u64,
     next_app_base: u64,
@@ -90,6 +101,8 @@ impl DynamicLinker {
             search_paths: Vec::new(),
             memory_libs: HashMap::new(),
             modules: HashMap::new(),
+            aliases: HashMap::new(),
+            loading: HashSet::new(),
             load_order: Vec::new(),
             next_sys_base: SYS_MODULE_BASE,
             next_app_base: APP_MODULE_BASE,
@@ -135,14 +148,35 @@ impl DynamicLinker {
             .collect()
     }
 
-    /// 按模块名查询已加载的 `LoadedModule`
+    /// 按模块名或别名（basename / `DT_SONAME`）查询已加载的 `LoadedModule`
     pub fn get_module(&self, name: &str) -> Option<&LoadedModule> {
-        self.modules.get(name)
+        if let Some(m) = self.modules.get(name) {
+            return Some(m);
+        }
+        if let Some(canon) = self.aliases.get(name) {
+            return self.modules.get(canon);
+        }
+        let base = Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name);
+        self.modules
+            .get(base)
+            .or_else(|| self.aliases.get(base).and_then(|c| self.modules.get(c)))
+    }
+
+    fn is_module_loaded(&self, name: &str) -> bool {
+        self.modules.contains_key(name) || self.aliases.contains_key(name)
     }
 
     pub(crate) fn export_tape_state(&self) -> LinkerTapeState {
         LinkerTapeState {
             modules: self.all_modules(),
+            aliases: self
+                .aliases
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             load_order: self.load_order.clone(),
             next_sys_base: self.next_sys_base,
             next_app_base: self.next_app_base,
@@ -163,8 +197,23 @@ impl DynamicLinker {
 
     pub(crate) fn restore_tape_state(&mut self, state: LinkerTapeState) {
         self.modules.clear();
+        self.aliases.clear();
+        self.loading.clear();
         for m in state.modules {
+            let base = Path::new(&m.name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(m.name.as_str())
+                .to_string();
+            if base != m.name {
+                self.aliases.insert(base, m.name.clone());
+            }
             self.modules.insert(m.name.clone(), m);
+        }
+        for (alias, canonical) in state.aliases {
+            if self.modules.contains_key(&canonical) {
+                self.aliases.insert(alias, canonical);
+            }
         }
         self.load_order = state.load_order;
         self.next_sys_base = state.next_sys_base;
@@ -198,7 +247,7 @@ impl DynamicLinker {
             .unwrap_or("unknown.so")
             .to_string();
 
-        if let Some(existing) = self.modules.get(&name) {
+        if let Some(existing) = self.get_module(&name) {
             return Ok(existing.clone());
         }
 
@@ -206,7 +255,10 @@ impl DynamicLinker {
         self.load_bytes(uc, mem, cpu, trampolines, &bytes, name, false, run_init)
     }
 
-    /// 从字节切片加载 `.so`（供主流程与测试使用）
+    /// 从字节切片加载 `.so`（两阶段加载：Phase 1 映射全部依赖并发布符号，Phase 2 统一重定位，Phase 3 按拓扑顺序执行 `.init_array`）
+    ///
+    /// 内置 `loading` 防环集合（覆盖模块名、basename 与 `DT_SONAME`），既杜绝循环/自依赖 `DT_NEEDED` 栈溢出，
+    /// 又确保 `A <-> B` 循环依赖双方都能正确解析彼此的导出符号。
     #[allow(clippy::too_many_arguments)]
     pub fn load_bytes<B: CpuBackend + ?Sized>(
         &mut self,
@@ -219,148 +271,285 @@ impl DynamicLinker {
         is_system_lib: bool,
         run_init: bool,
     ) -> EmuResult<LoadedModule> {
-        if let Some(existing) = self.modules.get(&name) {
+        let norm_name = Path::new(&name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name.as_str())
+            .to_string();
+        if let Some(existing) = self.get_module(&name) {
             return Ok(existing.clone());
         }
+        if self.loading.contains(&name) || self.loading.contains(&norm_name) {
+            return Err(EmuError::InvalidElf(format!(
+                "模块 `{name}` 正在加载中，禁止直接重入 load_bytes"
+            )));
+        }
 
-        let elf = Elf::parse(bytes)?;
+        let prev_load_order_len = self.load_order.len();
+        let prev_tls_offset = self.next_tls_offset;
+        let mut inserted_keys: Vec<String> = Vec::new();
+        let mut inserted_aliases: Vec<String> = Vec::new();
+        let mut staged: Vec<StagedModule> = Vec::new();
+
+        let rollback = |linker: &mut Self, keys: &[String], aliases: &[String]| {
+            for k in keys {
+                linker.modules.remove(k);
+            }
+            for a in aliases {
+                linker.aliases.remove(a);
+            }
+            linker.load_order.truncate(prev_load_order_len);
+            linker.next_tls_offset = prev_tls_offset;
+        };
+
+        let stage_res = self.stage_module_tree(
+            uc,
+            mem,
+            bytes.to_vec(),
+            name.clone(),
+            is_system_lib,
+            &mut staged,
+            &mut inserted_keys,
+            &mut inserted_aliases,
+        );
+        self.loading.clear();
+        if let Err(err) = stage_res {
+            rollback(self, &inserted_keys, &inserted_aliases);
+            return Err(err);
+        }
+
+        // Phase 2a: 先对全部 staged 模块完成普通重定位（确保环依赖 A <-> B 双方 GOT/PLT 均已就绪）
+        let mut per_mod_irelatives: Vec<Vec<(u64, u64)>> = Vec::with_capacity(staged.len());
+        let reloc_res: EmuResult<()> = (|| {
+            for item in &staged {
+                let elf = Elf::parse(&item.bytes)?;
+                let base_addr = item.base_addr;
+                let mut irelatives = Vec::new();
+                let all_relocs = elf.dynrelas.iter().chain(elf.pltrelocs.iter());
+                for reloc in all_relocs {
+                    let patch_addr = base_addr + reloc.r_offset;
+                    let addend = reloc.r_addend.unwrap_or(0);
+
+                    match reloc.r_type {
+                        R_AARCH64_RELATIVE => {
+                            let target = base_addr.wrapping_add_signed(addend);
+                            mem.write_u64(uc, patch_addr, target)?;
+                        }
+                        R_AARCH64_GLOB_DAT | R_AARCH64_ABS64 | R_AARCH64_JUMP_SLOT => {
+                            if let Some(sym) = elf.dynsyms.get(reloc.r_sym) {
+                                let sym_name = elf.dynstrtab.get_at(sym.st_name).unwrap_or("");
+                                let is_weak = sym.st_bind() == goblin::elf::sym::STB_WEAK;
+                                let resolved = self.resolve_symbol(
+                                    uc,
+                                    mem,
+                                    trampolines,
+                                    sym_name,
+                                    if sym.st_value != 0 {
+                                        Some(base_addr + sym.st_value)
+                                    } else {
+                                        None
+                                    },
+                                    is_weak,
+                                )?;
+                                let target = resolved.wrapping_add_signed(addend);
+                                mem.write_u64(uc, patch_addr, target)?;
+                            }
+                        }
+                        R_AARCH64_IRELATIVE => {
+                            let resolver_addr = base_addr.wrapping_add_signed(addend);
+                            irelatives.push((patch_addr, resolver_addr));
+                        }
+                        R_AARCH64_TLS_TPREL => {
+                            let tls_off = self.next_tls_offset;
+                            self.next_tls_offset += 8;
+                            mem.write_u64(uc, patch_addr, tls_off.wrapping_add_signed(addend))?;
+                        }
+                        _ => {}
+                    }
+                }
+                per_mod_irelatives.push(irelatives);
+            }
+
+            // Phase 2b: 所有模块普通重定位完成后，再执行 R_AARCH64_IRELATIVE 解析器并提取 .init_array
+            for (item, irelatives) in staged.iter().zip(per_mod_irelatives) {
+                for (patch_addr, resolver_addr) in irelatives {
+                    cpu.prepare_call(uc, &[])?;
+                    uc.run_simple(resolver_addr, RET_MAGIC_ADDR, 0, 0)?;
+                    let resolved_fn = uc.reg_read(RegisterARM64::X0)?;
+                    mem.write_u64(uc, patch_addr, resolved_fn)?;
+                }
+                let elf = Elf::parse(&item.bytes)?;
+                let init_array = extract_init_array(uc, mem, &elf, item.base_addr)?;
+                if let Some(m) = self.modules.get_mut(&item.name) {
+                    m.init_array = init_array;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = reloc_res {
+            rollback(self, &inserted_keys, &inserted_aliases);
+            return Err(err);
+        }
+
+        // Phase 3: 按依赖拓扑顺序执行 .init_array / DT_INIT 构造器（失败同样回滚注册表）
+        if run_init {
+            for item in &staged {
+                if let Some(m) = self.modules.get(&item.name).cloned() {
+                    if let Err(err) = Self::run_init_array(uc, cpu, &m) {
+                        rollback(self, &inserted_keys, &inserted_aliases);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        self.modules
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| EmuError::InvalidElf(format!("模块 `{name}` 加载后未注册")))
+    }
+
+    /// Phase 1: 递归解析并映射本模块及所有可达 `DT_NEEDED` 依赖，立即发布符号并按后序追加到 `staged`
+    #[allow(clippy::too_many_arguments)]
+    fn stage_module_tree<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+        bytes: Vec<u8>,
+        name: String,
+        is_system_lib: bool,
+        staged: &mut Vec<StagedModule>,
+        inserted_keys: &mut Vec<String>,
+        inserted_aliases: &mut Vec<String>,
+    ) -> EmuResult<()> {
+        let elf = Elf::parse(&bytes)?;
         if !elf.is_64 || elf.header.e_machine != EM_AARCH64 {
             return Err(EmuError::InvalidElf(format!(
                 "模块 `{name}` 非 64 位 AArch64 ELF"
             )));
         }
 
-        // 1. 递归加载 DT_NEEDED 依赖（优先查内存库如 APK 内置 .so，再查磁盘搜索路径；找不到则交给 HLE/Stub 兜底）
-        let needed: Vec<String> = elf.libraries.iter().map(|s| s.to_string()).collect();
-        for dep in &needed {
-            if self.modules.contains_key(dep) {
-                continue;
+        let norm_name = Path::new(&name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name.as_str())
+            .to_string();
+        let mut local_aliases = Vec::new();
+        self.loading.insert(name.clone());
+        self.loading.insert(norm_name.clone());
+        if norm_name != name {
+            local_aliases.push(norm_name.clone());
+        }
+        if let Some(soname) = elf.soname {
+            let so_base = Path::new(soname)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(soname);
+            self.loading.insert(soname.to_string());
+            self.loading.insert(so_base.to_string());
+            if soname != name {
+                local_aliases.push(soname.to_string());
             }
-            if let Some(dep_bytes) = self.memory_libs.get(dep).cloned() {
-                let _ = self.load_bytes(
-                    uc,
-                    mem,
-                    cpu,
-                    trampolines,
-                    &dep_bytes,
-                    dep.clone(),
-                    false,
-                    run_init,
-                )?;
-            } else if let Some(dep_path) = self.find_in_search_paths(dep) {
-                let dep_bytes = fs::read(&dep_path)?;
-                let _ = self.load_bytes(
-                    uc,
-                    mem,
-                    cpu,
-                    trampolines,
-                    &dep_bytes,
-                    dep.clone(),
-                    true,
-                    run_init,
-                )?;
+            if so_base != name && so_base != soname {
+                local_aliases.push(so_base.to_string());
             }
         }
 
-        // 2. 分配模块加载基址并映射 PT_LOAD 段
+        // 先为本模块分配加载基址、映射 PT_LOAD 并发布导出符号，使循环依赖的对端模块也能解析到本模块符号
         let base_addr = if is_system_lib {
             self.next_sys_base
         } else {
             self.next_app_base
         };
         let vma_label = if is_system_lib {
-            format!("/system/lib64/{name}")
+            format!("/system/lib64/{norm_name}")
         } else {
-            format!("/data/local/tmp/{name}")
+            format!("/data/local/tmp/{norm_name}")
         };
-        let max_vaddr = map_pt_load_segments(uc, mem, &elf, bytes, base_addr, &vma_label)?;
+        let max_vaddr = map_pt_load_segments(uc, mem, &elf, &bytes, base_addr, &vma_label)?;
         let image_size = align_up(max_vaddr.max(PAGE_SIZE), PAGE_SIZE);
-
         if is_system_lib {
             self.next_sys_base = align_up(base_addr + image_size + PAGE_SIZE, MODULE_ALIGN);
         } else {
             self.next_app_base = align_up(base_addr + image_size + PAGE_SIZE, MODULE_ALIGN);
         }
 
-        // 3. 解析导出符号表
         let symbols = extract_dynsyms(&elf, base_addr);
-
-        // 4. 应用完整 AArch64 重定位
-        let mut irelatives = Vec::new();
-        let all_relocs = elf.dynrelas.iter().chain(elf.pltrelocs.iter());
-        for reloc in all_relocs {
-            let patch_addr = base_addr + reloc.r_offset;
-            let addend = reloc.r_addend.unwrap_or(0);
-
-            match reloc.r_type {
-                R_AARCH64_RELATIVE => {
-                    let target = base_addr.wrapping_add_signed(addend);
-                    mem.write_u64(uc, patch_addr, target)?;
-                }
-                R_AARCH64_GLOB_DAT | R_AARCH64_ABS64 | R_AARCH64_JUMP_SLOT => {
-                    if let Some(sym) = elf.dynsyms.get(reloc.r_sym) {
-                        let sym_name = elf.dynstrtab.get_at(sym.st_name).unwrap_or("");
-                        let is_weak = sym.st_bind() == goblin::elf::sym::STB_WEAK;
-                        let resolved = self.resolve_symbol(
-                            uc,
-                            mem,
-                            trampolines,
-                            sym_name,
-                            if sym.st_value != 0 {
-                                Some(base_addr + sym.st_value)
-                            } else {
-                                None
-                            },
-                            is_weak,
-                        )?;
-                        let target = resolved.wrapping_add_signed(addend);
-                        mem.write_u64(uc, patch_addr, target)?;
-                    }
-                }
-                R_AARCH64_IRELATIVE => {
-                    // 延迟到其余常规重定位完成后执行 resolver 函数
-                    let resolver_addr = base_addr.wrapping_add_signed(addend);
-                    irelatives.push((patch_addr, resolver_addr));
-                }
-                R_AARCH64_TLS_TPREL => {
-                    // 分配静态 TLS 偏移并回填
-                    let tls_off = self.next_tls_offset;
-                    self.next_tls_offset += 8;
-                    mem.write_u64(uc, patch_addr, tls_off.wrapping_add_signed(addend))?;
-                }
-                _ => {}
-            }
-        }
-
-        // 5. 执行 R_AARCH64_IRELATIVE 解析器并回填返回值 X0
-        for (patch_addr, resolver_addr) in irelatives {
-            cpu.prepare_call(uc, &[])?;
-            uc.run_simple(resolver_addr, RET_MAGIC_ADDR, 0, 0)?;
-            let resolved_fn = uc.reg_read(RegisterARM64::X0)?;
-            mem.write_u64(uc, patch_addr, resolved_fn)?;
-        }
-
-        // 6. 提取 .init_array（必须在重定位完成后读取！）
-        let init_array = extract_init_array(uc, mem, &elf, base_addr)?;
+        let needed: Vec<String> = elf.libraries.iter().map(|s| s.to_string()).collect();
+        let (phdr_addr, phnum) = compute_phdr_vaddr(&elf, base_addr);
 
         let module = LoadedModule {
             name: name.clone(),
             base_addr,
             image_size,
+            phdr_addr,
+            phnum,
             symbols,
-            needed,
-            init_array,
+            needed: needed.clone(),
+            init_array: Vec::new(),
         };
-
-        self.modules.insert(name.clone(), module.clone());
-        self.load_order.push(name);
-
-        // 7. 按需执行 .init_array / DT_INIT 构造器
-        if run_init {
-            Self::run_init_array(uc, cpu, &module)?;
+        self.modules.insert(name.clone(), module);
+        inserted_keys.push(name.clone());
+        for alias in local_aliases {
+            if !self.aliases.contains_key(&alias) && !self.modules.contains_key(&alias) {
+                self.aliases.insert(alias.clone(), name.clone());
+                inserted_aliases.push(alias);
+            }
         }
 
-        Ok(module)
+        // 递归映射所有未加载的 DT_NEEDED 依赖（规范化为 basename，避免绝对路径穿越宿主机文件系统）
+        for dep in &needed {
+            let dep_base = Path::new(dep)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(dep.as_str());
+            if dep_base.is_empty()
+                || self.is_module_loaded(dep)
+                || self.is_module_loaded(dep_base)
+                || self.loading.contains(dep)
+                || self.loading.contains(dep_base)
+            {
+                continue;
+            }
+            if let Some(dep_bytes) = self
+                .memory_libs
+                .get(dep_base)
+                .or_else(|| self.memory_libs.get(dep))
+                .cloned()
+            {
+                self.stage_module_tree(
+                    uc,
+                    mem,
+                    dep_bytes,
+                    dep_base.to_string(),
+                    false,
+                    staged,
+                    inserted_keys,
+                    inserted_aliases,
+                )?;
+            } else if let Some(dep_path) = self.find_in_search_paths(dep_base) {
+                let dep_bytes = fs::read(&dep_path)?;
+                self.stage_module_tree(
+                    uc,
+                    mem,
+                    dep_bytes,
+                    dep_base.to_string(),
+                    true,
+                    staged,
+                    inserted_keys,
+                    inserted_aliases,
+                )?;
+            }
+        }
+
+        // 后序记录：依赖先重定位/初始化，本模块后重定位/初始化
+        self.load_order.push(name.clone());
+        staged.push(StagedModule {
+            name,
+            base_addr,
+            bytes,
+        });
+        Ok(())
     }
 
     /// 符号解析优先级：

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// JNI 标准状态码与常量
 pub const JNI_OK: i32 = 0;
@@ -138,8 +138,11 @@ pub enum JObject {
     Signature(Vec<u8>),
     /// `[Ljava/lang/Object;`
     ObjectArray(Vec<JObjectRef>),
-    /// `java/lang/StringBuilder` / `java/lang/StringBuffer`
-    StringBuilder(String),
+    /// `java/lang/StringBuilder` / `java/lang/StringBuffer`（按 Java UTF-16 `u16` 码元存储，无损保留代理对与类名身份）
+    StringBuilder {
+        class_name: String,
+        units: Vec<u16>,
+    },
     /// `java/util/ArrayList` / `LinkedList` / `HashSet` / `List` / `Set`
     List {
         class_name: String,
@@ -184,8 +187,9 @@ impl JObject {
             Self::PackageInfo { .. } => "android/content/pm/PackageInfo",
             Self::Signature(_) => "android/content/pm/Signature",
             Self::ObjectArray(_) => "[Ljava/lang/Object;",
-            Self::StringBuilder(_) => "java/lang/StringBuilder",
-            Self::List { class_name, .. } | Self::Map { class_name, .. } => class_name.as_str(),
+            Self::StringBuilder { class_name, .. }
+            | Self::List { class_name, .. }
+            | Self::Map { class_name, .. } => class_name.as_str(),
             Self::Iterator { .. } => "java/util/Iterator",
             Self::Custom { class_name, .. } => class_name.as_str(),
         }
@@ -321,16 +325,16 @@ pub struct RegisteredNative {
     pub fn_ptr: u64,
 }
 
-/// JNI 对象引用表：统一管理 LocalRef 与 GlobalRef 生命周期
+/// JNI 对象引用表：统一管理 LocalRef（引用计数）与 GlobalRef（引用计数）生命周期
 #[derive(Debug, Clone)]
 pub struct ObjectTable {
     next_handle: u64,
     objects: HashMap<u64, JObject>,
-    local_refs: HashSet<u64>,
+    local_refs: HashMap<u64, usize>,
     global_refs: HashMap<u64, usize>,
     class_cache: HashMap<String, JObjectRef>,
-    /// `PushLocalFrame` / `PopLocalFrame` 帧水位栈（记录进入帧时的 `next_handle`）
-    local_frames: Vec<u64>,
+    /// `PushLocalFrame` / `PopLocalFrame` 每帧局部引用账本（记录该帧内新建或 retain 的 `(handle, count)`）
+    local_frames: Vec<HashMap<u64, usize>>,
 }
 
 impl JObject {
@@ -375,110 +379,141 @@ impl ObjectTable {
         Self {
             next_handle: 0x1000_0001,
             objects: HashMap::new(),
-            local_refs: HashSet::new(),
+            local_refs: HashMap::new(),
             global_refs: HashMap::new(),
             class_cache: HashMap::new(),
             local_frames: Vec::new(),
         }
     }
 
-    /// 压入一层 JNI 局部引用帧（与 `pop_local_frame` 配对，用于常驻 RPC 批量回收单次请求产生的临时 LocalRef）
-    pub fn push_local_frame(&mut self) {
-        self.local_frames.push(self.next_handle);
+    /// 返回下一个待分配的句柄 ID（供 JS 桥接区分回调前既有句柄与回调内新建句柄）
+    pub fn next_handle(&self) -> u64 {
+        self.next_handle
     }
 
-    /// 弹出当前局部引用帧，回收该帧内创建的全部无 GlobalRef 持有的 LocalRef（可选保留一个返回值句柄 `keep`）
+    /// 压入一层 JNI 局部引用帧（与 `pop_local_frame` 配对，用于常驻 RPC 批量回收单次请求产生的临时 LocalRef）
+    pub fn push_local_frame(&mut self) {
+        self.local_frames.push(HashMap::new());
+    }
+
+    /// 弹出当前局部引用帧，精确扣减本帧新增/retain 的 LocalRef 计数并回收无引用对象（可选将 `keep` 移交到外层帧）
     pub fn pop_local_frame(&mut self, keep: JObjectRef) -> usize {
-        let Some(watermark) = self.local_frames.pop() else {
+        let Some(frame) = self.local_frames.pop() else {
             return 0;
         };
-        let keep_id = keep.0;
-        let to_drop_local: Vec<u64> = self
-            .local_refs
-            .iter()
-            .copied()
-            .filter(|&h| h >= watermark && h != keep_id)
-            .collect();
-        for &h in &to_drop_local {
-            self.local_refs.remove(&h);
+        // 按 JNI 规范：若指定了非空 `keep`，先在外层帧为其建立 1 个新的 LocalRef
+        if !keep.is_null() && self.objects.contains_key(&keep.0) {
+            self.retain_local(keep);
         }
 
-        // 若保留对象是容器（如 ObjectArray），保护其内部元素不被清理
-        let mut protected: HashSet<u64> = HashSet::new();
-        if keep_id != 0 {
-            protected.insert(keep_id);
-            if let Some(obj) = self.objects.get(&keep_id) {
-                match obj {
-                    JObject::ObjectArray(elems) => {
-                        for e in elems {
-                            if !e.is_null() {
-                                protected.insert(e.0);
-                            }
-                        }
-                    }
-                    JObject::Custom { fields, .. } => {
-                        for v in fields.values() {
-                            if let Some(r) = v.as_object() {
-                                if !r.is_null() {
-                                    protected.insert(r.0);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // 也保护仍被帧外对象或 GlobalRef 引用的对象
-        for (&id, obj) in &self.objects {
-            if id < watermark || self.global_refs.contains_key(&id) {
-                match obj {
-                    JObject::ObjectArray(elems) => {
-                        for e in elems {
-                            if !e.is_null() {
-                                protected.insert(e.0);
-                            }
-                        }
-                    }
-                    JObject::Custom { fields, .. } => {
-                        for v in fields.values() {
-                            if let Some(r) = v.as_object() {
-                                if !r.is_null() {
-                                    protected.insert(r.0);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+        // 扣减本帧登记的全部 LocalRef 计数
+        for (&h, &frame_cnt) in &frame {
+            if let Some(cur) = self.local_refs.get_mut(&h) {
+                if *cur <= frame_cnt {
+                    self.local_refs.remove(&h);
+                } else {
+                    *cur -= frame_cnt;
                 }
             }
         }
 
+        // 不动点级联回收：不仅回收同帧对象，也在销毁容器后将其曾经持有的无引用子对象一并纳入回收队列
+        self.reclaim_unreachable(frame.into_keys().collect())
+    }
+
+    /// 提取容器类 `JObject` 直接引用的全部子 `JObjectRef` 句柄
+    fn collect_child_refs(obj: &JObject, out: &mut Vec<u64>) {
+        match obj {
+            JObject::ObjectArray(elems) => {
+                for r in elems {
+                    if !r.is_null() {
+                        out.push(r.0);
+                    }
+                }
+            }
+            JObject::List { items, .. } | JObject::Iterator { items, .. } => {
+                for r in items {
+                    if !r.is_null() {
+                        out.push(r.0);
+                    }
+                }
+            }
+            JObject::Map { entries, .. } => {
+                for (k, v) in entries {
+                    if !k.is_null() {
+                        out.push(k.0);
+                    }
+                    if !v.is_null() {
+                        out.push(v.0);
+                    }
+                }
+            }
+            JObject::Custom { fields, .. } => {
+                for v in fields.values() {
+                    if let Some(r) = v.as_object() {
+                        if !r.is_null() {
+                            out.push(r.0);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 不动点级联回收无 LocalRef / GlobalRef / 外部容器引用的对象（并自动级联回收被拆毁容器释放出的子对象）
+    fn reclaim_unreachable(&mut self, initial: Vec<u64>) -> usize {
+        let mut pending = initial;
         let mut removed = 0usize;
-        let candidates: Vec<u64> = self
-            .objects
-            .keys()
-            .copied()
-            .filter(|&h| h >= watermark && h != keep_id)
-            .collect();
-        for h in candidates {
-            if !self.global_refs.contains_key(&h)
-                && !protected.contains(&h)
-                && self.objects.remove(&h).is_some()
-            {
-                removed += 1;
+        loop {
+            let mut next_pending = Vec::new();
+            let mut progress = false;
+            for h in pending {
+                if self.local_refs.contains_key(&h)
+                    || self.global_refs.contains_key(&h)
+                    || !self.objects.contains_key(&h)
+                {
+                    continue;
+                }
+                if self.is_referenced_by_container(JObjectRef(h)) {
+                    next_pending.push(h);
+                } else if let Some(obj) = self.objects.remove(&h) {
+                    removed += 1;
+                    progress = true;
+                    Self::collect_child_refs(&obj, &mut next_pending);
+                }
             }
+            if !progress || next_pending.is_empty() {
+                break;
+            }
+            pending = next_pending;
         }
         removed
     }
 
-    /// 分配一个 LocalRef 句柄
+    /// 分配一个 LocalRef 句柄（初始局部引用计数 = 1）
     pub fn add_local(&mut self, obj: JObject) -> JObjectRef {
         let handle = self.next_handle;
         self.next_handle += 1;
         self.objects.insert(handle, obj);
-        self.local_refs.insert(handle);
+        self.local_refs.insert(handle, 1);
+        if let Some(top) = self.local_frames.last_mut() {
+            *top.entry(handle).or_insert(0) += 1;
+        }
         JObjectRef(handle)
+    }
+
+    /// 为已有对象增加一次 LocalRef 计数（用于 `NewLocalRef` 及 `StringBuilder.append` 等返回已有句柄的链式方法，
+    /// 防止 C++ RAII `ScopedLocalRef` 析构调 `DeleteLocalRef` 误删仍在使用的对象本体）
+    pub fn retain_local(&mut self, r: JObjectRef) -> JObjectRef {
+        if r.is_null() || !self.objects.contains_key(&r.0) {
+            return JObjectRef::NULL;
+        }
+        *self.local_refs.entry(r.0).or_insert(0) += 1;
+        if let Some(top) = self.local_frames.last_mut() {
+            *top.entry(r.0).or_insert(0) += 1;
+        }
+        r
     }
 
     /// 便捷创建 `jstring` LocalRef
@@ -545,13 +580,30 @@ impl ObjectTable {
         if r.is_null() {
             return;
         }
-        self.local_refs.remove(&r.0);
-        if !self.global_refs.contains_key(&r.0) && !self.is_referenced_by_container(r) {
-            self.objects.remove(&r.0);
+        for frame in self.local_frames.iter_mut().rev() {
+            if let Some(fcnt) = frame.get_mut(&r.0) {
+                if *fcnt <= 1 {
+                    frame.remove(&r.0);
+                } else {
+                    *fcnt -= 1;
+                }
+                break;
+            }
+        }
+        if let Some(cnt) = self.local_refs.get_mut(&r.0) {
+            if *cnt <= 1 {
+                self.local_refs.remove(&r.0);
+            } else {
+                *cnt -= 1;
+                return;
+            }
+        }
+        if !self.local_refs.contains_key(&r.0) && !self.global_refs.contains_key(&r.0) {
+            self.reclaim_unreachable(vec![r.0]);
         }
     }
 
-    /// 减少 GlobalRef 计数；计数归零且无 LocalRef 持有则销毁底层对象
+    /// 减少 GlobalRef 计数；计数归零且无 LocalRef 持有则销毁底层对象并级联回收无引用子对象
     pub fn delete_global(&mut self, r: JObjectRef) {
         if r.is_null() {
             return;
@@ -563,8 +615,8 @@ impl ObjectTable {
                 *cnt -= 1;
             }
         }
-        if !self.global_refs.contains_key(&r.0) && !self.local_refs.contains(&r.0) {
-            self.objects.remove(&r.0);
+        if !self.global_refs.contains_key(&r.0) && !self.local_refs.contains_key(&r.0) {
+            self.reclaim_unreachable(vec![r.0]);
         }
     }
 
@@ -633,7 +685,7 @@ impl ObjectTable {
             0
         } else if self.global_refs.contains_key(&r.0) {
             2
-        } else if self.local_refs.contains(&r.0) {
+        } else if self.local_refs.contains_key(&r.0) {
             1
         } else {
             0
@@ -644,25 +696,43 @@ impl ObjectTable {
         ObjectTableRaw {
             next_handle: self.next_handle,
             objects: self.objects.iter().map(|(&k, v)| (k, v.clone())).collect(),
-            local_refs: self.local_refs.iter().copied().collect(),
+            local_refs: self.local_refs.iter().map(|(&k, &cnt)| (k, cnt)).collect(),
             global_refs: self.global_refs.iter().map(|(&k, &v)| (k, v)).collect(),
             class_cache: self
                 .class_cache
                 .iter()
                 .map(|(k, &v)| (k.clone(), v))
                 .collect(),
-            local_frames: self.local_frames.clone(),
+            local_frames: self
+                .local_frames
+                .iter()
+                .map(|f| f.iter().map(|(&k, &v)| (k, v)).collect())
+                .collect(),
         }
     }
 
     pub(crate) fn from_raw(raw: ObjectTableRaw) -> Self {
+        let local_refs: HashMap<u64, usize> = raw
+            .local_refs
+            .into_iter()
+            .filter(|&(_, cnt)| cnt > 0)
+            .collect();
+        let local_frames: Vec<HashMap<u64, usize>> = raw
+            .local_frames
+            .into_iter()
+            .map(|entries| entries.into_iter().filter(|&(_, cnt)| cnt > 0).collect())
+            .collect();
         Self {
             next_handle: raw.next_handle,
             objects: raw.objects.into_iter().collect(),
-            local_refs: raw.local_refs.into_iter().collect(),
-            global_refs: raw.global_refs.into_iter().collect(),
+            local_refs,
+            global_refs: raw
+                .global_refs
+                .into_iter()
+                .filter(|&(_, cnt)| cnt > 0)
+                .collect(),
             class_cache: raw.class_cache.into_iter().collect(),
-            local_frames: raw.local_frames,
+            local_frames,
         }
     }
 
@@ -685,15 +755,21 @@ impl ObjectTable {
             }
         }
         let mut added_local_refs = Vec::new();
-        for &id in &self.local_refs {
-            if !before.local_refs.contains(&id) {
-                added_local_refs.push(id);
+        for (&id, &cnt) in &self.local_refs {
+            let prev = before.local_refs.get(&id).copied().unwrap_or(0);
+            if cnt > prev {
+                for _ in 0..(cnt - prev) {
+                    added_local_refs.push(id);
+                }
             }
         }
         let mut removed_local_refs = Vec::new();
-        for &id in &before.local_refs {
-            if !self.local_refs.contains(&id) {
-                removed_local_refs.push(id);
+        for (&id, &prev) in &before.local_refs {
+            let cur = self.local_refs.get(&id).copied().unwrap_or(0);
+            if prev > cur {
+                for _ in 0..(prev - cur) {
+                    removed_local_refs.push(id);
+                }
             }
         }
         let mut updated_global_refs = Vec::new();
@@ -713,8 +789,12 @@ impl ObjectTable {
                 added_class_cache.push((name.clone(), r));
             }
         }
-        let local_frames = (self.local_frames != before.local_frames)
-            .then(|| self.local_frames.clone());
+        let local_frames = (self.local_frames != before.local_frames).then(|| {
+            self.local_frames
+                .iter()
+                .map(|f| f.iter().map(|(&k, &v)| (k, v)).collect())
+                .collect()
+        });
         ObjectTableDelta {
             next_handle: self.next_handle,
             upserted_objects,
@@ -737,10 +817,16 @@ impl ObjectTable {
             self.objects.insert(*id, obj.clone());
         }
         for &id in &delta.removed_local_refs {
-            self.local_refs.remove(&id);
+            if let Some(cnt) = self.local_refs.get_mut(&id) {
+                if *cnt <= 1 {
+                    self.local_refs.remove(&id);
+                } else {
+                    *cnt -= 1;
+                }
+            }
         }
         for &id in &delta.added_local_refs {
-            self.local_refs.insert(id);
+            *self.local_refs.entry(id).or_insert(0) += 1;
         }
         for &(id, cnt) in &delta.updated_global_refs {
             if cnt == 0 {
@@ -753,7 +839,10 @@ impl ObjectTable {
             self.class_cache.insert(name.clone(), *r);
         }
         if let Some(ref frames) = delta.local_frames {
-            self.local_frames = frames.clone();
+            self.local_frames = frames
+                .iter()
+                .map(|entries| entries.iter().copied().collect())
+                .collect();
         }
     }
 }
@@ -768,7 +857,7 @@ pub struct ObjectTableDelta {
     pub removed_local_refs: Vec<u64>,
     pub updated_global_refs: Vec<(u64, usize)>,
     pub added_class_cache: Vec<(String, JObjectRef)>,
-    pub local_frames: Option<Vec<u64>>,
+    pub local_frames: Option<Vec<Vec<(u64, usize)>>>,
 }
 
 /// `ObjectTable` 原始可序列化表示（供 `.rtape` 磁带使用）
@@ -776,8 +865,8 @@ pub struct ObjectTableDelta {
 pub(crate) struct ObjectTableRaw {
     pub next_handle: u64,
     pub objects: Vec<(u64, JObject)>,
-    pub local_refs: Vec<u64>,
+    pub local_refs: Vec<(u64, usize)>,
     pub global_refs: Vec<(u64, usize)>,
     pub class_cache: Vec<(String, JObjectRef)>,
-    pub local_frames: Vec<u64>,
+    pub local_frames: Vec<Vec<(u64, usize)>>,
 }

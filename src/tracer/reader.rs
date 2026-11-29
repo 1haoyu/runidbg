@@ -1977,16 +1977,36 @@ impl TraceReader {
 
         let mut direct_groups: Vec<CryptoHitGroup> = Vec::new();
         if let Some(mmap) = self.ext_buf.as_ref() {
-            const AES_SBOX_HEAD: [u8; 16] = [
-                0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe,
-                0xd7, 0xab, 0x76,
-            ];
+            use crate::tracer::decompile::{AES_INV_SBOX, AES_SBOX};
             let mut seq_to_idx: Option<HashMap<u32, usize>> = None;
-            // 检测软件 AES S-Box 字节查表（任意对齐：按首 16 字节唯一值反推候选表基址 addr - off，命中 >= 6 个不同偏移）
-            // 与 RC4 256B 状态写（延迟查 seq_to_idx 避免大 trace 无谓建表，且统计独立字节偏移数防止误报）
-            let mut aes_sbox_hits: HashMap<u64, (u16, u32, u64)> = HashMap::new();
-            let mut rc4_page_writes: HashMap<u64, ([u64; 4], u32, u32, u64, usize)> =
-                HashMap::new();
+            // 检测软件 AES S-Box / Inv-S-Box 字节查表（Pass 1 用 64 项 O(1) 逆表收集候选基址 ->
+            // Pass 2 按读簇窗口做全 256B 零错配 + 只读性 + 非 ASCII 分布校验，兼容动态初始化/栈复用 S-Box）
+            // 与 RC4 256B 状态写（支持时间分窗与跨 256B 页非对齐 S[256] 拼接，要求 write_cnt >= 400）
+            let mut aes_sbox_inv = [255u8; 256];
+            for (idx, &v) in AES_SBOX.iter().enumerate() {
+                aes_sbox_inv[v as usize] = idx as u8;
+            }
+            let mut aes_inv_sbox_inv = [255u8; 256];
+            for (idx, &v) in AES_INV_SBOX.iter().enumerate() {
+                aes_inv_sbox_inv[v as usize] = idx as u8;
+            }
+
+            #[derive(Clone)]
+            struct Rc4PageWindow {
+                page: u64,
+                off_bits: [u64; 4],
+                val_bits: [u64; 4],
+                first_seq: u32,
+                last_seq: u32,
+                first_pc: u64,
+                write_cnt: usize,
+                /// 重复覆写同一偏移的次数（单遍 memcpy/解压缩为 0；RC4 初始化+KSA 置换 >= 256）
+                overwrite_cnt: usize,
+            }
+            const RC4_WINDOW_GAP: u32 = 10_000;
+            let mut aes_sbox_cands: HashMap<(u64, bool), u64> = HashMap::new();
+            let mut rc4_active: HashMap<u64, Rc4PageWindow> = HashMap::new();
+            let mut rc4_finished: Vec<Rc4PageWindow> = Vec::new();
 
             for i in 0..self.ext_count {
                 let ext = read_packed::<ExtRecord>(mmap, i);
@@ -2017,32 +2037,54 @@ impl TraceReader {
                     }
                 }
                 if ext.kind == ExtKind::MemRead as u8 && ext.size_or_reg == 1 {
-                    let b = (val & 0xFF) as u8;
-                    if let Some(off) = AES_SBOX_HEAD.iter().position(|&x| x == b) {
-                        let base = ext.addr.wrapping_sub(off as u64);
-                        let ent = aes_sbox_hits
-                            .entry(base)
-                            .or_insert((0u16, ext.seq_low32, ext.pc));
-                        ent.0 |= 1u16 << off;
+                    let b = (val & 0xFF) as usize;
+                    let off_s = aes_sbox_inv[b];
+                    if off_s < 64 {
+                        let base = ext.addr.wrapping_sub(u64::from(off_s));
+                        *aes_sbox_cands.entry((base, false)).or_insert(0) |= 1u64 << off_s;
+                    }
+                    let off_i = aes_inv_sbox_inv[b];
+                    if off_i < 64 {
+                        let base = ext.addr.wrapping_sub(u64::from(off_i));
+                        *aes_sbox_cands.entry((base, true)).or_insert(0) |= 1u64 << off_i;
                     }
                 } else if ext.kind == ExtKind::MemWrite as u8 && ext.size_or_reg == 1 {
                     let page = ext.addr & !0xFF;
-                    let off = (ext.addr & 0xFF) as usize;
-                    let ent = rc4_page_writes.entry(page).or_insert((
-                        [0u64; 4],
-                        ext.seq_low32,
-                        ext.seq_low32,
-                        ext.pc,
-                        0,
-                    ));
-                    ent.0[off >> 6] |= 1u64 << (off & 63);
-                    if ext.seq_low32 < ent.1 {
-                        ent.1 = ext.seq_low32;
+                    let off = (ext.addr & 0xFF) as u8;
+                    let b = (val & 0xFF) as usize;
+                    let need_split = rc4_active
+                        .get(&page)
+                        .is_some_and(|cur| ext.seq_low32.saturating_sub(cur.last_seq) > RC4_WINDOW_GAP);
+                    if need_split {
+                        if let Some(old) = rc4_active.remove(&page) {
+                            rc4_finished.push(old);
+                        }
                     }
-                    if ext.seq_low32 > ent.2 {
-                        ent.2 = ext.seq_low32;
+                    let ent = rc4_active.entry(page).or_insert(Rc4PageWindow {
+                        page,
+                        off_bits: [0u64; 4],
+                        val_bits: [0u64; 4],
+                        first_seq: ext.seq_low32,
+                        last_seq: ext.seq_low32,
+                        first_pc: ext.pc,
+                        write_cnt: 0,
+                        overwrite_cnt: 0,
+                    });
+                    let off_word = (off as usize) >> 6;
+                    let off_mask = 1u64 << (off & 63);
+                    if (ent.off_bits[off_word] & off_mask) != 0 {
+                        ent.overwrite_cnt += 1;
                     }
-                    ent.4 += 1;
+                    ent.off_bits[off_word] |= off_mask;
+                    ent.val_bits[b >> 6] |= 1u64 << (b & 63);
+                    if ext.seq_low32 < ent.first_seq {
+                        ent.first_seq = ext.seq_low32;
+                        ent.first_pc = ext.pc;
+                    }
+                    if ext.seq_low32 > ent.last_seq {
+                        ent.last_seq = ext.seq_low32;
+                    }
+                    ent.write_cnt += 1;
                 }
                 if val <= u32::MAX as u64 {
                     let v32 = val as u32;
@@ -2067,27 +2109,200 @@ impl TraceReader {
                     }
                 }
             }
-            for (_base, (mask, first_seq, first_pc)) in aes_sbox_hits {
-                if mask.count_ones() >= 6 {
+            rc4_finished.extend(rc4_active.into_values());
+
+            // Pass 2: 对候选 AES S-Box / Inv-S-Box 基址执行全 256B 分簇精确校验
+            struct SboxCandState {
+                base: u64,
+                is_inv: bool,
+                /// 匹配读事件：(seq, pc, off)
+                reads: Vec<(u32, u64, u8)>,
+                /// 错配读或非 S-Box 写入的 seq（按读簇局部判定，兼容栈复用与动态初始化 S-Box）
+                bad_seqs: Vec<u32>,
+            }
+            let mut verify_cands: Vec<SboxCandState> = aes_sbox_cands
+                .into_iter()
+                .filter(|&(_, mask)| mask.count_ones() >= 4)
+                .map(|((base, is_inv), _)| SboxCandState {
+                    base,
+                    is_inv,
+                    reads: Vec::new(),
+                    bad_seqs: Vec::new(),
+                })
+                .collect();
+
+            if !verify_cands.is_empty() {
+                for i in 0..self.ext_count {
+                    let ext = read_packed::<ExtRecord>(mmap, i);
+                    let is_read = ext.kind == ExtKind::MemRead as u8;
+                    let is_write = ext.kind == ExtKind::MemWrite as u8;
+                    if !is_read && !is_write {
+                        continue;
+                    }
+                    let sz = (ext.size_or_reg as usize).clamp(1, 8);
+                    let access_end = ext.addr.saturating_add(sz as u64);
+                    let bytes = ext.value.to_le_bytes();
+                    for cand in &mut verify_cands {
+                        let cand_end = cand.base.saturating_add(256);
+                        if access_end <= cand.base || ext.addr >= cand_end {
+                            continue;
+                        }
+                        let table = if cand.is_inv { &AES_INV_SBOX } else { &AES_SBOX };
+                        let mut bad_hit = false;
+                        for (bi, &b) in bytes.iter().take(sz).enumerate() {
+                            let a = ext.addr.wrapping_add(bi as u64);
+                            if a < cand.base || a >= cand_end {
+                                continue;
+                            }
+                            let off = (a - cand.base) as usize;
+                            if is_read {
+                                if b == table[off] {
+                                    cand.reads.push((ext.seq_low32, ext.pc, off as u8));
+                                } else {
+                                    bad_hit = true;
+                                }
+                            } else if b != table[off] {
+                                bad_hit = true;
+                            }
+                        }
+                        let seq_val = ext.seq_low32;
+                        if bad_hit && cand.bad_seqs.last().copied() != Some(seq_val) {
+                            cand.bad_seqs.push(seq_val);
+                        }
+                    }
+                }
+
+                const SBOX_WINDOW_GAP: usize = 2500;
+                for cand in verify_cands {
+                    if cand.reads.is_empty() {
+                        continue;
+                    }
+                    let table = if cand.is_inv { &AES_INV_SBOX } else { &AES_SBOX };
                     let map = seq_to_idx.get_or_insert_with(|| self.build_seq_index_map());
-                    if let Some(&first_idx) = map.get(&first_seq) {
-                        raw_hits
-                            .entry("AES (S-Box)")
-                            .or_default()
-                            .push((first_idx, first_pc, 0x637c_777b));
-                        raw_hits
-                            .entry("AES (S-Box)")
-                            .or_default()
-                            .push((first_idx, first_pc, 0xf26b_6fc5));
+                    let mut idx_reads: Vec<(usize, u64, u8)> = cand
+                        .reads
+                        .iter()
+                        .filter_map(|&(seq, pc, off)| map.get(&seq).map(|&idx| (idx, pc, off)))
+                        .collect();
+                    if idx_reads.is_empty() {
+                        continue;
+                    }
+                    idx_reads.sort_by_key(|&(idx, _, _)| idx);
+                    let mut bad_idxs: Vec<usize> = cand
+                        .bad_seqs
+                        .iter()
+                        .filter_map(|seq| map.get(seq).copied())
+                        .collect();
+                    bad_idxs.sort_unstable();
+                    bad_idxs.dedup();
+
+                    let algo = if cand.is_inv {
+                        "AES (Inv-S-Box)"
+                    } else {
+                        "AES (S-Box)"
+                    };
+
+                    let emit_cluster = |groups: &mut Vec<CryptoHitGroup>,
+                                            s: usize,
+                                            e: usize,
+                                            pc: u64,
+                                            hits: usize,
+                                            offs: &[u64; 4],
+                                            non_ascii: &[u64; 4]| {
+                        let matched_distinct: u32 = offs.iter().map(|w| w.count_ones()).sum();
+                        let non_ascii_distinct: u32 =
+                            non_ascii.iter().map(|w| w.count_ones()).sum();
+                        let min_non_ascii = if matched_distinct >= 8 { 2 } else { 1 };
+                        if matched_distinct < 6 || non_ascii_distinct < min_non_ascii {
+                            return;
+                        }
+                        let pos = bad_idxs.partition_point(|&b| b < s);
+                        if pos < bad_idxs.len() && bad_idxs[pos] <= e {
+                            return;
+                        }
+                        let (in_addrs, out_addrs) = self.infer_window_io_buffers(s, e);
+                        groups.push(CryptoHitGroup {
+                            algorithm: algo,
+                            start_idx: s,
+                            end_idx: e,
+                            first_pc: pc,
+                            hit_count: hits,
+                            distinct_constants: vec![matched_distinct, non_ascii_distinct],
+                            input_addrs: in_addrs,
+                            output_addrs: out_addrs,
+                        });
+                    };
+
+                    let mut cur_start = idx_reads[0].0;
+                    let mut cur_end = idx_reads[0].0;
+                    let mut cur_pc = idx_reads[0].1;
+                    let mut cur_hits = 0usize;
+                    let mut cur_offs = [0u64; 4];
+                    let mut cur_non_ascii = [0u64; 4];
+                    for &(idx, pc, off) in &idx_reads {
+                        if cur_hits > 0 && idx.saturating_sub(cur_end) > SBOX_WINDOW_GAP {
+                            emit_cluster(
+                                &mut direct_groups,
+                                cur_start,
+                                cur_end,
+                                cur_pc,
+                                cur_hits,
+                                &cur_offs,
+                                &cur_non_ascii,
+                            );
+                            cur_start = idx;
+                            cur_pc = pc;
+                            cur_hits = 0;
+                            cur_offs = [0u64; 4];
+                            cur_non_ascii = [0u64; 4];
+                        }
+                        cur_end = idx;
+                        cur_hits += 1;
+                        let o = off as usize;
+                        cur_offs[o >> 6] |= 1u64 << (o & 63);
+                        let b = table[o];
+                        if !(0x20..=0x7E).contains(&b) {
+                            cur_non_ascii[o >> 6] |= 1u64 << (o & 63);
+                        }
+                    }
+                    if cur_hits > 0 {
+                        emit_cluster(
+                            &mut direct_groups,
+                            cur_start,
+                            cur_end,
+                            cur_pc,
+                            cur_hits,
+                            &cur_offs,
+                            &cur_non_ascii,
+                        );
                     }
                 }
             }
-            for (_page, (bits, first_seq, last_seq, first_pc, cnt)) in rc4_page_writes {
-                let distinct_offs: u32 = bits.iter().map(|w| w.count_ones()).sum();
-                if cnt >= 256 && distinct_offs >= 128 && last_seq.saturating_sub(first_seq) <= 40_000
+
+            let count_non_ascii_bits = |val_bits: &[u64; 4]| -> u32 {
+                (0u8..=255)
+                    .filter(|&b| !(0x20..=0x7E).contains(&b))
+                    .filter(|&b| (val_bits[(b as usize) >> 6] & (1u64 << (b & 63))) != 0)
+                    .count() as u32
+            };
+            rc4_finished.sort_by_key(|w| (w.page, w.first_seq));
+            let mut rc4_consumed = vec![false; rc4_finished.len()];
+            // 1) 先检查单个 256B 对齐页窗口
+            for (wi, st) in rc4_finished.iter().enumerate() {
+                let distinct_offs: u32 = st.off_bits.iter().map(|w| w.count_ones()).sum();
+                let distinct_vals: u32 = st.val_bits.iter().map(|w| w.count_ones()).sum();
+                let non_ascii_vals = count_non_ascii_bits(&st.val_bits);
+                if st.write_cnt >= 400
+                    && st.overwrite_cnt >= 144
+                    && distinct_offs >= 192
+                    && distinct_vals >= 96
+                    && non_ascii_vals >= 48
+                    && st.last_seq.saturating_sub(st.first_seq) <= 40_000
                 {
+                    rc4_consumed[wi] = true;
                     let map = seq_to_idx.get_or_insert_with(|| self.build_seq_index_map());
-                    if let (Some(&start_i), Some(&end_i)) = (map.get(&first_seq), map.get(&last_seq))
+                    if let (Some(&start_i), Some(&end_i)) =
+                        (map.get(&st.first_seq), map.get(&st.last_seq))
                     {
                         let (lo, hi) = if start_i <= end_i {
                             (start_i, end_i)
@@ -2099,13 +2314,128 @@ impl TraceReader {
                             algorithm: "RC4 (256B-State)",
                             start_idx: lo,
                             end_idx: hi,
-                            first_pc,
-                            hit_count: cnt,
-                            distinct_constants: vec![distinct_offs, cnt as u32],
+                            first_pc: st.first_pc,
+                            hit_count: st.write_cnt,
+                            distinct_constants: vec![distinct_offs, distinct_vals],
                             input_addrs: in_addrs,
                             output_addrs: out_addrs,
                         });
                     }
+                }
+            }
+            // 2) 再检查跨两个相邻 256B 页的非对齐 S[256] 滑动窗口
+            let mut page_to_win_idxs: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (wi, st) in rc4_finished.iter().enumerate() {
+                if !rc4_consumed[wi] {
+                    page_to_win_idxs.entry(st.page).or_default().push(wi);
+                }
+            }
+            for wi in 0..rc4_finished.len() {
+                if rc4_consumed[wi] {
+                    continue;
+                }
+                let p1 = &rc4_finished[wi];
+                let Some(next_page) = p1.page.checked_add(256) else {
+                    continue;
+                };
+                let Some(cands_p2) = page_to_win_idxs.get(&next_page) else {
+                    continue;
+                };
+                let mut matched_wj: Option<usize> = None;
+                for &wj in cands_p2 {
+                    if rc4_consumed[wj] {
+                        continue;
+                    }
+                    let p2 = &rc4_finished[wj];
+                    let first_seq = p1.first_seq.min(p2.first_seq);
+                    let last_seq = p1.last_seq.max(p2.last_seq);
+                    if last_seq.saturating_sub(first_seq) > 40_000 {
+                        continue;
+                    }
+                    let overlap = p1.first_seq <= p2.last_seq.saturating_add(RC4_WINDOW_GAP)
+                        && p2.first_seq <= p1.last_seq.saturating_add(RC4_WINDOW_GAP);
+                    if !overlap {
+                        continue;
+                    }
+                    // 在 512 字节相邻页联合位图上滑动 256 字节窗口，容忍紧邻 S[256] 的 x/y 状态字段写入
+                    let bits512 = [
+                        p1.off_bits[0],
+                        p1.off_bits[1],
+                        p1.off_bits[2],
+                        p1.off_bits[3],
+                        p2.off_bits[0],
+                        p2.off_bits[1],
+                        p2.off_bits[2],
+                        p2.off_bits[3],
+                    ];
+                    let mut prefix = [0u16; 513];
+                    for k in 0..512usize {
+                        let bit = ((bits512[k >> 6] >> (k & 63)) & 1) as u16;
+                        prefix[k + 1] = prefix[k] + bit;
+                    }
+                    let mut distinct_offs: u32 = 0;
+                    for start in 1..256usize {
+                        let lo = u32::from(prefix[256] - prefix[start]);
+                        let hi = u32::from(prefix[start + 256] - prefix[256]);
+                        if lo > 0 && hi > 0 {
+                            let win_offs = lo + hi;
+                            if win_offs > distinct_offs {
+                                distinct_offs = win_offs;
+                            }
+                        }
+                    }
+                    if distinct_offs < 192 {
+                        continue;
+                    }
+                    let total_writes = p1.write_cnt + p2.write_cnt;
+                    let total_overwrites = p1.overwrite_cnt + p2.overwrite_cnt;
+                    let merged_vals = [
+                        p1.val_bits[0] | p2.val_bits[0],
+                        p1.val_bits[1] | p2.val_bits[1],
+                        p1.val_bits[2] | p2.val_bits[2],
+                        p1.val_bits[3] | p2.val_bits[3],
+                    ];
+                    let distinct_vals: u32 = merged_vals.iter().map(|w| w.count_ones()).sum();
+                    let non_ascii_vals = count_non_ascii_bits(&merged_vals);
+                    if total_writes >= 400
+                        && total_overwrites >= 144
+                        && distinct_offs >= 192
+                        && distinct_vals >= 96
+                        && non_ascii_vals >= 48
+                    {
+                        matched_wj = Some(wj);
+                        let first_pc = if p1.first_seq <= p2.first_seq {
+                            p1.first_pc
+                        } else {
+                            p2.first_pc
+                        };
+                        let map = seq_to_idx.get_or_insert_with(|| self.build_seq_index_map());
+                        if let (Some(&start_i), Some(&end_i)) =
+                            (map.get(&first_seq), map.get(&last_seq))
+                        {
+                            let (lo, hi) = if start_i <= end_i {
+                                (start_i, end_i)
+                            } else {
+                                (end_i, start_i)
+                            };
+                            let (in_addrs, out_addrs) = self.infer_window_io_buffers(lo, hi);
+                            direct_groups.push(CryptoHitGroup {
+                                algorithm: "RC4 (256B-State)",
+                                start_idx: lo,
+                                end_idx: hi,
+                                first_pc,
+                                hit_count: total_writes,
+                                distinct_constants: vec![distinct_offs, distinct_vals],
+                                input_addrs: in_addrs,
+                                output_addrs: out_addrs,
+                            });
+                        }
+                        break;
+                    }
+                }
+                if let Some(wj) = matched_wj {
+                    rc4_consumed[wi] = true;
+                    rc4_consumed[wj] = true;
                 }
             }
         }
@@ -2205,8 +2535,51 @@ impl TraceReader {
         if self.ext_buf.is_none() || self.idx_count == 0 {
             return (Vec::new(), Vec::new());
         }
-        let s_idx = start_idx.saturating_sub(128);
-        let e_idx = end_idx.saturating_add(128).min(self.idx_count - 1);
+        // 按调用深度在当前函数边界内最多向外扩展 ±128 条指令：跳过子函数调用对 (BL/BLR <-> RET/RETAA/RETAB)，
+        // 在到达当前函数入口（depth==0 的 BL）或出口（depth==0 的 RET）时截断，避免串入相邻 JNI 封装函数
+        let is_call = |op: u32| -> bool {
+            (op & 0xFC00_0000) == 0x9400_0000 // BL
+                || (op & 0xFFFF_FC1F) == 0xD63F_0000 // BLR
+                || (op & 0xFEFF_F800) == 0xD63F_0800 // BLRAA / BLRAB / BLRAAZ / BLRABZ
+        };
+        let is_ret = |op: u32| -> bool {
+            (op & 0xFFFF_FC1F) == 0xD65F_0000 // RET
+                || op == 0xD65F_0BFF // RETAA
+                || op == 0xD65F_0FFF // RETAB
+        };
+        let min_bound = start_idx.saturating_sub(128);
+        let mut s_idx = start_idx;
+        let mut back_depth = 0u32;
+        while s_idx > min_bound {
+            let prev = s_idx - 1;
+            if let Some(r) = self.get(prev) {
+                if is_ret(r.opcode) {
+                    back_depth = back_depth.saturating_add(1);
+                } else if is_call(r.opcode) {
+                    if back_depth == 0 {
+                        break;
+                    }
+                    back_depth -= 1;
+                }
+            }
+            s_idx = prev;
+        }
+        let max_bound = end_idx.saturating_add(128).min(self.idx_count - 1);
+        let mut e_idx = end_idx.min(self.idx_count - 1);
+        let mut fwd_depth = 0u32;
+        while e_idx < max_bound {
+            if let Some(r) = self.get(e_idx) {
+                if is_call(r.opcode) {
+                    fwd_depth = fwd_depth.saturating_add(1);
+                } else if is_ret(r.opcode) {
+                    if fwd_depth == 0 {
+                        break;
+                    }
+                    fwd_depth -= 1;
+                }
+            }
+            e_idx += 1;
+        }
         let Some(rec_s) = self.get(s_idx) else {
             return (Vec::new(), Vec::new());
         };

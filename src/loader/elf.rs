@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use goblin::elf::header::EM_AARCH64;
-use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD};
+use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR};
 use goblin::elf::reloc::{
     R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE,
 };
@@ -20,6 +20,10 @@ pub struct LoadedModule {
     pub name: String,
     pub base_addr: u64,
     pub image_size: u64,
+    /// 映射到内存中的 ELF Program Header 表首地址（供 `dl_iterate_phdr` 填充 `dlpi_phdr`）
+    pub phdr_addr: u64,
+    /// ELF Program Header 条目数（`e_phnum`，供 `dl_iterate_phdr` 填充 `dlpi_phnum`）
+    pub phnum: u16,
     /// 导出符号表：符号名 -> 运行时绝对虚拟地址
     pub symbols: HashMap<String, u64>,
     /// `DT_NEEDED` 依赖库列表
@@ -110,16 +114,77 @@ impl ElfLoader {
 
         let needed = elf.libraries.iter().map(|s| s.to_string()).collect();
         let init_array = extract_init_array(uc, mem, &elf, base_addr)?;
+        let (phdr_addr, phnum) = compute_phdr_vaddr(&elf, base_addr);
 
         Ok(LoadedModule {
             name,
             base_addr,
             image_size: align_up(max_vaddr, PAGE_SIZE),
+            phdr_addr,
+            phnum,
             symbols,
             needed,
             init_array,
         })
     }
+}
+
+/// 计算 ELF Program Header 表在内存中的虚拟地址与条目数 `(dlpi_phdr, dlpi_phnum)`
+///
+/// 严格校验整张 Program Header 表 `[off, off + phnum * e_phentsize)` 完整落于已映射 `PT_LOAD` 段内，
+/// 避免返回未映射或被截断的悬空地址。
+pub(crate) fn compute_phdr_vaddr(elf: &Elf<'_>, base_addr: u64) -> (u64, u16) {
+    let phnum = elf.header.e_phnum;
+    let phentsize = elf.header.e_phentsize as u64;
+    if phnum == 0 || phentsize != 56 {
+        return (0, 0);
+    }
+    let Some(table_size) = u64::from(phnum).checked_mul(phentsize) else {
+        return (0, 0);
+    };
+    let is_vaddr_backed = |vaddr: u64| -> bool {
+        let Some(vend) = vaddr.checked_add(table_size) else {
+            return false;
+        };
+        elf.program_headers.iter().any(|load| {
+            let backed = load.p_filesz.min(load.p_memsz);
+            load.p_type == PT_LOAD
+                && backed > 0
+                && vaddr >= load.p_vaddr
+                && load
+                    .p_vaddr
+                    .checked_add(backed)
+                    .is_some_and(|load_end| vend <= load_end)
+        })
+    };
+    if let Some(ph) = elf.program_headers.iter().find(|p| p.p_type == PT_PHDR) {
+        if is_vaddr_backed(ph.p_vaddr) {
+            return (base_addr.wrapping_add(ph.p_vaddr), phnum);
+        }
+    }
+    let phoff = elf.header.e_phoff;
+    let Some(ph_end) = phoff.checked_add(table_size) else {
+        return (0, 0);
+    };
+    for ph in &elf.program_headers {
+        let backed = ph.p_filesz.min(ph.p_memsz);
+        if ph.p_type == PT_LOAD
+            && backed > 0
+            && phoff >= ph.p_offset
+            && ph
+                .p_offset
+                .checked_add(backed)
+                .is_some_and(|seg_end| ph_end <= seg_end)
+        {
+            return (
+                base_addr
+                    .wrapping_add(ph.p_vaddr)
+                    .wrapping_add(phoff - ph.p_offset),
+                phnum,
+            );
+        }
+    }
+    (0, 0)
 }
 
 /// 映射 ELF 中所有 `PT_LOAD` 段并返回最高虚拟地址偏移
@@ -131,6 +196,44 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
     base_addr: u64,
     vma_label: &str,
 ) -> EmuResult<u64> {
+    // 预先全量校验所有 PT_LOAD 段的文件范围与虚拟地址算术，避免中途报错留下脏页
+    for ph in &elf.program_headers {
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        if ph.p_filesz > ph.p_memsz {
+            return Err(EmuError::InvalidElf(format!(
+                "PT_LOAD 段 filesz(0x{:x}) 大于 memsz(0x{:x})",
+                ph.p_filesz, ph.p_memsz
+            )));
+        }
+        let seg_end_rel = ph.p_vaddr.checked_add(ph.p_memsz).ok_or_else(|| {
+            EmuError::InvalidElf(format!(
+                "PT_LOAD 段虚拟地址溢出: vaddr=0x{:x}, memsz=0x{:x}",
+                ph.p_vaddr, ph.p_memsz
+            ))
+        })?;
+        base_addr.checked_add(seg_end_rel).ok_or_else(|| {
+            EmuError::InvalidElf(format!(
+                "PT_LOAD 段装载地址溢出: base=0x{base_addr:x}, end_rel=0x{seg_end_rel:x}"
+            ))
+        })?;
+        if ph.p_filesz > 0 {
+            let file_end = ph.p_offset.checked_add(ph.p_filesz).ok_or_else(|| {
+                EmuError::InvalidElf(format!(
+                    "PT_LOAD 段文件偏移溢出: offset=0x{:x}, filesz=0x{:x}",
+                    ph.p_offset, ph.p_filesz
+                ))
+            })?;
+            if file_end > bytes.len() as u64 {
+                return Err(EmuError::InvalidElf(format!(
+                    "PT_LOAD 段越界: offset=0x{:x}, filesz=0x{:x}",
+                    ph.p_offset, ph.p_filesz
+                )));
+            }
+        }
+    }
+
     let mut max_vaddr: u64 = 0;
     for ph in &elf.program_headers {
         if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
@@ -146,11 +249,6 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
         let file_sz = ph.p_filesz as usize;
         if file_sz > 0 {
             let file_end = file_off + file_sz;
-            if file_end > bytes.len() {
-                return Err(EmuError::InvalidElf(format!(
-                    "PT_LOAD 段越界: offset=0x{file_off:x}, filesz=0x{file_sz:x}"
-                )));
-            }
             mem.write(uc, seg_vaddr, &bytes[file_off..file_end])?;
         }
 

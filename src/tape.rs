@@ -44,14 +44,14 @@ use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
 /// 磁带文件魔数与版本号
 pub const TAPE_MAGIC: &[u8; 8] = b"RTAPE001";
-pub const TAPE_VERSION: u32 = 1;
+pub const TAPE_VERSION: u32 = 2;
 const TAPE_FLAG_ZLIB: u32 = 1 << 0;
 
 const CHUNK_BASE_CHECKPOINT: u32 = 1;
 const CHUNK_DELTA_CHECKPOINT: u32 = 2;
-/// 二期时间旅行确定性事件流 Chunk Tag（完全向后兼容 v1 读取器）
+/// 二期时间旅行确定性事件流 Chunk Tag
 const CHUNK_EVENT_LOG: u32 = 3;
-const EVENT_LOG_VERSION: u32 = 1;
+pub const EVENT_LOG_VERSION: u32 = 2;
 
 /// 解码安全边界常量（防御畸形/恶意 .rtape 触发 OOM、Zip Bomb 或整数溢出）
 const MAX_TAPE_FILE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB 磁盘单文件上限
@@ -1168,6 +1168,8 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.str(&m.name)?;
         w.u64(m.base_addr);
         w.u64(m.image_size);
+        w.u64(m.phdr_addr);
+        w.u16(m.phnum);
         w.len_u32(m.symbols.len())?;
         for (sym, &addr) in &m.symbols {
             w.str(sym)?;
@@ -1201,6 +1203,11 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     for (name, bytes) in &c.linker.memory_libs {
         w.str(name)?;
         w.bytes(bytes)?;
+    }
+    w.len_u32(c.linker.aliases.len())?;
+    for (alias, canonical) in &c.linker.aliases {
+        w.str(alias)?;
+        w.str(canonical)?;
     }
 
     // 6. Trampolines
@@ -1249,6 +1256,8 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         if let Some(b) = st.ungetc_buf {
             w.u8(b);
         }
+        w.bool(st.is_popen);
+        w.i32(st.exit_status);
     }
     w.len_u32(c.trampolines.dir_streams.len())?;
     for (ptr, ds) in &c.trampolines.dir_streams {
@@ -1298,6 +1307,8 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.str(&m.name)?;
         w.u64(m.base_addr);
         w.u64(m.image_size);
+        w.u64(m.phdr_addr);
+        w.u16(m.phnum);
         w.len_u32(m.symbols.len())?;
         for (sym, &addr) in &m.symbols {
             w.str(sym)?;
@@ -1397,6 +1408,16 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     w.u64(c.vfs.mono_clock_ns);
     w.bool(c.vfs.use_real_clock);
     encode_net_state(&mut w, &c.vfs.net)?;
+    w.len_u32(c.vfs.popen_outputs.len())?;
+    for (cmd, out) in &c.vfs.popen_outputs {
+        w.str(cmd)?;
+        w.bytes(out)?;
+    }
+    w.len_u32(c.vfs.auxv_overrides.len())?;
+    for &(k, v) in &c.vfs.auxv_overrides {
+        w.u64(k);
+        w.u64(v);
+    }
 
     // 9. 可选尾部扩展块（魔数 "SCRT" = 0x5343_5254，完全向后兼容旧版 .rtape）：
     //    持久化 [host-scratch] 隔离分配器元数据与 freeze_layout 标志，防止倒带/恢复后 UAF 或 UnmappedMemory
@@ -1581,6 +1602,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         let name = r.str()?;
         let base_addr = r.u64()?;
         let image_size = r.u64()?;
+        let phdr_addr = r.u64()?;
+        let phnum = r.u16()?;
         let (sym_len, sym_cap) = r.read_count(12)?;
         let mut symbols = HashMap::with_capacity(sym_cap);
         for _ in 0..sym_len {
@@ -1600,6 +1623,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
             name,
             base_addr,
             image_size,
+            phdr_addr,
+            phnum,
             symbols,
             needed,
             init_array,
@@ -1628,8 +1653,14 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     for _ in 0..ml_len {
         memory_libs.push((r.str()?, r.bytes()?));
     }
+    let (al_len, al_cap) = r.read_count(8)?;
+    let mut aliases = Vec::with_capacity(al_cap);
+    for _ in 0..al_len {
+        aliases.push((r.str()?, r.str()?));
+    }
     let linker = LinkerTapeState {
         modules,
+        aliases,
         load_order,
         next_sys_base,
         next_app_base,
@@ -1688,7 +1719,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
             },
         ));
     }
-    let (st_len, st_cap) = r.read_count(15)?;
+    let (st_len, st_cap) = r.read_count(20)?;
     let mut stdio_streams = Vec::with_capacity(st_cap);
     for _ in 0..st_len {
         let ptr = r.u64()?;
@@ -1696,6 +1727,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         let eof = r.bool()?;
         let err = r.bool()?;
         let ungetc_buf = if r.bool()? { Some(r.u8()?) } else { None };
+        let is_popen = r.bool()?;
+        let exit_status = r.i32()?;
         stdio_streams.push((
             ptr,
             StdioStream {
@@ -1703,6 +1736,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
                 eof,
                 err,
                 ungetc_buf,
+                is_popen,
+                exit_status,
             },
         ));
     }
@@ -1782,6 +1817,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         let name = r.str()?;
         let base_addr = r.u64()?;
         let image_size = r.u64()?;
+        let phdr_addr = r.u64()?;
+        let phnum = r.u16()?;
         let (sym_len, sym_cap) = r.read_count(12)?;
         let mut symbols = HashMap::with_capacity(sym_cap);
         for _ in 0..sym_len {
@@ -1791,6 +1828,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
             name,
             base_addr,
             image_size,
+            phdr_addr,
+            phnum,
             symbols,
         });
     }
@@ -1937,6 +1976,16 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     let mono_clock_ns = r.u64()?;
     let use_real_clock = r.bool()?;
     let net = decode_net_state(r)?;
+    let (po_len, po_cap) = r.read_count(8)?;
+    let mut popen_outputs = Vec::with_capacity(po_cap);
+    for _ in 0..po_len {
+        popen_outputs.push((r.str()?, r.bytes()?));
+    }
+    let (av_len, av_cap) = r.read_count(16)?;
+    let mut auxv_overrides = Vec::with_capacity(av_cap);
+    for _ in 0..av_len {
+        auxv_overrides.push((r.u64()?, r.u64()?));
+    }
     let mut vfs = VfsTapeState {
         package_name: vfs_pkg,
         pid,
@@ -1955,6 +2004,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         mono_clock_ns,
         use_real_clock,
         net,
+        popen_outputs,
+        auxv_overrides,
     };
 
     let mut host_scratch = None;
@@ -2269,9 +2320,13 @@ fn encode_jobject(w: &mut BinWriter<'_>, obj: &JObject) -> EmuResult<()> {
                 w.u64(item.0);
             }
         }
-        JObject::StringBuilder(s) => {
+        JObject::StringBuilder { class_name, units } => {
             w.u8(18);
-            w.str(s)?;
+            w.str(class_name)?;
+            w.len_u32(units.len())?;
+            for &u in units {
+                w.u16(u);
+            }
         }
         JObject::List { class_name, items } => {
             w.u8(19);
@@ -2392,7 +2447,15 @@ fn decode_jobject(r: &mut BinReader<'_>) -> EmuResult<JObject> {
             }
             Ok(JObject::ObjectArray(items))
         }
-        18 => Ok(JObject::StringBuilder(r.str()?)),
+        18 => {
+            let class_name = r.str()?;
+            let (n, cap) = r.read_count(2)?;
+            let mut units = Vec::with_capacity(cap);
+            for _ in 0..n {
+                units.push(r.u16()?);
+            }
+            Ok(JObject::StringBuilder { class_name, units })
+        }
         19 => {
             let class_name = r.str()?;
             let (n, cap) = r.read_count(8)?;
@@ -2450,8 +2513,9 @@ fn encode_object_table(w: &mut BinWriter<'_>, t: &ObjectTableRaw) -> EmuResult<(
         encode_jobject(w, obj)?;
     }
     w.len_u32(t.local_refs.len())?;
-    for &id in &t.local_refs {
+    for &(id, cnt) in &t.local_refs {
         w.u64(id);
+        w.len_u32(cnt)?;
     }
     w.len_u32(t.global_refs.len())?;
     for &(id, cnt) in &t.global_refs {
@@ -2464,8 +2528,12 @@ fn encode_object_table(w: &mut BinWriter<'_>, t: &ObjectTableRaw) -> EmuResult<(
         w.u64(r.0);
     }
     w.len_u32(t.local_frames.len())?;
-    for &wm in &t.local_frames {
-        w.u64(wm);
+    for frame in &t.local_frames {
+        w.len_u32(frame.len())?;
+        for &(id, cnt) in frame {
+            w.u64(id);
+            w.len_u32(cnt)?;
+        }
     }
     Ok(())
 }
@@ -2477,25 +2545,42 @@ fn decode_object_table(r: &mut BinReader<'_>) -> EmuResult<ObjectTableRaw> {
     for _ in 0..obj_len {
         objects.push((r.u64()?, decode_jobject(r)?));
     }
-    let (lr_len, lr_cap) = r.read_count(8)?;
+    let (lr_len, lr_cap) = r.read_count(12)?;
     let mut local_refs = Vec::with_capacity(lr_cap);
     for _ in 0..lr_len {
-        local_refs.push(r.u64()?);
+        let id = r.u64()?;
+        let cnt = r.u32()? as usize;
+        if cnt > 0 {
+            local_refs.push((id, cnt));
+        }
     }
     let (gr_len, gr_cap) = r.read_count(12)?;
     let mut global_refs = Vec::with_capacity(gr_cap);
     for _ in 0..gr_len {
-        global_refs.push((r.u64()?, r.u32()? as usize));
+        let id = r.u64()?;
+        let cnt = r.u32()? as usize;
+        if cnt > 0 {
+            global_refs.push((id, cnt));
+        }
     }
     let (cc_len, cc_cap) = r.read_count(12)?;
     let mut class_cache = Vec::with_capacity(cc_cap);
     for _ in 0..cc_len {
         class_cache.push((r.str()?, JObjectRef(r.u64()?)));
     }
-    let (lf_len, lf_cap) = r.read_count(8)?;
+    let (lf_len, lf_cap) = r.read_count(4)?;
     let mut local_frames = Vec::with_capacity(lf_cap);
     for _ in 0..lf_len {
-        local_frames.push(r.u64()?);
+        let (ent_len, ent_cap) = r.read_count(12)?;
+        let mut entries = Vec::with_capacity(ent_cap);
+        for _ in 0..ent_len {
+            let id = r.u64()?;
+            let cnt = r.u32()? as usize;
+            if cnt > 0 {
+                entries.push((id, cnt));
+            }
+        }
+        local_frames.push(entries);
     }
     Ok(ObjectTableRaw {
         next_handle,
@@ -2942,8 +3027,12 @@ fn encode_event_log(out: &mut Vec<u8>, log: &TapeEventLog) -> EmuResult<()> {
                     Some(frames) => {
                         w.u8(1);
                         w.len_u32(frames.len())?;
-                        for &f in frames {
-                            w.u64(f);
+                        for frame in frames {
+                            w.len_u32(frame.len())?;
+                            for &(id, cnt) in frame {
+                                w.u64(id);
+                                w.len_u32(cnt)?;
+                            }
                         }
                     }
                     None => w.u8(0),
@@ -3052,10 +3141,19 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
                 let local_frames = match r.u8()? {
                     0 => None,
                     1 => {
-                        let (lf_len, lf_cap) = r.read_count(8)?;
+                        let (lf_len, lf_cap) = r.read_count(4)?;
                         let mut frames = Vec::with_capacity(lf_cap);
                         for _ in 0..lf_len {
-                            frames.push(r.u64()?);
+                            let (ent_len, ent_cap) = r.read_count(12)?;
+                            let mut entries = Vec::with_capacity(ent_cap);
+                            for _ in 0..ent_len {
+                                let id = r.u64()?;
+                                let cnt = r.u32()? as usize;
+                                if cnt > 0 {
+                                    entries.push((id, cnt));
+                                }
+                            }
+                            frames.push(entries);
                         }
                         Some(frames)
                     }
