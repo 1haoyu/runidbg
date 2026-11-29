@@ -395,6 +395,7 @@ fn test_hybrid_reentrancy_and_multithreading() {
     rt.set_config(HybridConfig {
         trace_level: TraceLevel::Fast,
         max_hits: 0, // 不限次
+        skip_reentrant: false, // 显式开启同 Hook 嵌套模拟以验证多线程重入池
         max_reentry_depth: 8,
         ..Default::default()
     });
@@ -723,5 +724,320 @@ fn test_hybrid_svc_passthrough_tail_call_and_max_insns_continuation() {
     );
 
     rt.uninstall_hook(loop_hook).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[test]
+fn test_hybrid_reentry_guard_and_skip_hits() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 1) 默认 skip_reentrant=true：外层模拟执行 -> 回调原生 -> 重入同一 Hook 时必须直通原生回退，
+    //    仅产出 1 份 Trace 且结果与原生递归完全一致！
+    let code_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+
+        mov x19, x0
+        cbnz x19, recurse
+        mov x0, #10
+        b done
+    recurse:
+        mov x0, x19
+        mov x20, x1
+        mov x1, x2
+        blr x20
+        add x0, x0, x19
+    done:
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+        "#,
+    );
+
+    let trace_hits = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let th_clone = Arc::clone(&trace_hits);
+    rt.set_config(HybridConfig {
+        trace_level: TraceLevel::Fast,
+        skip_hits: 1,       // 跳过首次调用（模拟绕开一次性的 C++ 静态初始化）
+        max_hits: 2,        // 仅录制第 2、3 次顶层调用
+        skip_reentrant: true,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        th_clone.lock().unwrap().push(ev.hit_index);
+    })));
+    rt.register_emulated_module(
+        "libguard_test.so",
+        code_page.base_va(),
+        code_page.end_va(),
+        vec![(code_page.base_va(), code_page.end_va())],
+    );
+    let hook_id = rt
+        .install_hook(
+            "guarded_rec",
+            code_page.base_va(),
+            code_page.base_va(),
+            Some(2),
+            code_page.is_jit,
+        )
+        .expect("install guarded hook");
+
+    type RecFn = extern "C" fn(u64, *const c_void, u64) -> u64;
+    let fn_va = code_page.base_va();
+    let f: RecFn = unsafe { std::mem::transmute(fn_va as usize) };
+
+    // 第 1 次顶层调用：命中 skip_hits=1，全程原生执行（0 份 trace）
+    assert_eq!(f(3, native_reenter_callback as *const c_void, fn_va), 16);
+    assert_eq!(trace_hits.lock().unwrap().len(), 0);
+
+    // 第 2 次顶层调用：进入模拟（hit_index=1），内部 3 层同 Hook 重入全部自动直通原生回退
+    assert_eq!(f(3, native_reenter_callback as *const c_void, fn_va), 16);
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1]);
+
+    // 第 3 次顶层调用：进入模拟（hit_index=2）
+    assert_eq!(f(2, native_reenter_callback as *const c_void, fn_va), 13);
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1, 2]);
+
+    // 第 4 次顶层调用：超过 max_hits=2，自动原生回退
+    assert_eq!(f(3, native_reenter_callback as *const c_void, fn_va), 16);
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1, 2]);
+
+    rt.uninstall_hook(hook_id).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[test]
+fn test_recording_switch_start_paused_stop_and_reset_via_control_file() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "runidbg_ctrl_switch_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ctrl_path = tmp_dir.join("control");
+
+    let code_page = JitCodePage::from_asm(
+        r#"
+        add x0, x0, x1
+        add x0, x0, #7
+        ret
+        "#,
+    );
+
+    let trace_hits = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let th_clone = Arc::clone(&trace_hits);
+    rt.set_config(HybridConfig {
+        trace_level: TraceLevel::Fast,
+        skip_hits: 1,
+        max_hits: 2,
+        start_paused: true,
+        control_file: ctrl_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        th_clone.lock().unwrap().push(ev.hit_index);
+    })));
+    rt.register_emulated_module(
+        "libswitch_test.so",
+        code_page.base_va(),
+        code_page.end_va(),
+        vec![(code_page.base_va(), code_page.end_va())],
+    );
+    let hook_id = rt
+        .install_hook(
+            "add_seven",
+            code_page.base_va(),
+            code_page.base_va(),
+            Some(2),
+            code_page.is_jit,
+        )
+        .expect("install switch hook");
+
+    type AddFn = extern "C" fn(u64, u64) -> u64;
+    let f: AddFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
+
+    // 1. start_paused=true：调用全部走原生，不消耗 skip_hits/max_hits，0 份 trace
+    assert!(!rt.is_recording());
+    assert_eq!(f(10, 20), 37);
+    assert_eq!(f(1, 2), 10);
+    assert!(trace_hits.lock().unwrap().is_empty());
+
+    // 2. 写入 `start`：立即开始录制（第 1 次触发 skip_hits=1 走原生，第 2 次开始产出 hit 1）
+    std::fs::write(&ctrl_path, "start\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert!(rt.is_recording());
+    assert_eq!(f(10, 20), 37); // skip_hits=1
+    assert!(trace_hits.lock().unwrap().is_empty());
+    assert_eq!(f(10, 20), 37); // hit 1
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1]);
+
+    // 3. 写入 `stop`：暂停录制，不消耗剩余的 max_hits
+    std::fs::write(&ctrl_path, "stop\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert!(!rt.is_recording());
+    assert_eq!(f(5, 6), 18);
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1]);
+
+    // 4. 再次 `start`：恢复录制并耗尽剩余 max_hits（hit 2），随后自动停录
+    std::fs::write(&ctrl_path, "start\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert_eq!(f(5, 6), 18); // hit 2
+    assert_eq!(f(5, 6), 18); // 已达 max_hits=2，走原生
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1, 2]);
+
+    // 5. 写入 `reset`：重置计数（保留已越过的 skip_hits）并重新开启录制，下一次立即产出 hit 1
+    std::fs::write(&ctrl_path, "reset\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert!(rt.is_recording());
+    assert_eq!(f(3, 4), 14); // 立即产出新一轮 hit 1
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1, 2, 1]);
+
+    // 6. 删除控制文件：回退到 start_paused=true 默认态（OFF）
+    std::fs::remove_file(&ctrl_path).unwrap();
+    rt.poll_recording_switch_now();
+    assert!(!rt.is_recording());
+    assert_eq!(f(3, 4), 14);
+    assert_eq!(*trace_hits.lock().unwrap(), vec![1, 2, 1]);
+
+    rt.uninstall_hook(hook_id).unwrap();
+    rt.reset_for_tests().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_mid_emulation_error_flushes_partial_trace_and_never_returns_incoming_x0() {
+    use runidbg_zygisk::config::ErrorFallbackPolicy;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 计数辅助函数：第 1 次调用返回 1（触发模拟内的 svc #0 故意失败），第 2 次调用返回 0（原生回退正常返回 0xCAFEBABE）
+    static CALL_SEQ: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn step_counter_helper() -> u64 {
+        CALL_SEQ.fetch_add(1, Ordering::SeqCst)
+    }
+
+    // uint64_t target(uint64_t fake_jni_env, void *helper_fn)
+    // - 模拟中第 1 次调 helper_fn 返回 0 -> 走 svc #0（svc_handler 故意返回 Err 模拟中途失败）
+    // - 原生回退第 2 次调 helper_fn 返回 1 -> 返回合法值 0xCAFEBABE（绝不把 X0=fake_jni_env 冒充返回值！）
+    let code_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+
+        mov x19, x0
+        mov x20, x1
+        blr x20
+        cbnz x0, native_ok
+
+        mov x8, #9999
+        svc #0
+
+    native_ok:
+        movz x0, #0xbabe
+        movk x0, #0xcafe, lsl #16
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+        "#,
+    );
+
+    let captured_notes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notes_c = Arc::clone(&captured_notes);
+    let setup_common = |error_fallback: ErrorFallbackPolicy, shadow_return: bool| {
+        rt.reset_for_tests().unwrap();
+        notes_c.lock().unwrap().clear();
+        CALL_SEQ.store(0, Ordering::SeqCst);
+        rt.set_config(HybridConfig {
+            trace_level: TraceLevel::RegDelta,
+            max_hits: 4,
+            error_fallback,
+            shadow_return,
+            ..Default::default()
+        });
+        rt.set_svc_handler(Some(Arc::new(|_args| {
+            Err("simulated mid-call unicorn failure".to_string())
+        })));
+        let notes_sink = Arc::clone(&captured_notes);
+        rt.set_trace_sink(Some(Arc::new(move |ev| {
+            let note = ev.info.note.clone().unwrap_or_default();
+            notes_sink.lock().unwrap().push(note);
+        })));
+        rt.register_emulated_module(
+            "libjni_err_test.so",
+            code_page.base_va(),
+            code_page.end_va(),
+            vec![(code_page.base_va(), code_page.end_va())],
+        );
+        rt.install_hook(
+            "MS_a",
+            code_page.base_va(),
+            code_page.base_va(),
+            Some(4),
+            code_page.is_jit,
+        )
+        .expect("install MS_a hook")
+    };
+
+    type FakeJniFn = extern "C" fn(u64, *const c_void) -> u64;
+    let f: FakeJniFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
+    let fake_jni_env = 0xDEAD_BEEF_1234_5678u64;
+
+    // 1. ErrorFallbackPolicy::Native（默认）：中途失败必须刷出部分 .rtrace（带 status=ERROR）且尾跳原生返回 0xCAFEBABE
+    let h1 = setup_common(ErrorFallbackPolicy::Native, false);
+    let ret1 = f(fake_jni_env, step_counter_helper as *const c_void);
+    assert_eq!(
+        ret1, 0xCAFE_BABE,
+        "Native 回退策略必须重跑原生返回 0xCAFEBABE，绝不能返回入口 JNIEnv* (0x{fake_jni_env:x})"
+    );
+    {
+        let notes = captured_notes.lock().unwrap();
+        assert_eq!(notes.len(), 1, "中途失败也必须刷出已录制的部分 .rtrace");
+        assert!(
+            notes[0].contains("status=ERROR"),
+            "部分 .rtrace note 应标记 status=ERROR: {}",
+            notes[0]
+        );
+    }
+    rt.uninstall_hook(h1).unwrap();
+
+    // 2. ErrorFallbackPolicy::Null：不重跑原函数，显式清零 X0 返回 0（绝不返回 fake_jni_env）
+    let h2 = setup_common(ErrorFallbackPolicy::Null, false);
+    let ret2 = f(fake_jni_env, step_counter_helper as *const c_void);
+    assert_eq!(
+        ret2, 0,
+        "Null 回退策略必须显式清零 X0，绝不能返回入口 JNIEnv*"
+    );
+    assert_eq!(CALL_SEQ.load(Ordering::SeqCst), 1, "Null 策略不应重跑原生");
+    assert_eq!(captured_notes.lock().unwrap().len(), 1);
+    rt.uninstall_hook(h2).unwrap();
+
+    // 3. shadow_return=true 调试模式：正常模拟仅落盘 .rtrace，返回值始终由原生重跑产生
+    let h3 = setup_common(ErrorFallbackPolicy::Native, true);
+    CALL_SEQ.store(1, Ordering::SeqCst); // 让模拟和原生均走 native_ok 分支
+    let ret3 = f(fake_jni_env, step_counter_helper as *const c_void);
+    assert_eq!(ret3, 0xCAFE_BABE);
+    assert_eq!(
+        CALL_SEQ.load(Ordering::SeqCst),
+        3,
+        "shadow_return=true 应先模拟执行一次（+1）再原生重跑一次（+1）"
+    );
+    {
+        let notes = captured_notes.lock().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].contains("status=ERROR"));
+    }
+    rt.uninstall_hook(h3).unwrap();
     rt.reset_for_tests().unwrap();
 }

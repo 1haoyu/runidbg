@@ -5030,7 +5030,8 @@ impl TraceReader {
                 let mem_evs = self.mem_events_for(idx);
                 let post_deltas = self.reg_deltas_for(idx);
 
-                // 记录内存写具体值与曾被写入的地址集合（用于 expected_output 与 --fold-rodata）
+                // 记录指令自身内存写具体值与曾被写入的地址集合（mem_events_for 已排除 HLE 合成写，
+                // 避免在 hle_by_seq 之前提前改写 last_mem_write_bytes 导致重叠 memmove 双重移位！）
                 for ev in &mem_evs {
                     if ev.kind == ExtKind::MemWrite as u8 {
                         let sz = (ev.size_or_reg as usize).clamp(1, 16);
@@ -5165,8 +5166,8 @@ impl TraceReader {
                             }
                         }
                     }
-                    // 同步具体内存镜像与 ever_written_mem（针对 HLE memcpy/memset/entropy）
-                    for ev in evs {
+                    // 按同 seq 内精确流顺序同步具体内存镜像（每条 HLE 事件紧接叠加其专属合成 MemWrite 字节，避免跨事件覆写）
+                    for (ev, synth_writes) in self.hle_events_with_writes_for(idx) {
                         match ev.op {
                             "memcpy" | "memmove" | "realloc_copy" => {
                                 let len = ev.len.min(64 * 1024);
@@ -5212,6 +5213,15 @@ impl TraceReader {
                                 }
                             }
                             _ => {}
+                        }
+                        for hw in synth_writes {
+                            let sz = (hw.size_or_reg as usize).clamp(1, 8);
+                            let bytes = hw.value.to_le_bytes();
+                            for (b, &byte) in bytes[..sz].iter().enumerate() {
+                                let a = hw.addr.wrapping_add(b as u64);
+                                lifter.ever_written_mem.insert(a);
+                                last_mem_write_bytes.insert(a, byte);
+                            }
                         }
                     }
                 }

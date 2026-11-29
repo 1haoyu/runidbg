@@ -14,6 +14,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::{OnceLock, RwLock};
@@ -133,6 +135,9 @@ pub struct HostRegionPerm {
 /// Linux/Android `/proc/self/maps` VMA 排序缓存（miss 或显式失效时重建，避免每次缺页全量扫 1-5MB maps）
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static VMA_CACHE: OnceLock<RwLock<Vec<HostRegionPerm>>> = OnceLock::new();
+/// VMA 缓存失效代际号（防御并发 `invalidate_host_region_cache()` 后被早先读取的陈旧快照回写复活）
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static VMA_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn lookup_vma_slice(vmas: &[HostRegionPerm], canonical_addr: u64) -> Option<HostRegionPerm> {
@@ -145,6 +150,7 @@ fn lookup_vma_slice(vmas: &[HostRegionPerm], canonical_addr: u64) -> Option<Host
 /// 刷新宿主 VMA 缓存（在 `dlopen`/`munmap`/Hook 卸载前显式调用以确保准确）
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn invalidate_host_region_cache() {
+    VMA_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     if let Some(lock) = VMA_CACHE.get() {
         if let Ok(mut g) = lock.write() {
             g.clear();
@@ -181,19 +187,15 @@ pub fn query_host_region_uncached(canonical_addr: u64) -> Option<HostRegionPerm>
     None
 }
 
-/// 查询宿主进程中指定规范地址所在内存映射的起止范围与权限（带 VMA 排序缓存）
+/// 强制重新扫描 `/proc/self/maps` 并刷新 `VMA_CACHE` 后查询指定规范地址
+/// （带 `VMA_CACHE_EPOCH` ABA 校验，绝不将 `invalidate` 之前读取的陈旧快照写回缓存）
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn query_host_region(canonical_addr: u64) -> Option<HostRegionPerm> {
+pub fn query_host_region_refresh(canonical_addr: u64) -> Option<HostRegionPerm> {
     if canonical_addr < MIN_VALID_USER_ADDR {
         return None;
     }
+    let start_epoch = VMA_CACHE_EPOCH.load(Ordering::Acquire);
     let cache = VMA_CACHE.get_or_init(|| RwLock::new(Vec::new()));
-    if let Ok(guard) = cache.read() {
-        if let Some(hit) = lookup_vma_slice(&guard, canonical_addr) {
-            return Some(hit);
-        }
-    }
-    // Cache miss：重新扫描 /proc/self/maps 并刷新缓存
     let content = read_proc_self_maps_raw().ok()?;
     let mut fresh = Vec::with_capacity(512);
     for line in content.lines() {
@@ -210,9 +212,37 @@ pub fn query_host_region(canonical_addr: u64) -> Option<HostRegionPerm> {
     fresh.sort_by_key(|r| r.start);
     let hit = lookup_vma_slice(&fresh, canonical_addr);
     if let Ok(mut guard) = cache.write() {
-        *guard = fresh;
+        if VMA_CACHE_EPOCH.load(Ordering::Acquire) == start_epoch {
+            *guard = fresh;
+        }
     }
     hit
+}
+
+/// 返回 `(Option<HostRegionPerm>, from_cache)`，使 `resolve_page` 仅在真正命中旧缓存且权限不足时刷新一次，避免双次扫描
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn query_host_region_checked(canonical_addr: u64) -> (Option<HostRegionPerm>, bool) {
+    if canonical_addr < MIN_VALID_USER_ADDR {
+        return (None, false);
+    }
+    let cache = VMA_CACHE.get_or_init(|| RwLock::new(Vec::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = lookup_vma_slice(&guard, canonical_addr) {
+            return (Some(hit), true);
+        }
+    }
+    (query_host_region_refresh(canonical_addr), false)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn query_host_region_checked(canonical_addr: u64) -> (Option<HostRegionPerm>, bool) {
+    (query_host_region(canonical_addr), false)
+}
+
+/// 查询宿主进程中指定规范地址所在内存映射的起止范围与权限（带 VMA 排序缓存）
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn query_host_region(canonical_addr: u64) -> Option<HostRegionPerm> {
+    query_host_region_checked(canonical_addr).0
 }
 
 /// 使用底层 `open`/`read` 直接读取 `/proc/self/maps`（规避 libc stdio 缓冲与重入）
@@ -340,6 +370,11 @@ pub fn query_host_region_uncached(canonical_addr: u64) -> Option<HostRegionPerm>
     query_host_region(canonical_addr)
 }
 
+#[cfg(target_os = "macos")]
+pub fn query_host_region_refresh(canonical_addr: u64) -> Option<HostRegionPerm> {
+    query_host_region(canonical_addr)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub fn query_host_region(_canonical_addr: u64) -> Option<HostRegionPerm> {
     None
@@ -347,6 +382,11 @@ pub fn query_host_region(_canonical_addr: u64) -> Option<HostRegionPerm> {
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub fn query_host_region_uncached(_canonical_addr: u64) -> Option<HostRegionPerm> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub fn query_host_region_refresh(_canonical_addr: u64) -> Option<HostRegionPerm> {
     None
 }
 
@@ -506,9 +546,16 @@ impl MemoryRouter {
                     shadow_arc: Some(shadow_arc),
                 });
             }
-            let region = query_host_region(canonical).ok_or_else(|| {
+            let (region_opt, from_cache) = query_host_region_checked(canonical);
+            let mut region = region_opt.ok_or_else(|| {
                 format!("模拟模块取指页 0x{canonical_page:016x} 在宿主地址空间未映射")
             })?;
+            // 仅当来自旧缓存且权限不足时刷新一次 VMA 缓存再复核（避免双次扫描并正确识别已被 munmap 的页）
+            if from_cache && (!region.readable || !region.executable) {
+                region = query_host_region_refresh(canonical).ok_or_else(|| {
+                    format!("模拟模块取指页 0x{canonical_page:016x} 在宿主地址空间未映射")
+                })?;
+            }
             // 严格校验同时可读且可执行：规避 Android XOM (--xp) 宿主 SIGSEGV 与 .rodata 误授权 EXEC
             if !region.readable || !region.executable {
                 return Err(format!(
@@ -553,9 +600,17 @@ impl MemoryRouter {
             });
         }
 
-        let region = query_host_region(canonical).ok_or_else(|| {
+        let (region_opt, from_cache) = query_host_region_checked(canonical);
+        let mut region = region_opt.ok_or_else(|| {
             format!("数据访存页 0x{canonical_page:016x} 在宿主地址空间未映射")
         })?;
+        // Android 15 Scudo 分配器会在原生逃逸期间将预留的 `---p` 保护区经 `mprotect` 升级为 `rw-p`，
+        // 仅当命中旧缓存且权限不足时刷新一次 `/proc/self/maps` 复核（避免双次扫描并正确识别已 unmap 页）
+        if from_cache && ((is_write && !region.writable) || (!is_write && !region.readable)) {
+            region = query_host_region_refresh(canonical).ok_or_else(|| {
+                format!("数据访存页 0x{canonical_page:016x} 在宿主地址空间未映射")
+            })?;
+        }
         if is_write && !region.writable {
             return Err(format!(
                 "试图写入宿主只读页 0x{canonical_page:016x} (fault=0x{fault_addr:016x})"
@@ -621,13 +676,13 @@ mod tests {
     #[test]
     fn test_query_host_region_on_stack_and_heap() {
         let local_val: u64 = 0x1122_3344_5566_7788;
-        let addr = (&local_val as *const u64) as u64;
+        let addr = untag_tbi((&local_val as *const u64) as u64);
         let region = query_host_region(addr).expect("stack page should be mapped");
         assert!(region.readable && region.writable);
         assert!(addr >= region.start && addr < region.end);
 
         let heap_box = Box::new(0xdead_beefu64);
-        let haddr = (&*heap_box as *const u64) as u64;
+        let haddr = untag_tbi((&*heap_box as *const u64) as u64);
         let hregion = query_host_region(haddr).expect("heap page should be mapped");
         assert!(hregion.readable && hregion.writable);
     }

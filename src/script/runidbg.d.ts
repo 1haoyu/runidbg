@@ -98,6 +98,8 @@ interface TraceOptions {
   end?: number | bigint;
   /** 最大指令记录容量（默认 `262144`；若耗尽截断，`trace.stop()` 会输出告警且 `stats.truncated === true`） */
   capacity?: number;
+  /** 是否以暂停态待命（默认 `false`）；开启后需在外部或 `hook.attach` / `hook.code` / `jni.hook` 回调内调用 `emu.trace.resume()` 开始录制 */
+  paused?: boolean;
 }
 
 interface TraceStats {
@@ -563,6 +565,14 @@ interface VfsNamespace {
 
 interface TraceNamespace {
   start(options?: TraceOptions): void;
+  /** 暂停录制（保留已录缓冲与 Hook，无锁，支持在 `hook.attach` / `hook.code` / `jni.hook` 回调内重入调用） */
+  pause(): void;
+  /** 恢复录制（首条恢复指令自动重置寄存器增量基线，无锁，支持在任意回调内重入调用） */
+  resume(): void;
+  /** 设置录制开关并返回切换前状态（无锁，支持回调内重入调用） */
+  setActive(enabled: boolean): boolean;
+  /** 查询当前是否处于录制开启状态（无锁，支持回调内重入调用） */
+  isActive(): boolean;
   stop(): TraceStats;
 }
 
@@ -1311,7 +1321,108 @@ interface TraceReaderHandle {
   taintToC(opts: TraceDecompileOptions): TraceDecompileReport;
   /** 离线 VM 专项分析：自动识别调度循环与跳转表、统计 Handler 分布与字节码消费步长、按位域解码指令字并输出虚拟寄存器堆符号差分 */
   vmAnalyze(opts?: VmAnalyzeOptions): VmAnalysisReport;
+  /** 返回录制时捕获的多模块基址表（来自 `.rtrace` 元数据或同级 `.modules` 文件） */
+  modules(): TraceModuleInfo[];
+  /** 将指令地址解析为 `libxxx.so+0xoffset`（未命中多模块表时回退 `fallbackBase`） */
+  resolveAddr(pc: number | bigint | string, fallbackBase?: number | bigint | string): TraceResolvedAddr | null;
+  /** 自动重放 `.ext` 访存/HLE 影子内存，扫描 Trace 生命周期内出现的所有可读 ASCII/UTF-8/UTF-16LE 字符串 */
+  scanStrings(opts?: TraceStringScanOptions): TraceStringHit[];
+  /** 离线函数识别：聚合 BL/BLR/序言函数、加载 ELF `.dynsym`/`.symtab` 符号、识别 JNIEnv/HLE 外部接口并联动密码学标签 */
+  identifyFunctions(opts?: TraceFuncIdentifyOptions): TraceFuncIdentifyReport;
   close(): boolean;
+}
+
+interface TraceModuleInfo {
+  readonly name: string;
+  readonly base: number;
+  readonly base64: bigint;
+  readonly baseHex: string;
+  readonly size: number;
+  readonly sizeHex: string;
+}
+
+interface TraceResolvedAddr {
+  readonly module: string | null;
+  readonly offset: number;
+  readonly offsetHex: string;
+  readonly label: string;
+}
+
+interface TraceStringScanOptions {
+  minLen?: number;
+  maxLen?: number;
+  minSeq?: number;
+  maxSeq?: number;
+  onlyWrites?: boolean;
+  onlyReads?: boolean;
+  includeHle?: boolean;
+  utf16?: boolean;
+  filter?: string;
+  sort?: "seq" | "hits" | "len";
+  limit?: number;
+  base?: number | bigint | string;
+  elfPaths?: string[];
+}
+
+interface TraceStringHit {
+  readonly value: string;
+  readonly encoding: "ascii" | "utf8" | "utf16le";
+  readonly byteLen: number;
+  readonly addr: number;
+  readonly addr64: bigint;
+  readonly addrHex: string;
+  readonly firstSeq: number;
+  readonly lastSeq: number;
+  readonly firstPcHex: string;
+  readonly lastPcHex: string;
+  readonly location: string | null;
+  readonly symbol: string | null;
+  readonly source: string;
+  readonly hitCount: number;
+}
+
+interface TraceFuncIdentifyOptions {
+  base?: number | bigint | string;
+  elfPaths?: string[];
+  minSeq?: number;
+  maxSeq?: number;
+  minCalls?: number;
+  minInsns?: number;
+  sort?: "insns" | "calls" | "seq" | "addr";
+  limit?: number;
+}
+
+interface TraceIdentifiedFunction {
+  readonly entryPc64: bigint;
+  readonly entryPcHex: string;
+  readonly module: string | null;
+  readonly offsetHex: string | null;
+  readonly symbol: string | null;
+  readonly source: string;
+  readonly hasPrologue: boolean;
+  readonly callCount: number;
+  readonly totalInsns: number;
+  readonly minInsns: number;
+  readonly maxInsns: number;
+  readonly firstIdx: number;
+  readonly lastIdx: number;
+  readonly cryptoTags: string[];
+}
+
+interface TraceExternalCallStat {
+  readonly name: string;
+  readonly kind: "jni" | "hle";
+  readonly callCount: number;
+  readonly firstIdx: number;
+}
+
+interface TraceFuncIdentifyReport {
+  readonly scannedInsns: number;
+  readonly loadedElfSymbols: number;
+  readonly totalIdentified: number;
+  readonly summary: string;
+  readonly functions: TraceIdentifiedFunction[];
+  readonly externalCalls: TraceExternalCallStat[];
 }
 
 declare namespace Trace {

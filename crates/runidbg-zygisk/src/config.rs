@@ -19,6 +19,15 @@ pub enum HookTargetSpec {
     Offset { lib: String, offset: u64 },
 }
 
+/// 模拟中途发生错误（已产生副作用）时的安全回退策略（严禁把未修改的入口 `X0 = JNIEnv*` 当返回值交还 ART）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorFallbackPolicy {
+    /// 释放未完成 C++ 静态守卫并刷出部分 `.rtrace` 后，零栈帧尾跳回 `fallback_addr` 重跑原生函数（默认，保障调用方拿到合法返回值）
+    Native,
+    /// 不重跑原函数，显式将返回寄存器 `X0..X8` / `Q0..Q7` 清零（返回 `NULL`/`0`），避免把入口 `JNIEnv*` 错当 `jobject`
+    Null,
+}
+
 /// `runidbg-zygisk` 混合模拟引擎配置
 #[derive(Debug, Clone)]
 pub struct HybridConfig {
@@ -38,12 +47,24 @@ pub struct HybridConfig {
     pub trace_level: TraceLevel,
     /// 单次调用最大录制指令数（超出后停录并继续把函数跑完；0 表示不限，默认 500_000）
     pub max_insns: usize,
+    /// 每个 Hook 跳过前 N 次调用（直接走原生回退，便于避开首调 C++ 静态初始化，默认 0）
+    pub skip_hits: usize,
     /// 每个 Hook 最大命中次数（超出后自动回退到 `good64` 重定位原函数，0 表示不限，默认 4）
     pub max_hits: usize,
+    /// 同一线程存在任意未退出外层 Hook 或处于 `__cxa_guard_acquire` 未完成初始化期时，自动跳过模拟直通原生（默认 true）
+    pub skip_reentrant: bool,
     /// 单线程最大嵌套重入深度（默认 8）
     pub max_reentry_depth: usize,
     /// 是否启用 `SVC #0` 层 `/proc/self/maps` 与 `/proc/self/status`（`TracerPid: 0`）隐身过滤
     pub stealth: bool,
+    /// 启动时是否处于「暂停录制」待命态（默认 `false`；设为 `true` 时需通过控制文件写入 `start` 才开始录制，便于先手动操作 App 再按键开始录制）
+    pub start_paused: bool,
+    /// 可选自定义录制控制开关文件路径（为空时默认同时轮询 `<app_cache>/runidbg/control` 与 Root Companion `/data/adb/runidbg/control`）
+    pub control_file: String,
+    /// 模拟中途异常终止（`can_fallback_natively == false`）时的回退策略：`native`（默认，尾跳重跑原生函数）或 `null`（清零返回寄存器返回 `NULL`/`0`）
+    pub error_fallback: ErrorFallbackPolicy,
+    /// 调试模式「返回值不写回」（默认 `false`）：开启后模拟仅用于录制 `.rtrace`，不覆盖 `X0..X8`，始终尾跳回原函数由真实原生执行返回结果
+    pub shadow_return: bool,
     /// `.rtrace` 输出目录（Android 上由 Companion 打开 FD 写入 `/data/local/tmp/runidbg`）
     pub output_dir: String,
 }
@@ -59,9 +80,15 @@ impl Default for HybridConfig {
             hooks: Vec::new(),
             trace_level: TraceLevel::Full,
             max_insns: 500_000,
+            skip_hits: 0,
             max_hits: 4,
+            skip_reentrant: true,
             max_reentry_depth: 8,
             stealth: true,
+            start_paused: false,
+            control_file: String::new(),
+            error_fallback: ErrorFallbackPolicy::Native,
+            shadow_return: false,
             output_dir: "/data/local/tmp/runidbg".to_string(),
         }
     }
@@ -85,6 +112,25 @@ impl HybridConfig {
         SYSTEM_LIB_PREFIXES.iter().any(|p| path.starts_with(p))
     }
 
+    /// 判断是否为 C++ 运行时/栈展开共享库（含 `__cxa_guard_acquire`、异常处理与 `_Unwind_*`）：
+    /// 默认不随 `auto_include_app_deps` 自动拖入 Unicorn，以确保 C++ 静态守卫与异常运行期始终原生执行并受追踪；
+    /// 如确需模拟，可通过 `target_libs` 或 `extra_emulate_libs` 显式指定。
+    pub fn is_cpp_runtime_library_path(path: &str) -> bool {
+        let base = path.rsplit('/').next().unwrap_or(path);
+        const CPP_RUNTIME_LIBS: &[&str] = &[
+            "libc++_shared.so",
+            "libc++.so",
+            "libc++abi.so",
+            "libgnustl_shared.so",
+            "libstlport_shared.so",
+            "libstdc++.so",
+            "libunwind.so",
+        ];
+        CPP_RUNTIME_LIBS
+            .iter()
+            .any(|&name| base == name || base.starts_with(name) && base.as_bytes().get(name.len()) == Some(&b'.'))
+    }
+
     /// 判断给定路径的模块是否应进入 Unicorn 白名单
     pub fn should_emulate_library(&self, path: &str, app_lib_dir: Option<&str>) -> bool {
         if path.is_empty() {
@@ -104,8 +150,8 @@ impl HybridConfig {
         {
             return true;
         }
-        // 系统库默认走原生逃逸
-        if Self::is_system_library_path(path) {
+        // 系统库与 C++ 运行时库默认走原生逃逸（除非显式加入 target_libs / extra_emulate_libs）
+        if Self::is_system_library_path(path) || Self::is_cpp_runtime_library_path(path) {
             return false;
         }
         // 自动纳入同应用私有目录下的业务依赖 .so（严格按 `/` 路径分隔边界匹配）
@@ -165,14 +211,36 @@ impl HybridConfig {
                 "max_insns" => {
                     cfg.max_insns = v.as_u64()? as usize;
                 }
+                "skip_hits" => {
+                    cfg.skip_hits = v.as_u64()? as usize;
+                }
                 "max_hits" => {
                     cfg.max_hits = v.as_u64()? as usize;
+                }
+                "skip_reentrant" => {
+                    cfg.skip_reentrant = v.as_bool()?;
                 }
                 "max_reentry_depth" => {
                     cfg.max_reentry_depth = (v.as_u64()? as usize).clamp(1, 32);
                 }
                 "stealth" => {
                     cfg.stealth = v.as_bool()?;
+                }
+                "start_paused" => {
+                    cfg.start_paused = v.as_bool()?;
+                }
+                "control_file" => {
+                    cfg.control_file = v.as_str()?.trim().to_string();
+                }
+                "error_fallback" => {
+                    cfg.error_fallback = match v.as_str()?.to_ascii_lowercase().as_str() {
+                        "native" | "fallback" | "rerun" => ErrorFallbackPolicy::Native,
+                        "null" | "zero" => ErrorFallbackPolicy::Null,
+                        other => return Err(format!("无效的 error_fallback: {other}")),
+                    };
+                }
+                "shadow_return" | "discard_emu_return" => {
+                    cfg.shadow_return = v.as_bool()?;
                 }
                 "output_dir" => {
                     cfg.output_dir = v.as_str()?.to_string();
@@ -479,7 +547,9 @@ impl<'a> MiniJsonParser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("不完整的 \\uXXXX 转义序列".to_string());
         }
-        let s = &self.input[self.pos..self.pos + 4];
+        // 按原始字节验证 UTF-8 边界，避免畸形多字节字符导致 `&self.input[..]` 切分 panic
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "无效 \\uXXXX 十六进制转义（非 ASCII 字节）".to_string())?;
         let v = u16::from_str_radix(s, 16)
             .map_err(|_| format!("无效 \\uXXXX 十六进制转义: `{s}`"))?;
         self.pos += 4;
@@ -682,6 +752,14 @@ mod tests {
         assert!(cfg.should_emulate_library("/data/app/com.demo/lib/arm64/libdep.so", app_dir));
         // 必须严格校验 `/` 目录边界，防止误匹配同前缀目录
         assert!(!cfg.should_emulate_library("/data/app/com.demo/lib/arm64_other/libdep.so", app_dir));
+        // C++ 运行时与版本化 soname 均应自动识别并排除
+        assert!(HybridConfig::is_cpp_runtime_library_path(
+            "/data/app/~~abc/com.demo/base.apk!/lib/arm64-v8a/libc++_shared.so"
+        ));
+        assert!(HybridConfig::is_cpp_runtime_library_path("libc++_shared.so.1"));
+        assert!(HybridConfig::is_cpp_runtime_library_path("/data/local/tmp/libstdc++.so.6"));
+        assert!(HybridConfig::is_cpp_runtime_library_path("libunwind.so"));
+        assert!(!HybridConfig::is_cpp_runtime_library_path("libmetasec_ov.so"));
         // 系统库走原生逃逸
         assert!(!cfg.should_emulate_library("/system/lib64/libc.so", app_dir));
         // 绝不模拟自身

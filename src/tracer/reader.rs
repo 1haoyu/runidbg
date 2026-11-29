@@ -7,6 +7,11 @@ use std::ptr;
 use memmap2::Mmap;
 
 use crate::error::EmuResult;
+use crate::tracer::analysis::{
+    decode_modules_meta, identify_trace_functions, resolve_addr_in_modules,
+    resolve_sibling_modules_path, scan_trace_strings, FuncIdentifyOptions, FuncIdentifyReport,
+    ResolvedAddr, StringScanOptions, SymbolResolver, TraceModuleInfo, TraceStringHit,
+};
 use crate::tracer::archive::TraceArchive;
 use crate::tracer::record::{format_ext_record, ExtKind, ExtRecord, HleTraceEvent, TraceRecord};
 
@@ -221,6 +226,7 @@ pub struct TraceReader {
     missing_ext: bool,
     from_archive: bool,
     archive_base_addr: Option<u64>,
+    modules: Vec<TraceModuleInfo>,
 }
 
 fn map_file_or_empty(path: &Path) -> EmuResult<TraceBuffer> {
@@ -236,7 +242,7 @@ impl TraceReader {
     /// 打开 `trace.idx`（及可选 `trace.ext`）或单文件压缩 `.rtrace` 归档（按 `RTRC` 魔数自动识别）
     pub fn open(idx_path: impl AsRef<Path>, ext_path: Option<&Path>) -> EmuResult<Self> {
         let idx_path = idx_path.as_ref();
-        let (idx_buf, ext_buf, from_archive, archive_base_addr) =
+        let (idx_buf, ext_buf, from_archive, archive_base_addr, modules) =
             if TraceArchive::is_rtrace_file(idx_path) {
                 let (idx_bytes, ext_bytes_opt, info) = TraceArchive::load_buffers(idx_path)?;
                 // 若调用方显式指定了外部 ext_path，则允许其覆盖归档内置 .ext（并严格校验文件可读）
@@ -246,14 +252,24 @@ impl TraceReader {
                     ext_bytes_opt.map(TraceBuffer::Owned)
                 };
                 let base_opt = (info.base_addr != 0).then_some(info.base_addr);
-                (TraceBuffer::Owned(idx_bytes), ext_buf, true, base_opt)
+                (
+                    TraceBuffer::Owned(idx_bytes),
+                    ext_buf,
+                    true,
+                    base_opt,
+                    info.modules,
+                )
             } else {
                 let idx_buf = map_file_or_empty(idx_path)?;
                 let ext_buf = match ext_path {
                     Some(ep) => Some(map_file_or_empty(ep)?),
                     None => None,
                 };
-                (idx_buf, ext_buf, false, None)
+                let modules = resolve_sibling_modules_path(idx_path)
+                    .and_then(|mp| std::fs::read_to_string(mp).ok())
+                    .map(|s| decode_modules_meta(&s))
+                    .unwrap_or_default();
+                (idx_buf, ext_buf, false, None, modules)
             };
 
         let total_idx_slots = idx_buf.len() / size_of::<TraceRecord>();
@@ -312,7 +328,51 @@ impl TraceReader {
             missing_ext,
             from_archive,
             archive_base_addr,
+            modules,
         })
+    }
+
+    /// 返回录制时捕获的多模块基址表（来自 `.rtrace` 元数据或同级 `.modules` 伴生文件）
+    pub fn modules(&self) -> &[TraceModuleInfo] {
+        &self.modules
+    }
+
+    /// 解析指令地址对应的模块与偏移（优先多模块表，未命中时回退 `fallback_base` / 归档 `base_addr`）
+    pub fn resolve_addr(&self, pc: u64, fallback_base: u64) -> Option<ResolvedAddr> {
+        let base = if fallback_base != 0 {
+            fallback_base
+        } else {
+            self.archive_base_addr.unwrap_or(0)
+        };
+        resolve_addr_in_modules(&self.modules, pc, base)
+    }
+
+    /// 格式化为紧凑位置标签（如 `libfoo.so+0x1234` 或 `+0x1234`）
+    pub fn format_addr_tag(&self, pc: u64, fallback_base: u64) -> Option<String> {
+        self.resolve_addr(pc, fallback_base).map(|r| r.format_short())
+    }
+
+    /// 返回 `seq_low32 <= max_seq` 的扩展流记录条数上界（供流式扫描零分配遍历 `.ext`）
+    pub fn ext_len_up_to(&self, max_seq: Option<u32>) -> usize {
+        if self.ext_buf.is_none() {
+            return 0;
+        }
+        max_seq
+            .map(|hi| self.ext_end_index_for_seq(hi))
+            .unwrap_or(self.ext_count)
+    }
+
+    /// 自动重放 `.ext` 访存/HLE 影子内存，扫描 Trace 生命周期内出现的所有可读字符串
+    pub fn scan_strings(&self, opts: &StringScanOptions) -> Vec<TraceStringHit> {
+        scan_trace_strings(self, opts)
+    }
+
+    /// 识别 Trace 中的函数边界、调用统计、ELF 符号、JNIEnv/HLE 外部接口与密码学标签
+    pub fn identify_functions(
+        &self,
+        opts: &FuncIdentifyOptions,
+    ) -> EmuResult<(FuncIdentifyReport, SymbolResolver)> {
+        identify_trace_functions(self, opts)
     }
 
     /// 是否已加载 `.ext` 扩展流（包括外部 `.ext` 文件或 `.rtrace` 归档内嵌 `.ext`）
@@ -467,14 +527,32 @@ impl TraceReader {
         out
     }
 
-    /// 获取指令 `idx` 自身产生的内存读写事件（过滤掉 `RegDeltaExtra` 与 HLE 伴随记录）
+    /// 获取指令 `idx` 自身产生的内存读写事件（过滤掉 `RegDeltaExtra`、HLE 伴随记录及 HLE 合成载荷写）
     pub fn mem_events_for(&self, idx: usize) -> Vec<ExtRecord> {
         let Some(rec) = self.get(idx) else {
             return Vec::new();
         };
         self.ext_for_seq(rec.seq_low32)
             .into_iter()
-            .filter(|e| e.kind == ExtKind::MemRead as u8 || e.kind == ExtKind::MemWrite as u8)
+            .filter(|e| {
+                e.kind == ExtKind::MemRead as u8
+                    || (e.kind == ExtKind::MemWrite as u8
+                        && e._pad[0] != crate::tracer::record::EXT_MEM_FLAG_FROM_HLE)
+            })
+            .collect()
+    }
+
+    /// 获取指令 `idx` 关联的 HLE 合成 `MemWrite` 载荷记录（`memcpy`/`memmove`/`memset` 写入的真实字节）
+    pub fn hle_mem_writes_for(&self, idx: usize) -> Vec<ExtRecord> {
+        let Some(rec) = self.get(idx) else {
+            return Vec::new();
+        };
+        self.ext_for_seq(rec.seq_low32)
+            .into_iter()
+            .filter(|e| {
+                e.kind == ExtKind::MemWrite as u8
+                    && e._pad[0] == crate::tracer::record::EXT_MEM_FLAG_FROM_HLE
+            })
             .collect()
     }
 
@@ -609,6 +687,57 @@ impl TraceReader {
             }
         }
         Self::decode_hle_slice(&raw)
+    }
+
+    /// 获取指令 `idx` 关联的全部 HLE 事件及其紧随其后的合成 `MemWrite` 载荷（严格保留同 `seq` 内多 HLE 时序）
+    pub(crate) fn hle_events_with_writes_for(&self, idx: usize) -> Vec<(HleTraceEvent, Vec<ExtRecord>)> {
+        let Some(rec) = self.get(idx) else {
+            return Vec::new();
+        };
+        let recs = self.ext_for_seq(rec.seq_low32);
+        let mut out: Vec<(HleTraceEvent, Vec<ExtRecord>)> = Vec::new();
+        let mut i = 0usize;
+        while i < recs.len() {
+            let r = recs[i];
+            let kind = ExtKind::from_u8(r.kind);
+            if matches!(
+                kind,
+                Some(
+                    ExtKind::HleMemcpy
+                        | ExtKind::HleMemset
+                        | ExtKind::HleMalloc
+                        | ExtKind::HleFree
+                        | ExtKind::HleSource
+                )
+            ) {
+                let mut end = i + 1;
+                if matches!(kind, Some(ExtKind::HleMemcpy | ExtKind::HleSource))
+                    && end < recs.len()
+                    && recs[end].kind == ExtKind::HleMeta as u8
+                    && recs[end].seq_low32 == r.seq_low32
+                    && recs[end].addr == r.addr
+                {
+                    end += 1;
+                }
+                let decoded = Self::decode_hle_slice(&recs[i..end]);
+                let mut synth = Vec::new();
+                while end < recs.len()
+                    && recs[end].kind == ExtKind::MemWrite as u8
+                    && recs[end]._pad[0] == crate::tracer::record::EXT_MEM_FLAG_FROM_HLE
+                    && recs[end].seq_low32 == r.seq_low32
+                {
+                    synth.push(recs[end]);
+                    end += 1;
+                }
+                if let Some(ev) = decoded.into_iter().next() {
+                    out.push((ev, synth));
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
 
     /// 获取指令 `idx` 关联的全部 HLE 内存/分配事件
@@ -751,7 +880,9 @@ impl TraceReader {
         while i < self.ext_count {
             let rec = read_packed::<ExtRecord>(mmap, i);
             match ExtKind::from_u8(rec.kind) {
-                Some(ExtKind::MemRead) | Some(ExtKind::MemWrite) => {
+                Some(ExtKind::MemRead) | Some(ExtKind::MemWrite)
+                    if rec._pad[0] != crate::tracer::record::EXT_MEM_FLAG_FROM_HLE =>
+                {
                     let sz = (rec.size_or_reg as u64).max(1);
                     if range_overlaps_u128(rec.addr, sz, target_addr, 1) {
                         hits.push(rec);
@@ -911,6 +1042,7 @@ impl TraceReader {
                 Some(ExtKind::HleMemcpy) => {
                     let dst = rec.addr;
                     let src = rec.value;
+                    let hle_seq = rec.seq_low32;
                     let mut len = 0usize;
                     if i + 1 < end_idx {
                         let next = read_packed::<ExtRecord>(mmap, i + 1);
@@ -919,8 +1051,26 @@ impl TraceReader {
                             i += 1;
                         }
                     }
+                    // 原子吸收紧随其后的同 seq HLE 合成 MemWrite（防止 stale src 与 8B 分块写产生半新半旧拼缝）
+                    let mut synth_chunks: Vec<(u64, usize, [u8; 8])> = Vec::new();
+                    while i + 1 < end_idx {
+                        let peek = read_packed::<ExtRecord>(mmap, i + 1);
+                        if peek.seq_low32 == hle_seq
+                            && peek.kind == ExtKind::MemWrite as u8
+                            && peek._pad[0] == crate::tracer::record::EXT_MEM_FLAG_FROM_HLE
+                        {
+                            let sz = (peek.size_or_reg as usize).clamp(1, 8);
+                            synth_chunks.push((peek.addr, sz, peek.value.to_le_bytes()));
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
                     if len > 0 {
                         mem.copy_range(dst, src, len);
+                        for &(w_addr, sz, ref bytes) in &synth_chunks {
+                            mem.write_bytes(w_addr, &bytes[..sz]);
+                        }
                         if check_window(
                             &mem,
                             dst,
@@ -939,6 +1089,19 @@ impl TraceReader {
                     let dst = rec.addr;
                     let fill = rec.size_or_reg;
                     let len = rec.value.min(1 << 20) as usize;
+                    let hle_seq = rec.seq_low32;
+                    // 跳过紧随其后的冗余 HLE 合成 MemWrite，完整保留大块 memset 的 O(1) 数学边界剪枝性能！
+                    while i + 1 < end_idx {
+                        let peek = read_packed::<ExtRecord>(mmap, i + 1);
+                        if peek.seq_low32 == hle_seq
+                            && peek.kind == ExtKind::MemWrite as u8
+                            && peek._pad[0] == crate::tracer::record::EXT_MEM_FLAG_FROM_HLE
+                        {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
                     if len > 0 {
                         mem.fill_bytes(dst, fill, len);
                         if min_seq.is_none_or(|lo| rec.seq_low32 >= lo) {
@@ -1094,7 +1257,11 @@ impl TraceReader {
             let seq = rec.seq_low32;
             let seq_ok = min_seq.is_none_or(|lo| seq >= lo);
             match ExtKind::from_u8(rec.kind) {
-                Some(ExtKind::MemWrite) if seq_ok && include_writes => {
+                Some(ExtKind::MemWrite)
+                    if seq_ok
+                        && include_writes
+                        && rec._pad[0] != crate::tracer::record::EXT_MEM_FLAG_FROM_HLE =>
+                {
                     let sz = (rec.size_or_reg as u64).max(1);
                     if range_overlaps_u128(rec.addr, sz, addr, q_len) {
                         out.push(TraceQueryHit {

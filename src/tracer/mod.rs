@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod archive;
 pub mod decompile;
 pub mod engine;
@@ -6,20 +7,31 @@ pub mod record;
 pub mod taint;
 pub mod vm;
 
+pub use analysis::{
+    decode_modules_meta, encode_modules_meta, format_strings_report, identify_trace_functions,
+    jni_method_name_by_offset, parse_elf_source_spec, resolve_addr_in_modules,
+    resolve_sibling_modules_path, scan_trace_strings, write_modules_sidecar, ElfSymbolSource,
+    ExternalCallStat, FuncIdentifyOptions, FuncIdentifyReport, FuncSortBy, IdentifiedFunction,
+    ResolvedAddr, StringScanOptions, StringSortBy, SymbolResolver, TraceModuleInfo, TraceStringHit,
+};
 pub use archive::{
     TraceArchive, TraceArchiveInfo, TraceArchivePackOptions, TraceArchiveUnpackResult,
     RTRACE_MAGIC, RTRACE_VERSION,
 };
 pub use decompile::{DecompileOptions, DecompileReport, DecompiledInput, DecompiledTable};
 
-pub use engine::{attach_code_hook, attach_mem_trace_hook, BinaryTracer};
+pub use engine::{
+    attach_code_hook, attach_mem_trace_hook, BinaryTracer, TraceSwitch,
+    MAX_HLE_MEM_WRITE_PAYLOAD_BYTES,
+};
 pub use reader::{
     resolve_sibling_ext_path, CallTreeNode, CryptoHitGroup, DiffTaintByteSpan, DiffTaintReport,
     MemPatternHit, TraceDiffEntry, TraceDiffSummary, TraceQueryHit, TraceReader,
 };
 pub use record::{
-    decode_instruction_with_reg, format_ascii_hint, ExtKind, ExtRecord, HleOpEvent, HleTraceEvent,
-    TraceFilter, TraceLevel, TraceRecord, TraceStats,
+    decode_instruction_with_options, decode_instruction_with_reg, format_ascii_hint, ExtKind,
+    ExtRecord, HleOpEvent, HleTraceEvent, TraceFilter, TraceLevel, TraceRecord, TraceStats,
+    EXT_MEM_FLAG_FROM_HLE,
 };
 pub use taint::{format_reg_slot, parse_reg_slot, TaintOptions, TaintReport, TaintSeed, TaintStep};
 pub use vm::{

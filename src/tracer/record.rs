@@ -138,6 +138,9 @@ pub struct TraceRecord {
 
 const _: () = assert!(size_of::<TraceRecord>() == 32);
 
+/// `ExtRecord._pad[0]` 标记位：表示该 `ExtKind::MemWrite` 由 HLE `memcpy`/`memmove`/`memset` 合成（携带真实写入内容与 `caller_pc`）
+pub const EXT_MEM_FLAG_FROM_HLE: u8 = 1;
+
 /// 扩展事件定长二进制记录（`trace.ext`，固定 32 字节）
 /// 用于记录内存读写事件以及单条指令的多寄存器增量变化，通过 `seq_low32` 与 `trace.idx` 关联
 #[repr(C, packed)]
@@ -228,20 +231,35 @@ pub fn format_ascii_hint(value: u64, byte_width: u8) -> Option<String> {
     }
 }
 
-/// 冷路径辅助：解码单条指令并附加已正确归属的执行后主寄存器变更
-pub fn decode_instruction_with_reg(pc: u64, opcode: u32, reg_delta: Option<(u8, u64)>) -> String {
+/// 冷路径辅助：解码单条指令并附加已正确归属的执行后主寄存器变更（可选显示 32-bit 十六进制机器码）
+pub fn decode_instruction_with_options(
+    pc: u64,
+    opcode: u32,
+    reg_delta: Option<(u8, u64)>,
+    show_opcode: bool,
+) -> String {
     let disasm = match bad64::decode(opcode, pc) {
         Ok(insn) => insn.to_string(),
         Err(_) => format!(".word 0x{opcode:08x}"),
+    };
+    let op_part = if show_opcode {
+        format!(" [{opcode:08x}]")
+    } else {
+        String::new()
     };
 
     if let Some((reg_id, reg_val)) = reg_delta {
         let reg_name = format_reg_name(reg_id);
         let hint = format_ascii_hint(reg_val, 8).unwrap_or_default();
-        format!("0x{pc:016x}: {disasm:<32} ; {reg_name} <- 0x{reg_val:016x}{hint}")
+        format!("0x{pc:016x}{op_part}: {disasm:<32} ; {reg_name} <- 0x{reg_val:016x}{hint}")
     } else {
-        format!("0x{pc:016x}: {disasm}")
+        format!("0x{pc:016x}{op_part}: {disasm}")
     }
+}
+
+/// 冷路径辅助：解码单条指令并附加已正确归属的执行后主寄存器变更
+pub fn decode_instruction_with_reg(pc: u64, opcode: u32, reg_delta: Option<(u8, u64)>) -> String {
+    decode_instruction_with_options(pc, opcode, reg_delta, false)
 }
 
 /// 冷路径辅助：利用 `bad64` 零堆分配解码器对单条 Trace 记录进行离线反汇编

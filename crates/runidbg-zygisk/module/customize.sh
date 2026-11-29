@@ -3,7 +3,7 @@
 SKIPUNZIP=0
 
 ui_print "***********************************************"
-ui_print "  runidbg Zygisk Hybrid Tracer (v0.5.0)"
+ui_print "  runidbg Zygisk Hybrid Tracer (v0.5.1)"
 ui_print "  1:1 Zero-Copy ARM64 Unicorn In-Process Trace"
 ui_print "***********************************************"
 
@@ -16,8 +16,11 @@ case "$ARCH_ABI" in
 esac
 
 mkdir -p /data/adb/runidbg
-mkdir -p /data/local/tmp/runidbg
-chmod 0755 /data/local/tmp/runidbg
+if [ ! -L /data/local/tmp/runidbg ]; then
+  mkdir -p /data/local/tmp/runidbg
+  chown 2000:2000 /data/local/tmp/runidbg 2>/dev/null || true
+  chmod 0755 /data/local/tmp/runidbg
+fi
 
 if [ ! -f /data/adb/runidbg/config.json ]; then
   cp "$MODPATH/config.example.json" /data/adb/runidbg/config.json

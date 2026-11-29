@@ -265,6 +265,8 @@ pub fn resolve_emulated_dependency_closure<'a>(
                     for &dep_idx in candidates {
                         let dep_mod = &modules[dep_idx];
                         if !HybridConfig::is_system_library_path(&dep_mod.path)
+                            && !HybridConfig::is_cpp_runtime_library_path(&dep_mod.path)
+                            && !HybridConfig::is_cpp_runtime_library_path(&dep_mod.soname)
                             && !cfg
                                 .force_native_libs
                                 .iter()
@@ -652,7 +654,8 @@ pub mod runtime {
                 if vma_range_readable(vmas, bloom_va + bloom_idx * 8, 8) {
                     // SAFETY: 已校验可读
                     let word = unsafe { ptr::read_unaligned((bloom_va + bloom_idx * 8) as *const u64) };
-                    let mask = (1u64 << (h % 64)) | (1u64 << ((h >> (bloom_shift & 63)) % 64));
+                    let mask = (1u64 << (h % 64))
+                        | (1u64 << ((u64::from(h) >> (bloom_shift & 63)) % 64));
                     if (word & mask) == mask {
                         let buckets_va = bloom_va + (bloom_size as u64) * 8;
                         let chains_va = buckets_va + (nbuckets as u64) * 4;
@@ -663,7 +666,10 @@ pub mod runtime {
                                 unsafe { ptr::read_unaligned((buckets_va + b_idx * 4) as *const u32) };
                             if sym_idx >= symoffset {
                                 for _ in 0..4096 {
-                                    let c_va = chains_va + ((sym_idx - symoffset) as u64) * 4;
+                                    let Some(chain_off) = sym_idx.checked_sub(symoffset) else {
+                                        break;
+                                    };
+                                    let c_va = chains_va + (chain_off as u64) * 4;
                                     if !vma_range_readable(vmas, c_va, 4) {
                                         break;
                                     }
@@ -677,7 +683,10 @@ pub mod runtime {
                                     if (chain & 1) != 0 {
                                         break;
                                     }
-                                    sym_idx = sym_idx.wrapping_add(1);
+                                    let Some(next_idx) = sym_idx.checked_add(1) else {
+                                        break;
+                                    };
+                                    sym_idx = next_idx;
                                 }
                             }
                         }
@@ -723,6 +732,132 @@ pub mod runtime {
         }
 
         None
+    }
+
+    /// 零 `dlopen` / 零 `g_dl_mutex` 纯 Rust 内存态 ELF64 同 DSO 符号解析（已知 `dladdr` 的 `dli_fbase`）
+    pub fn lookup_symbol_in_elf_at_fbase(fbase: u64, symbol: &str) -> Option<u64> {
+        let base = untag_tbi(fbase);
+        if base < 0x10000 {
+            return None;
+        }
+        let vmas = snapshot_live_vmas();
+        if !vma_range_readable(&vmas, base, 64) {
+            return None;
+        }
+        // SAFETY: 已校验 ELF64 头 64 字节可读
+        unsafe {
+            let ident = std::slice::from_raw_parts(base as *const u8, 16);
+            if &ident[0..4] != b"\x7fELF" || ident[4] != 2 {
+                return None;
+            }
+            let e_phoff = ptr::read_unaligned((base + 32) as *const u64);
+            let e_phentsize = ptr::read_unaligned((base + 54) as *const u16) as u64;
+            let e_phnum = ptr::read_unaligned((base + 56) as *const u16) as usize;
+            if e_phentsize < 56 || e_phnum == 0 || e_phnum > 128 {
+                return None;
+            }
+            let ph_table = base.checked_add(e_phoff)?;
+            let mut min_vaddr = u64::MAX;
+            let mut dyn_vaddr_off: Option<(u64, usize)> = None;
+            let mut load_vaddrs: Vec<(u64, u64)> = Vec::with_capacity(8);
+
+            let page_size = (crate::mem_map::os_page_size().max(4096)) as u64;
+            let page_mask = !(page_size - 1);
+            for i in 0..e_phnum {
+                let ph_va = ph_table.checked_add((i as u64) * e_phentsize)?;
+                if !vma_range_readable(&vmas, ph_va, 56) {
+                    return None;
+                }
+                let p_type = ptr::read_unaligned(ph_va as *const u32);
+                let p_vaddr = ptr::read_unaligned((ph_va + 16) as *const u64);
+                let p_memsz = ptr::read_unaligned((ph_va + 40) as *const u64);
+                if p_type == PT_LOAD && p_memsz > 0 {
+                    min_vaddr = min_vaddr.min(p_vaddr & page_mask);
+                    load_vaddrs.push((p_vaddr, p_memsz));
+                } else if p_type == PT_DYNAMIC && p_memsz > 0 {
+                    dyn_vaddr_off = Some((p_vaddr, p_memsz as usize));
+                }
+            }
+            if min_vaddr == u64::MAX {
+                return None;
+            }
+            let load_bias = base.wrapping_sub(min_vaddr);
+            let load_ranges: Vec<(u64, u64)> = load_vaddrs
+                .into_iter()
+                .map(|(v, sz)| {
+                    let s = load_bias.wrapping_add(v);
+                    (
+                        s & page_mask,
+                        s.saturating_add(sz).saturating_add(page_size - 1) & page_mask,
+                    )
+                })
+                .collect();
+            let (dyn_v, dyn_sz) = dyn_vaddr_off?;
+            let dva = load_bias.wrapping_add(dyn_v);
+
+            let mut symtab_va = 0u64;
+            let mut strtab_va = 0u64;
+            let mut strsz = 0usize;
+            let mut syment = 24usize;
+            let mut gnu_hash_va = 0u64;
+            let mut sysv_hash_va = 0u64;
+
+            let max_entries = (dyn_sz / 16).min(1024);
+            for i in 0..max_entries {
+                let Some(ent_va) = dva.checked_add((i as u64) * 16) else {
+                    break;
+                };
+                if !vma_range_readable(&vmas, ent_va, 16) {
+                    break;
+                }
+                let tag = ptr::read_unaligned(ent_va as *const i64);
+                let val = ptr::read_unaligned((ent_va + 8) as *const u64);
+                if tag == DT_NULL {
+                    break;
+                } else if tag == DT_STRTAB {
+                    if let Some(p) = resolve_dyn_ptr(val, load_bias, &load_ranges) {
+                        strtab_va = p;
+                    }
+                } else if tag == DT_STRSZ {
+                    strsz = (val as usize).min(4 * 1024 * 1024);
+                } else if tag == DT_SYMTAB {
+                    if let Some(p) = resolve_dyn_ptr(val, load_bias, &load_ranges) {
+                        symtab_va = p;
+                    }
+                } else if tag == DT_SYMENT && val >= 24 {
+                    syment = val as usize;
+                } else if tag == DT_GNU_HASH {
+                    if let Some(p) = resolve_dyn_ptr(val, load_bias, &load_ranges) {
+                        gnu_hash_va = p;
+                    }
+                } else if tag == DT_HASH {
+                    if let Some(p) = resolve_dyn_ptr(val, load_bias, &load_ranges) {
+                        sysv_hash_va = p;
+                    }
+                }
+            }
+
+            let end = load_ranges.iter().map(|&(_, e)| e).max().unwrap_or(base);
+            let temp = LoadedModuleInfo {
+                path: String::new(),
+                soname: String::new(),
+                base,
+                end,
+                load_bias,
+                load_ranges,
+                rx_ranges: Vec::new(),
+                dt_needed: Vec::new(),
+                symtab_va,
+                strtab_va,
+                strsz,
+                syment,
+                gnu_hash_va,
+                sysv_hash_va,
+                jmprel_va: 0,
+                pltrelsz: 0,
+            };
+            lookup_elf64_symbol_in_memory(&temp, symbol, &vmas)
+        }
     }
 
     /// 扫描当前已加载模块：更新 `MemoryRouter` 依赖白名单，并为匹配 `config.hooks` 的目标安装混合模拟 Hook

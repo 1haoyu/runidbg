@@ -40,7 +40,7 @@ use crate::snapshot::EmuSnapshot;
 use crate::tape::{
     is_zero_page, Tape, TapeCheckpointInfo, TapeFullState, TapeMeta, TapeSelector, TapeSummary,
 };
-use crate::tracer::{attach_code_hook, attach_mem_trace_hook, BinaryTracer, TraceLevel};
+use crate::tracer::{BinaryTracer, TraceLevel};
 
 /// 默认模拟堆基址与大小（32MB）
 pub const DEFAULT_HEAP_BASE: u64 = 0x5000_0000;
@@ -73,11 +73,46 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             }
             dispatch_trampoline_slot(uc, addr, &mut |s| (&mut s.trampolines, &mut s.mem, &mut s.vfs));
             let (evs, len) = uc.get_data_mut().trampolines.drain_hle_events();
-            if len > 0 {
-                let tracer = &mut uc.get_data_mut().tracer;
-                if tracer.is_active() {
-                    for ev in evs.into_iter().take(len).flatten() {
+            if len > 0 && uc.get_data().tracer.is_active() {
+                let record_payload = uc.get_data().tracer.level() == TraceLevel::Full;
+                for ev in evs.into_iter().take(len).flatten() {
+                    if record_payload
+                        && ev.kind == crate::tracer::ExtKind::HleMemcpy
+                        && ev.dst != 0
+                        && ev.len > 0
+                    {
+                        let mut copy_buf = [0u8; crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES];
+                        let n = (ev.len as usize)
+                            .min(crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
+                        let copy_len = if uc.mem_read(ev.dst, &mut copy_buf[..n]).is_ok() {
+                            n
+                        } else {
+                            0
+                        };
+                        let tracer = &mut uc.get_data_mut().tracer;
                         tracer.record_hle_event(ev);
+                        if copy_len > 0 {
+                            tracer.record_mem_write_slice(
+                                ev.dst,
+                                &copy_buf[..copy_len],
+                                ev.caller_pc,
+                            );
+                        }
+                    } else {
+                        let tracer = &mut uc.get_data_mut().tracer;
+                        tracer.record_hle_event(ev);
+                        if record_payload
+                            && ev.kind == crate::tracer::ExtKind::HleMemset
+                            && ev.dst != 0
+                            && ev.len > 0
+                        {
+                            tracer.record_mem_fill_bytes(
+                                ev.dst,
+                                ev.subop_or_byte,
+                                ev.len as usize,
+                                ev.caller_pc,
+                            );
+                        }
                     }
                 }
             }
@@ -848,6 +883,15 @@ impl AndroidEmulator {
 
     /// 挂载指令级（及 `Full` 模式下的内存级）Trace Hook（仅 Unicorn 后端支持）
     pub fn attach_tracer(&mut self, begin: u64, end: u64) -> EmuResult<()> {
+        self.attach_tracer_with_active(begin, end, true)
+    }
+
+    fn attach_tracer_with_active(
+        &mut self,
+        begin: u64,
+        end: u64,
+        initial_active: bool,
+    ) -> EmuResult<()> {
         if !self.backend_kind().supports_trace() {
             return Err(EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 Trace 模式（Trace 仅支持 `unicorn` 后端）",
@@ -855,34 +899,104 @@ impl AndroidEmulator {
             )));
         }
         let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
-        uc.get_data_mut().tracer.set_active(true);
-        if self.trace_code_hook.is_none() {
-            let h = attach_code_hook(uc, begin, end, |s| &mut s.tracer)?;
-            self.trace_code_hook = Some(h);
-            for name in self.linker.load_order() {
-                if let Some(m) = self.linker.get_module(name) {
-                    let _ = uc
-                        .ctl_remove_cache(m.base_addr, m.base_addr.saturating_add(m.image_size));
+        let mods: Vec<crate::tracer::TraceModuleInfo> = self
+            .linker
+            .all_modules()
+            .into_iter()
+            .map(|m| crate::tracer::TraceModuleInfo {
+                name: m.name,
+                base: m.base_addr,
+                size: m.image_size,
+            })
+            .collect();
+        if !mods.is_empty() {
+            let mut merged = uc.get_data().tracer.modules().to_vec();
+            for m in mods {
+                if !merged.iter().any(|e| e.base == m.base) {
+                    merged.push(m);
                 }
             }
+            uc.get_data_mut().tracer.set_modules(merged);
         }
-        if uc.get_data().tracer.level() == TraceLevel::Full && self.trace_mem_hook.is_none() {
-            let mh = attach_mem_trace_hook(uc, 0, u64::MAX, |s| &mut s.tracer)?;
-            self.trace_mem_hook = Some(mh);
+        if let Some(old_h) = self.trace_code_hook.take() {
+            let _ = uc.remove_hook(old_h);
+        }
+        let h = crate::tracer::engine::attach_code_hook_with_active(
+            uc,
+            begin,
+            end,
+            initial_active,
+            |s| &mut s.tracer,
+        )?;
+        self.trace_code_hook = Some(h);
+        for name in self.linker.load_order() {
+            if let Some(m) = self.linker.get_module(name) {
+                let _ = uc.ctl_remove_cache(m.base_addr, m.base_addr.saturating_add(m.image_size));
+            }
+        }
+        if uc.get_data().tracer.level() == TraceLevel::Full {
+            if self.trace_mem_hook.is_none() {
+                let mh = crate::tracer::engine::attach_mem_trace_hook_with_active(
+                    uc,
+                    0,
+                    u64::MAX,
+                    initial_active,
+                    |s| &mut s.tracer,
+                )?;
+                self.trace_mem_hook = Some(mh);
+            }
+        } else if let Some(mh) = self.trace_mem_hook.take() {
+            let _ = uc.remove_hook(mh);
         }
         Ok(())
     }
 
     /// 替换底层 Tracer（例如切换为双流 `memmap2` 落盘）并自动挂载 Hook（仅 Unicorn 后端支持）
     pub fn set_tracer(&mut self, tracer: BinaryTracer) -> EmuResult<()> {
+        self.set_tracer_with_active(tracer, true)
+    }
+
+    /// 替换底层 Tracer、自动挂载 Hook 并设置初始录制开关状态（`initial_active = false` 表示以暂停态待命）
+    pub fn set_tracer_with_active(
+        &mut self,
+        tracer: BinaryTracer,
+        initial_active: bool,
+    ) -> EmuResult<()> {
         if !self.backend_kind().supports_trace() {
             return Err(EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 Trace 模式（Trace 仅支持 `unicorn` 后端）",
                 self.backend_kind()
             )));
         }
+        // 先卸载并 finalize 旧 Tracer，防止重复挂载同一 mmap 文件时旧 Drop 截断新映射触发 SIGBUS
+        self.detach_tracer()?;
         self.engine.get_data_mut().tracer = tracer;
-        self.attach_tracer(0, u64::MAX)
+        self.attach_tracer_with_active(0, u64::MAX, initial_active)
+    }
+
+    /// 暂停当前 Trace 录制（保留已录数据与 Hook，可随时 `resume_tracing()` 继续）
+    pub fn pause_tracing(&mut self) {
+        self.engine.get_data_mut().tracer.pause();
+    }
+
+    /// 恢复当前 Trace 录制（自动重置寄存器基线，不产生暂停期间假 delta）
+    pub fn resume_tracing(&mut self) {
+        self.engine.get_data_mut().tracer.resume();
+    }
+
+    /// 显式设置当前 Trace 录制开关
+    pub fn set_tracing_active(&mut self, active: bool) {
+        self.engine.get_data_mut().tracer.set_active(active);
+    }
+
+    /// 查询当前 Trace 是否处于录制开启状态
+    pub fn is_tracing_active(&self) -> bool {
+        self.engine.get_data().tracer.is_active()
+    }
+
+    /// 获取当前 Tracer 的无锁启停开关句柄（支持在回调或跨线程中实时开关录制）
+    pub fn tracer_switch(&self) -> crate::tracer::TraceSwitch {
+        self.engine.get_data().tracer.switch_handle()
     }
 
     /// 卸载 Trace Hook 并刷盘
@@ -895,7 +1009,26 @@ impl AndroidEmulator {
                 let _ = uc.remove_hook(mh);
             }
         }
+        let mods: Vec<crate::tracer::TraceModuleInfo> = self
+            .linker
+            .all_modules()
+            .into_iter()
+            .map(|m| crate::tracer::TraceModuleInfo {
+                name: m.name,
+                base: m.base_addr,
+                size: m.image_size,
+            })
+            .collect();
         let tracer = &mut self.engine.get_data_mut().tracer;
+        if !mods.is_empty() {
+            let mut merged = tracer.modules().to_vec();
+            for m in mods {
+                if !merged.iter().any(|e| e.base == m.base) {
+                    merged.push(m);
+                }
+            }
+            tracer.set_modules(merged);
+        }
         tracer.set_active(false);
         tracer.finalize()
     }

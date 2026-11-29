@@ -17,7 +17,7 @@ use crate::loader::LoadedModule;
 use crate::memory::read_guest_cstr;
 use crate::tape::{Tape, TapeCheckpointInfo, TapeSelector, TapeSummary};
 use crate::timetravel::{RecordConfig, TimeTravelPlayer, TimeTravelStop, WatchHit, WatchKind};
-use crate::tracer::{BinaryTracer, TraceLevel};
+use crate::tracer::{BinaryTracer, TraceLevel, TraceSwitch};
 use crate::AndroidEmulator;
 
 use super::hooks::{
@@ -560,6 +560,8 @@ pub(super) fn register_native_bridge<'js>(
     let globals = ctx.globals();
     let native = Object::new(ctx.clone())?;
     let handles_table: SharedHandlesTable = Rc::new(RefCell::new(Vec::new()));
+    let trace_switches: Rc<RefCell<HashMap<usize, TraceSwitch>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     // 全局 args 数组
     let js_args = Array::new(ctx.clone())?;
@@ -3411,18 +3413,63 @@ pub(super) fn register_native_bridge<'js>(
     // ---- Trace & Snapshot APIs ----
     {
         let host = Rc::clone(host);
+        let trace_switches = Rc::clone(&trace_switches);
         native.set(
             "traceStart",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
-                      emu_id: usize,
-                      output: String,
-                      level_str: String,
-                      start: f64,
-                      end: f64,
-                      capacity: f64|
-                      -> rquickjs::Result<()> {
+                move |ctx: Ctx<'js>, emu_id: usize, opts: Object<'js>| -> rquickjs::Result<()> {
+                    let output: String = match opts.get::<_, Value>("output")? {
+                        v if v.is_undefined() || v.is_null() => String::new(),
+                        v => v
+                            .as_string()
+                            .and_then(|s| s.to_string().ok())
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ output }) 必须为字符串"))?,
+                    };
+                    let level_str: String = match opts.get::<_, Value>("level")? {
+                        v if v.is_undefined() || v.is_null() => "reg_delta".to_string(),
+                        v => v
+                            .as_string()
+                            .and_then(|s| s.to_string().ok())
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ level }) 必须为字符串"))?,
+                    };
+                    let level = match level_str.as_str() {
+                        "fast" => TraceLevel::Fast,
+                        "reg_delta" | "regdelta" => TraceLevel::RegDelta,
+                        "full" => TraceLevel::Full,
+                        other => {
+                            return Err(throw_err(
+                                &ctx,
+                                format!("无效的 trace level `{other}`（仅支持 fast / reg_delta / full）"),
+                            ));
+                        }
+                    };
+                    let begin: u64 = match opts.get::<_, Value>("start")? {
+                        v if v.is_undefined() || v.is_null() => 0,
+                        v => js_addr_to_u64_strict(&ctx, &v)?,
+                    };
+                    let finish: u64 = match opts.get::<_, Value>("end")? {
+                        v if v.is_undefined() || v.is_null() => u64::MAX,
+                        v => js_addr_to_u64_strict(&ctx, &v)?,
+                    };
+                    if begin > finish {
+                        return Err(throw_err(
+                            &ctx,
+                            format!("trace.start 地址范围无效: start (0x{begin:x}) > end (0x{finish:x})"),
+                        ));
+                    }
+                    let capacity: f64 = match opts.get::<_, Value>("capacity")? {
+                        v if v.is_undefined() || v.is_null() => 262144.0,
+                        v => v
+                            .as_number()
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ capacity }) 必须为非负整数"))?,
+                    };
+                    let paused: bool = match opts.get::<_, Value>("paused")? {
+                        v if v.is_undefined() || v.is_null() => false,
+                        v => v
+                            .as_bool()
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ paused }) 必须为布尔值"))?,
+                    };
                     const MAX_JS_TRACE_CAPACITY: u64 = 100_000_000;
                     let cap_u64 = require_nonneg_int(&ctx, capacity, "capacity")?;
                     if cap_u64 > MAX_JS_TRACE_CAPACITY {
@@ -3451,11 +3498,13 @@ pub(super) fn register_native_bridge<'js>(
                             ),
                         ));
                     }
-                    let level = match level_str.as_str() {
-                        "fast" => TraceLevel::Fast,
-                        "full" => TraceLevel::Full,
-                        _ => TraceLevel::RegDelta,
-                    };
+                    // 先卸载并 finalize 旧 Tracer，防止同一路径重复 trace.start() 时旧 Drop 截断新 mmap 触发 SIGBUS
+                    trace_switches.borrow_mut().remove(&emu_id);
+                    entry
+                        .emu
+                        .detach_tracer()
+                        .map_err(|e| throw_err(&ctx, e))?;
+
                     let mut tracer = if output.is_empty() {
                         const MAX_IN_MEM_CAPACITY: usize = 8_000_000;
                         if cap > MAX_IN_MEM_CAPACITY {
@@ -3488,20 +3537,60 @@ pub(super) fn register_native_bridge<'js>(
                         t.set_level(level);
                         t
                     };
-                    let begin = start.max(0.0) as u64;
-                    let finish = if end < 0.0 { u64::MAX } else { end as u64 };
                     if begin > 0 || finish < u64::MAX {
                         tracer.filter_mut().allow_range(begin, finish);
                     }
-                    entry.emu.set_tracer(tracer).map_err(|e| throw_err(&ctx, e))?;
+                    let switch = tracer.switch_handle();
+                    entry
+                        .emu
+                        .set_tracer_with_active(tracer, !paused)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    trace_switches.borrow_mut().insert(emu_id, switch);
                     Ok(())
                 },
             )?,
         )?;
     }
 
+    // traceSetActive(emuId, active) -> bool（无锁，支持在任意原生/JNI Hook 回调内安全重入）
+    {
+        let trace_switches = Rc::clone(&trace_switches);
+        native.set(
+            "traceSetActive",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, active: bool| -> rquickjs::Result<bool> {
+                    let sw = trace_switches.borrow().get(&emu_id).cloned();
+                    match sw {
+                        Some(switch) => Ok(switch.set_active(active)),
+                        None if !active => Ok(false),
+                        None => Err(throw_err(
+                            &ctx,
+                            "Trace 尚未启动，请先调用 emu.trace.start()（可传 { paused: true } 以暂停态待命）",
+                        )),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // traceIsActive(emuId) -> bool（无锁，支持在任意原生/JNI Hook 回调内安全重入）
+    {
+        let trace_switches = Rc::clone(&trace_switches);
+        native.set(
+            "traceIsActive",
+            Function::new(ctx.clone(), move |emu_id: usize| -> bool {
+                trace_switches
+                    .borrow()
+                    .get(&emu_id)
+                    .is_some_and(|sw| sw.is_active())
+            })?,
+        )?;
+    }
+
     {
         let host = Rc::clone(host);
+        let trace_switches = Rc::clone(&trace_switches);
         native.set(
             "traceStop",
             Function::new(
@@ -3526,6 +3615,7 @@ pub(super) fn register_native_bridge<'js>(
                             ),
                         ));
                     }
+                    trace_switches.borrow_mut().remove(&emu_id);
                     entry.emu.detach_tracer().map_err(|e| throw_err(&ctx, e))?;
                     let stats = entry.emu.tracer().stats;
                     let obj = Object::new(ctx.clone())?;
@@ -5139,6 +5229,411 @@ pub(super) fn register_native_bridge<'js>(
                     out.set("knownBytes", known as f64)?;
                     out.set("hex", hex)?;
                     out.set("bytes", TypedArray::new(ctx.clone(), raw)?)?;
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceModules",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize| -> rquickjs::Result<Array<'js>> {
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 traceId: {trace_id}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, m) in reader.modules().iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("name", m.name.as_str())?;
+                        o.set("base", m.base as f64)?;
+                        o.set("base64", BigInt::from_u64(ctx.clone(), m.base)?)?;
+                        o.set("baseHex", format!("0x{:016x}", m.base))?;
+                        o.set("size", m.size as f64)?;
+                        o.set("sizeHex", format!("0x{:x}", m.size))?;
+                        arr.set(i, o)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceResolveAddr",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      pc_val: Value<'js>,
+                      fallback_base_val: Value<'js>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let pc = js_addr_to_u64_strict(&ctx, &pc_val)?;
+                    let fallback_base = if fallback_base_val.is_undefined() || fallback_base_val.is_null() {
+                        0
+                    } else {
+                        js_addr_to_u64_strict(&ctx, &fallback_base_val)?
+                    };
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 traceId: {trace_id}")))?;
+                    let Some(res) = reader.resolve_addr(pc, fallback_base) else {
+                        return Ok(Value::new_null(ctx.clone()));
+                    };
+                    let o = Object::new(ctx.clone())?;
+                    if let Some(ref m) = res.module_name {
+                        o.set("module", m.as_str())?;
+                    } else {
+                        o.set("module", Value::new_null(ctx.clone()))?;
+                    }
+                    o.set("offset", res.offset as f64)?;
+                    o.set("offsetHex", format!("0x{:x}", res.offset))?;
+                    o.set("label", res.format_short())?;
+                    Ok(o.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceScanStrings",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Array<'js>> {
+                    let mut scan_opts = crate::tracer::StringScanOptions::default();
+                    if let Ok(v) = opts.get::<_, Value<'js>>("minLen") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "scanStrings 参数 minLen 必须为 2..=64 的整数")
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || !(2.0..=64.0).contains(&n) {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "scanStrings 参数 minLen 必须为 2..=64 的整数",
+                                ));
+                            }
+                            scan_opts.min_len = n as usize;
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, Value<'js>>("maxLen") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "scanStrings 参数 maxLen 必须为 2..=4096 的整数")
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || !(2.0..=4096.0).contains(&n) {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "scanStrings 参数 maxLen 必须为 2..=4096 的整数",
+                                ));
+                            }
+                            scan_opts.max_len = n as usize;
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, f64>("minSeq") {
+                        if v.is_finite() && v >= 0.0 {
+                            scan_opts.min_seq = Some((v as u64).min(u32::MAX as u64) as u32);
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, f64>("maxSeq") {
+                        if v.is_finite() && v >= 0.0 {
+                            scan_opts.max_seq = Some((v as u64).min(u32::MAX as u64) as u32);
+                        }
+                    }
+                    let only_writes = opts.get::<_, bool>("onlyWrites").unwrap_or(false);
+                    let only_reads = opts.get::<_, bool>("onlyReads").unwrap_or(false);
+                    if only_writes && only_reads {
+                        return Err(throw_err(
+                            &ctx,
+                            "scanStrings 参数 onlyWrites 与 onlyReads 互斥，请只提供其中一个",
+                        ));
+                    }
+                    if only_writes {
+                        scan_opts.include_reads = false;
+                    }
+                    if only_reads {
+                        scan_opts.include_writes = false;
+                    }
+                    if let Ok(v) = opts.get::<_, bool>("includeHle") {
+                        scan_opts.include_hle = v;
+                    }
+                    if let Ok(v) = opts.get::<_, bool>("utf16") {
+                        scan_opts.include_utf16 = v;
+                    }
+                    if let Ok(s) = opts.get::<_, String>("filter") {
+                        if !s.trim().is_empty() {
+                            scan_opts.filter = Some(s);
+                        }
+                    }
+                    if let Ok(s) = opts.get::<_, String>("sort") {
+                        scan_opts.sort_by = match s.as_str() {
+                            "seq" | "first" => crate::tracer::StringSortBy::FirstSeq,
+                            "hits" | "count" => crate::tracer::StringSortBy::Hits,
+                            "len" | "length" => crate::tracer::StringSortBy::Length,
+                            other => {
+                                return Err(throw_err(
+                                    &ctx,
+                                    format!("scanStrings 无效 sort 值: {other}（支持 seq|hits|len）"),
+                                ));
+                            }
+                        };
+                    }
+                    if let Ok(v) = opts.get::<_, Value<'js>>("limit") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "scanStrings 参数 limit 必须为 >= 1 的整数")
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || n < 1.0 {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "scanStrings 参数 limit 必须为 >= 1 的整数",
+                                ));
+                            }
+                            scan_opts.limit = (n as usize).clamp(1, 5000);
+                        }
+                    }
+                    let base = opts
+                        .get::<_, Value<'js>>("base")
+                        .ok()
+                        .filter(|v| !v.is_undefined() && !v.is_null())
+                        .map(|v| js_addr_to_u64_strict(&ctx, &v))
+                        .transpose()?
+                        .unwrap_or(0);
+                    let mut elf_sources = Vec::new();
+                    if let Ok(v) = opts.get::<_, Value<'js>>("elfPaths") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let arr = v.into_array().ok_or_else(|| {
+                                throw_err(&ctx, "scanStrings 参数 elfPaths 必须为字符串数组")
+                            })?;
+                            for item in arr.iter::<String>() {
+                                let spec = item.map_err(|_| {
+                                    throw_err(&ctx, "scanStrings elfPaths 元素必须为字符串")
+                                })?;
+                                let src = crate::tracer::parse_elf_source_spec(&spec)
+                                    .map_err(|e| throw_err(&ctx, e))?;
+                                elf_sources.push(src);
+                            }
+                        }
+                    }
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 traceId: {trace_id}")))?;
+                    let mut resolver = crate::tracer::SymbolResolver::from_reader(reader, base);
+                    for src in &elf_sources {
+                        resolver
+                            .load_elf(&src.path, src.base_override)
+                            .map_err(|e| throw_err(&ctx, format!("加载 ELF 符号失败: {e}")))?;
+                    }
+                    let hits = reader.scan_strings(&scan_opts);
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, hit) in hits.into_iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("value", hit.value)?;
+                        o.set("encoding", hit.encoding)?;
+                        o.set("byteLen", hit.byte_len as f64)?;
+                        o.set("addr", hit.addr as f64)?;
+                        o.set("addr64", BigInt::from_u64(ctx.clone(), hit.addr)?)?;
+                        o.set("addrHex", format!("0x{:016x}", hit.addr))?;
+                        o.set("firstSeq", hit.first_seq as f64)?;
+                        o.set("lastSeq", hit.last_seq as f64)?;
+                        o.set("firstPcHex", format!("0x{:016x}", hit.first_pc))?;
+                        o.set("lastPcHex", format!("0x{:016x}", hit.last_pc))?;
+                        if let Some(loc) = resolver.resolve_addr(hit.first_pc).map(|r| r.format_short()) {
+                            o.set("location", loc)?;
+                        } else {
+                            o.set("location", Value::new_null(ctx.clone()))?;
+                        }
+                        if let Some(sym) = resolver.resolve_symbol(hit.first_pc) {
+                            o.set("symbol", sym)?;
+                        } else {
+                            o.set("symbol", Value::new_null(ctx.clone()))?;
+                        }
+                        o.set("source", hit.source)?;
+                        o.set("hitCount", hit.hit_count as f64)?;
+                        arr.set(i, o)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceIdentifyFunctions",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                    let mut fopts = crate::tracer::FuncIdentifyOptions::default();
+                    if let Ok(v) = opts.get::<_, Value<'js>>("base") {
+                        if !v.is_undefined() && !v.is_null() {
+                            fopts.base_addr = js_addr_to_u64_strict(&ctx, &v)?;
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, Value<'js>>("elfPaths") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let arr = v.into_array().ok_or_else(|| {
+                                throw_err(&ctx, "identifyFunctions 参数 elfPaths 必须为字符串数组")
+                            })?;
+                            for item in arr.iter::<String>() {
+                                let spec = item.map_err(|_| {
+                                    throw_err(&ctx, "identifyFunctions elfPaths 元素必须为字符串")
+                                })?;
+                                let src = crate::tracer::parse_elf_source_spec(&spec)
+                                    .map_err(|e| throw_err(&ctx, e))?;
+                                fopts.elf_sources.push(src);
+                            }
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, f64>("minSeq") {
+                        if v.is_finite() && v >= 0.0 {
+                            fopts.min_seq = Some((v as u64).min(u32::MAX as u64) as u32);
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, f64>("maxSeq") {
+                        if v.is_finite() && v >= 0.0 {
+                            fopts.max_seq = Some((v as u64).min(u32::MAX as u64) as u32);
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, Value<'js>>("minCalls") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "identifyFunctions 参数 minCalls 必须为 >= 1 的整数")
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || n < 1.0 {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "identifyFunctions 参数 minCalls 必须为 >= 1 的整数",
+                                ));
+                            }
+                            fopts.min_calls = n as usize;
+                        }
+                    }
+                    if let Ok(v) = opts.get::<_, Value<'js>>("minInsns") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "identifyFunctions 参数 minInsns 必须为 >= 0 的整数")
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || n < 0.0 {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "identifyFunctions 参数 minInsns 必须为 >= 0 的整数",
+                                ));
+                            }
+                            fopts.min_insns = n as usize;
+                        }
+                    }
+                    if let Ok(s) = opts.get::<_, String>("sort") {
+                        fopts.sort_by = match s.as_str() {
+                            "insns" | "hot" => crate::tracer::FuncSortBy::TotalInsns,
+                            "calls" | "count" => crate::tracer::FuncSortBy::Calls,
+                            "seq" | "first" => crate::tracer::FuncSortBy::FirstSeq,
+                            "addr" | "pc" => crate::tracer::FuncSortBy::Addr,
+                            other => {
+                                return Err(throw_err(
+                                    &ctx,
+                                    format!(
+                                        "identifyFunctions 无效 sort 值: {other}（支持 insns|calls|seq|addr）"
+                                    ),
+                                ));
+                            }
+                        };
+                    }
+                    if let Ok(v) = opts.get::<_, Value<'js>>("limit") {
+                        if !v.is_undefined() && !v.is_null() {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "identifyFunctions 参数 limit 必须为 >= 1 的整数")
+                            })?;
+                            if !n.is_finite() || n.fract() != 0.0 || n < 1.0 {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "identifyFunctions 参数 limit 必须为 >= 1 的整数",
+                                ));
+                            }
+                            fopts.limit = (n as usize).clamp(1, 2000);
+                        }
+                    }
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 traceId: {trace_id}")))?;
+                    let (report, resolver) = reader
+                        .identify_functions(&fopts)
+                        .map_err(|e| throw_err(&ctx, format!("函数识别失败: {e}")))?;
+
+                    let out = Object::new(ctx.clone())?;
+                    out.set("scannedInsns", report.scanned_insns as f64)?;
+                    out.set("loadedElfSymbols", report.loaded_elf_symbols as f64)?;
+                    out.set("totalIdentified", report.total_identified as f64)?;
+                    out.set("summary", report.format_summary(&resolver))?;
+
+                    let fn_arr = Array::new(ctx.clone())?;
+                    for (i, f) in report.functions.iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("entryPc64", BigInt::from_u64(ctx.clone(), f.entry_pc)?)?;
+                        o.set("entryPcHex", format!("0x{:016x}", f.entry_pc))?;
+                        if let Some(ref m) = f.module_name {
+                            o.set("module", m.as_str())?;
+                        } else {
+                            o.set("module", Value::new_null(ctx.clone()))?;
+                        }
+                        if let Some(off) = f.module_offset {
+                            o.set("offsetHex", format!("0x{off:x}"))?;
+                        } else {
+                            o.set("offsetHex", Value::new_null(ctx.clone()))?;
+                        }
+                        if let Some(ref s) = f.symbol_name {
+                            o.set("symbol", s.as_str())?;
+                        } else {
+                            o.set("symbol", Value::new_null(ctx.clone()))?;
+                        }
+                        o.set("source", f.source)?;
+                        o.set("hasPrologue", f.has_prologue)?;
+                        o.set("callCount", f.call_count as f64)?;
+                        o.set("totalInsns", f.total_insns as f64)?;
+                        o.set("minInsns", f.min_insns as f64)?;
+                        o.set("maxInsns", f.max_insns as f64)?;
+                        o.set("firstIdx", f.first_idx as f64)?;
+                        o.set("lastIdx", f.last_idx as f64)?;
+                        let tags = Array::new(ctx.clone())?;
+                        for (ti, &tag) in f.crypto_tags.iter().enumerate() {
+                            tags.set(ti, tag)?;
+                        }
+                        o.set("cryptoTags", tags)?;
+                        fn_arr.set(i, o)?;
+                    }
+                    out.set("functions", fn_arr)?;
+
+                    let ext_arr = Array::new(ctx.clone())?;
+                    for (i, e) in report.external_calls.iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("name", e.name.as_str())?;
+                        o.set("kind", e.kind)?;
+                        o.set("callCount", e.call_count as f64)?;
+                        o.set("firstIdx", e.first_idx as f64)?;
+                        ext_arr.set(i, o)?;
+                    }
+                    out.set("externalCalls", ext_arr)?;
                     Ok(out)
                 },
             )?,

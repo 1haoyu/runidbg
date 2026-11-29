@@ -2,17 +2,24 @@ use std::fs::OpenOptions;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use memmap2::MmapMut;
 use unicorn_engine::unicorn_const::{HookType, MemType};
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
 use crate::error::EmuResult;
+use crate::tracer::analysis::{write_modules_sidecar, TraceModuleInfo};
 use crate::tracer::archive::{TraceArchive, TraceArchiveInfo, TraceArchivePackOptions};
 use crate::tracer::record::{
     decode_trace_record, format_ext_record, ExtKind, ExtRecord, HleOpEvent, TraceFilter,
-    TraceLevel, TraceRecord, TraceStats,
+    TraceLevel, TraceRecord, TraceStats, EXT_MEM_FLAG_FROM_HLE,
 };
+
+/// 单次 HLE `memcpy`/`memmove`/`memset` 拆分为 `ExtKind::MemWrite` 载荷记录的最大字节数（4 KiB = 最多 512 条 ExtRecord），
+/// 完整覆盖字符串/密钥/结构体/协议载荷，同时防止超大 `memset`/`memcpy` 冲爆 `.ext` 缓冲。
+pub const MAX_HLE_MEM_WRITE_PAYLOAD_BYTES: usize = 4096;
 
 /// 追踪的 32 个核心 64 位寄存器列表：X0..X30 + SP
 const TRACKED_REGS: [RegisterARM64; 32] = [
@@ -73,14 +80,82 @@ enum ExtSink {
     },
 }
 
+/// 轻量、无锁、线程安全且支持回调内重入的 Trace 录制启停开关句柄
+///
+/// 内部以单个 `AtomicU64` 打包：
+/// - `bit 0`: 当前是否处于录制开启态（`1 = active`, `0 = paused`）
+/// - `bits 1..64`: 恢复代际号（每次 `false -> true` 恢复录制时递增，自动重置寄存器增量基线，避免暂停期间产生陈旧假 delta）
+#[derive(Clone, Debug)]
+pub struct TraceSwitch {
+    state: Arc<AtomicU64>,
+}
+
+impl TraceSwitch {
+    pub fn new(active: bool) -> Self {
+        let init = if active { (1u64 << 1) | 1 } else { 0 };
+        Self {
+            state: Arc::new(AtomicU64::new(init)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.state.load(Ordering::Acquire) >> 1
+    }
+
+    /// 设置录制开关并返回切换前的状态；仅在 `false -> true` 恢复时递增代际号以重置寄存器增量基线
+    #[inline]
+    pub fn set_active(&self, active: bool) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let prev_active = (cur & 1) != 0;
+            if prev_active == active {
+                return prev_active;
+            }
+            let next = if active {
+                let next_epoch = (cur >> 1).wrapping_add(1);
+                (next_epoch << 1) | 1
+            } else {
+                cur & !1
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return prev_active,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// 暂停录制（保留已录制内容与 Hook，不刷盘、不截断）
+    #[inline]
+    pub fn pause(&self) {
+        self.set_active(false);
+    }
+
+    /// 恢复录制（自动递增代际号，首条恢复指令重新建立寄存器快照基线）
+    #[inline]
+    pub fn resume(&self) {
+        self.set_active(true);
+    }
+}
+
 /// 高性能分层双流二进制 Trace 引擎
 pub struct BinaryTracer {
     sink: TraceSink,
     ext_sink: ExtSink,
     level: TraceLevel,
     filter: TraceFilter,
-    /// Tracer 当前是否已通过 `attach_tracer` 激活（未激活时 HLE/内存 Hook 严禁写入）
-    active: bool,
+    /// 无锁录制启停开关（支持在原生/JNI Hook 回调或跨线程中安全暂停/恢复）
+    switch: TraceSwitch,
+    /// 上一次 `record_step` 观察到的恢复代际号（用于检测跨暂停恢复并重置寄存器基线）
+    last_active_epoch: u64,
     /// 上一条指令执行前的寄存器快照，用于 O(1) 计算增量变化
     prev_regs: [u64; 32],
     /// 是否已完成首次快照初始化
@@ -92,6 +167,8 @@ pub struct BinaryTracer {
     last_pc: u64,
     /// 防止 `finalize()` 与 `Drop` 重复输出截断告警
     truncation_warned: bool,
+    /// 已加载模块基址表（落盘 `.idx` 时写出同级 `.modules`，直出 `.rtrace` 时自动嵌入 `meta`）
+    modules: Vec<TraceModuleInfo>,
     pub stats: TraceStats,
 }
 
@@ -114,13 +191,15 @@ impl BinaryTracer {
             ext_sink,
             level,
             filter: TraceFilter::new(),
-            active: false,
+            switch: TraceSwitch::new(false),
+            last_active_epoch: 0,
             prev_regs: [0u64; 32],
             initialized: false,
             record_entry_regs: false,
             last_seq_low32: 0,
             last_pc: 0,
             truncation_warned: false,
+            modules: Vec::new(),
             stats: TraceStats::default(),
         }
     }
@@ -140,13 +219,15 @@ impl BinaryTracer {
             ext_sink: ExtSink::Disabled,
             level: TraceLevel::RegDelta,
             filter: TraceFilter::new(),
-            active: false,
+            switch: TraceSwitch::new(false),
+            last_active_epoch: 0,
             prev_regs: [0u64; 32],
             initialized: false,
             record_entry_regs: false,
             last_seq_low32: 0,
             last_pc: 0,
             truncation_warned: false,
+            modules: Vec::new(),
             stats: TraceStats::default(),
         })
     }
@@ -181,25 +262,55 @@ impl BinaryTracer {
             },
             level,
             filter: TraceFilter::new(),
-            active: false,
+            switch: TraceSwitch::new(false),
+            last_active_epoch: 0,
             prev_regs: [0u64; 32],
             initialized: false,
             record_entry_regs: false,
             last_seq_low32: 0,
             last_pc: 0,
             truncation_warned: false,
+            modules: Vec::new(),
             stats: TraceStats::default(),
         })
     }
 
-    #[inline]
-    pub const fn is_active(&self) -> bool {
-        self.active
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.switch.is_active()
     }
 
     #[inline]
     pub fn set_active(&mut self, active: bool) {
-        self.active = active;
+        self.switch.set_active(active);
+    }
+
+    /// 暂停录制（保留已录数据与 Hook，可随时 `resume()` 继续录制）
+    #[inline]
+    pub fn pause(&mut self) {
+        self.switch.pause();
+    }
+
+    /// 恢复录制（首条恢复指令自动重置寄存器基线，不产生暂停期间假 delta）
+    #[inline]
+    pub fn resume(&mut self) {
+        self.switch.resume();
+    }
+
+    /// 获取可克隆的无锁开关句柄（供回调内重入或跨线程实时启停录制）
+    #[inline]
+    pub fn switch_handle(&self) -> TraceSwitch {
+        self.switch.clone()
+    }
+
+    /// 设置当前录制关联的多模块基址表（用于离线自动解析 `libxxx.so+0xoffset`）
+    pub fn set_modules(&mut self, modules: Vec<TraceModuleInfo>) {
+        self.modules = modules;
+    }
+
+    /// 获取当前关联的多模块基址表
+    pub fn modules(&self) -> &[TraceModuleInfo] {
+        &self.modules
     }
 
     /// 启用后，在首条指令 (`seq == 0`) 自动把入口参数寄存器 `X0..X7` 与 `SP` 写入初始快照，
@@ -240,9 +351,20 @@ impl BinaryTracer {
         self.filter.matches(pc)
     }
 
+    #[inline(always)]
+    fn has_current_epoch_step(&self) -> bool {
+        self.stats.recorded_insns > 0 && self.switch.epoch() == self.last_active_epoch
+    }
+
     /// 热路径：极速记录（仅 PC + Opcode，无寄存器采样）
     #[inline(always)]
     pub fn record_fast(&mut self, pc: u64, opcode: u32) {
+        let cur_epoch = self.switch.epoch();
+        if cur_epoch != self.last_active_epoch {
+            self.initialized = false;
+            self.last_active_epoch = cur_epoch;
+        }
+
         let seq = self.stats.total_insns;
         self.stats.total_insns += 1;
         self.last_seq_low32 = seq as u32;
@@ -272,6 +394,13 @@ impl BinaryTracer {
     /// 热路径：增量寄存器记录（零堆分配、零字符串格式化）
     #[inline(always)]
     pub fn record_step(&mut self, pc: u64, opcode: u32, cur_regs: &[u64; 32]) {
+        // 若经历过暂停 -> 恢复，则重置寄存器增量基线，避免暂停期间的变化冒充本条指令的增量
+        let cur_epoch = self.switch.epoch();
+        if cur_epoch != self.last_active_epoch {
+            self.initialized = false;
+            self.last_active_epoch = cur_epoch;
+        }
+
         let seq = self.stats.total_insns;
         self.stats.total_insns += 1;
         let seq32 = seq as u32;
@@ -311,7 +440,9 @@ impl BinaryTracer {
         } else {
             self.prev_regs = *cur_regs;
             self.initialized = true;
-            if self.record_entry_regs {
+            // 仅在整条 Trace 的首条指令（recorded_insns == 0）写出入口参数寄存器快照，
+            // 避免 pause -> resume 后向暂停前一条指令注入 9 个假增量
+            if self.record_entry_regs && self.stats.recorded_insns == 0 {
                 for i in [0usize, 1, 2, 3, 4, 5, 6, 7, 31] {
                     let cur = cur_regs[i];
                     diff_mask |= 1u32 << i;
@@ -444,16 +575,22 @@ impl BinaryTracer {
         }
     }
 
-    /// 记录 HLE 跳板内存/分配事件到 `trace.ext`（未激活、`Disabled` 或尚无已记录指令时零开销短路）
+    /// 记录 HLE 跳板内存/分配事件到 `trace.ext`（未激活、`Disabled`、`Fast` 级或尚无已记录指令时零开销短路）
     #[inline]
     pub fn record_hle_event(&mut self, ev: HleOpEvent) {
-        if !self.active
+        if !self.is_active()
+            || self.level == TraceLevel::Fast
             || matches!(self.ext_sink, ExtSink::Disabled)
-            || self.stats.recorded_insns == 0
+            || !self.has_current_epoch_step()
         {
             return;
         }
         let seq = self.last_seq_low32;
+        let pc = if ev.caller_pc != 0 {
+            ev.caller_pc
+        } else {
+            self.last_pc
+        };
         match ev.kind {
             ExtKind::HleMemcpy => {
                 // 原子保证 HleMemcpy + HleMeta 成对落盘，避免仅写半条留下孤儿记录
@@ -468,7 +605,7 @@ impl BinaryTracer {
                     _pad: [0; 2],
                     addr: ev.dst,
                     value: ev.src,
-                    pc: ev.caller_pc,
+                    pc,
                 });
                 self.push_ext(ExtRecord {
                     seq_low32: seq,
@@ -477,7 +614,7 @@ impl BinaryTracer {
                     _pad: [0; 2],
                     addr: ev.dst,
                     value: ev.len,
-                    pc: ev.caller_pc,
+                    pc,
                 });
             }
             ExtKind::HleMemset => {
@@ -488,7 +625,7 @@ impl BinaryTracer {
                     _pad: [ev.aux_subop, 0],
                     addr: ev.dst,
                     value: ev.len,
-                    pc: ev.caller_pc,
+                    pc,
                 });
             }
             ExtKind::HleMalloc => {
@@ -499,7 +636,7 @@ impl BinaryTracer {
                     _pad: [0; 2],
                     addr: ev.dst,
                     value: ev.len,
-                    pc: ev.caller_pc,
+                    pc,
                 });
             }
             ExtKind::HleFree => {
@@ -510,7 +647,7 @@ impl BinaryTracer {
                     _pad: [0; 2],
                     addr: ev.dst,
                     value: 0,
-                    pc: ev.caller_pc,
+                    pc,
                 });
             }
             ExtKind::HleSource => {
@@ -526,7 +663,7 @@ impl BinaryTracer {
                     _pad: [ev.len.min(255) as u8, ev.aux_subop],
                     addr: ev.dst,
                     value: ev.src,
-                    pc: ev.caller_pc,
+                    pc,
                 });
                 if need_meta {
                     self.push_ext(ExtRecord {
@@ -536,11 +673,113 @@ impl BinaryTracer {
                         _pad: [0; 2],
                         addr: ev.dst,
                         value: ev.len,
-                        pc: ev.caller_pc,
+                        pc,
                     });
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 将 HLE `memcpy`/`memmove`/`realloc_copy` 写入目标地址的真实字节内容按 8/4/2/1 字节粒度
+    /// 同步记为 `ExtKind::MemWrite`（仅 `TraceLevel::Full` 生效，带 `caller_pc` 与 `EXT_MEM_FLAG_FROM_HLE` 标记），
+    /// 使离线 `strings`/`mem`/`find`/`decompile` 均能直接看到 `.rodata` 或宿主原生源缓冲的真实内容。
+    pub fn record_mem_write_slice(&mut self, dst: u64, data: &[u8], caller_pc: u64) {
+        if !self.is_active()
+            || self.level != TraceLevel::Full
+            || matches!(self.ext_sink, ExtSink::Disabled)
+            || !self.has_current_epoch_step()
+            || data.is_empty()
+        {
+            return;
+        }
+        let seq = self.last_seq_low32;
+        let pc = if caller_pc != 0 {
+            caller_pc
+        } else {
+            self.last_pc
+        };
+        let total = data.len().min(MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
+        let mut off = 0usize;
+        while off < total {
+            let rem = total - off;
+            let chunk = if rem >= 8 {
+                8
+            } else if rem >= 4 {
+                4
+            } else if rem >= 2 {
+                2
+            } else {
+                1
+            };
+            if self.ext_remaining_capacity() == 0 {
+                self.stats.dropped_ext += rem.div_ceil(8) as u64;
+                break;
+            }
+            let mut raw = [0u8; 8];
+            raw[..chunk].copy_from_slice(&data[off..off + chunk]);
+            self.push_ext(ExtRecord {
+                seq_low32: seq,
+                kind: ExtKind::MemWrite as u8,
+                size_or_reg: chunk as u8,
+                _pad: [EXT_MEM_FLAG_FROM_HLE, 0],
+                addr: dst.wrapping_add(off as u64),
+                value: u64::from_le_bytes(raw),
+                pc,
+            });
+            off += chunk;
+        }
+    }
+
+    /// 将 HLE `memset`/`bzero`/`calloc_zero` 的填充内容按 8/4/2/1 字节粒度同步记为 `ExtKind::MemWrite`（仅 `TraceLevel::Full` 生效，带 `caller_pc`）
+    pub fn record_mem_fill_bytes(&mut self, dst: u64, fill: u8, len: usize, caller_pc: u64) {
+        if !self.is_active()
+            || self.level != TraceLevel::Full
+            || matches!(self.ext_sink, ExtSink::Disabled)
+            || !self.has_current_epoch_step()
+            || len == 0
+        {
+            return;
+        }
+        let seq = self.last_seq_low32;
+        let pc = if caller_pc != 0 {
+            caller_pc
+        } else {
+            self.last_pc
+        };
+        let total = len.min(MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
+        let fill8 = u64::from_le_bytes([fill; 8]);
+        let mut off = 0usize;
+        while off < total {
+            let rem = total - off;
+            let chunk = if rem >= 8 {
+                8
+            } else if rem >= 4 {
+                4
+            } else if rem >= 2 {
+                2
+            } else {
+                1
+            };
+            if self.ext_remaining_capacity() == 0 {
+                self.stats.dropped_ext += rem.div_ceil(8) as u64;
+                break;
+            }
+            let val = if chunk == 8 {
+                fill8
+            } else {
+                fill8 & ((1u64 << (chunk * 8)) - 1)
+            };
+            self.push_ext(ExtRecord {
+                seq_low32: seq,
+                kind: ExtKind::MemWrite as u8,
+                size_or_reg: chunk as u8,
+                _pad: [EXT_MEM_FLAG_FROM_HLE, 0],
+                addr: dst.wrapping_add(off as u64),
+                value: val,
+                pc,
+            });
+            off += chunk;
         }
     }
 
@@ -582,6 +821,16 @@ impl BinaryTracer {
                 let exact_len = (written * size_of::<TraceRecord>()) as u64;
                 let file = OpenOptions::new().write(true).open(&path)?;
                 file.set_len(exact_len)?;
+                if !self.modules.is_empty() {
+                    if let Err(e) = write_modules_sidecar(&path, &self.modules) {
+                        tracing::warn!(
+                            target: "runidbg::trace",
+                            path = %path.display(),
+                            error = %e,
+                            "写出伴生 .modules 模块表失败"
+                        );
+                    }
+                }
             }
         }
         if matches!(self.ext_sink, ExtSink::Mmap { .. }) {
@@ -628,6 +877,7 @@ impl BinaryTracer {
         }
         self.prev_regs = [0u64; 32];
         self.initialized = false;
+        self.last_active_epoch = self.switch.epoch();
         self.last_seq_low32 = 0;
         self.last_pc = 0;
         self.truncation_warned = false;
@@ -669,6 +919,11 @@ impl BinaryTracer {
                 Some(&mmap[..(*written * size_of::<ExtRecord>()).min(mmap.len())])
             }
         };
+        if opts.modules.is_empty() && !self.modules.is_empty() {
+            let mut merged = opts.clone();
+            merged.modules = self.modules.clone();
+            return TraceArchive::pack_slices_to_vec(idx_bytes, ext_bytes, None, &merged);
+        }
         TraceArchive::pack_slices_to_vec(idx_bytes, ext_bytes, None, opts)
     }
 
@@ -730,12 +985,26 @@ pub fn attach_code_hook<'a, D, F>(
     uc: &mut Unicorn<'a, D>,
     begin: u64,
     end: u64,
+    get_tracer: F,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
+{
+    attach_code_hook_with_active(uc, begin, end, true, get_tracer)
+}
+
+/// 内部挂载函数：允许指定初始激活态，避免 `set_tracer_with_active(..., false)` 瞬态闪现 `active = true`
+pub(crate) fn attach_code_hook_with_active<'a, D, F>(
+    uc: &mut Unicorn<'a, D>,
+    begin: u64,
+    end: u64,
+    initial_active: bool,
     mut get_tracer: F,
 ) -> EmuResult<UcHookId>
 where
     F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
 {
-    get_tracer(uc.get_data_mut()).set_active(true);
+    get_tracer(uc.get_data_mut()).set_active(initial_active);
     let hook_id = uc.add_code_hook(begin, end, move |uc, addr, size| {
         let level = {
             let tracer = get_tracer(uc.get_data_mut());
@@ -775,12 +1044,25 @@ pub fn attach_mem_trace_hook<'a, D, F>(
     uc: &mut Unicorn<'a, D>,
     begin: u64,
     end: u64,
+    get_tracer: F,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
+{
+    attach_mem_trace_hook_with_active(uc, begin, end, true, get_tracer)
+}
+
+pub(crate) fn attach_mem_trace_hook_with_active<'a, D, F>(
+    uc: &mut Unicorn<'a, D>,
+    begin: u64,
+    end: u64,
+    initial_active: bool,
     mut get_tracer: F,
 ) -> EmuResult<UcHookId>
 where
     F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
 {
-    get_tracer(uc.get_data_mut()).set_active(true);
+    get_tracer(uc.get_data_mut()).set_active(initial_active);
     let hook_id = uc.add_mem_hook(
         HookType::MEM_READ | HookType::MEM_WRITE,
         begin,
@@ -791,7 +1073,7 @@ where
                 let tracer = get_tracer(uc.get_data_mut());
                 if !tracer.is_active()
                     || tracer.level() != TraceLevel::Full
-                    || tracer.stats.recorded_insns == 0
+                    || !tracer.has_current_epoch_step()
                     || cur_pc != tracer.last_pc
                 {
                     return true;

@@ -14,22 +14,23 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use runidbg_arm64_emu_tracer::tracer::{
-    attach_code_hook, attach_mem_trace_hook, BinaryTracer, ExtKind, HleOpEvent,
-    TraceArchiveInfo, TraceArchivePackOptions, TraceLevel,
+    attach_code_hook, attach_mem_trace_hook, BinaryTracer, ExtKind, HleOpEvent, TraceArchiveInfo,
+    TraceArchivePackOptions, TraceLevel, MAX_HLE_MEM_WRITE_PAYLOAD_BYTES,
 };
 use unicorn_engine::unicorn_const::{uc_error, Arch, HookType, MemType, Mode, Prot};
 use unicorn_engine::{Arm64CpuModel, RegisterARM64, Unicorn};
 
-use crate::config::HybridConfig;
+use crate::config::{ErrorFallbackPolicy, HybridConfig};
 use crate::inline_hook::InlineHookManager;
 use crate::mem_map::{
-    invalidate_host_region_cache, os_page_size, query_host_region, untag_tbi, MemoryRouter,
-    PageMapDecision, UC_PAGE_SIZE,
+    invalidate_host_region_cache, os_page_size, query_host_region, query_host_region_uncached,
+    untag_tbi, MemoryRouter, PageMapDecision, UC_PAGE_SIZE,
 };
 use crate::trampoline::{runidbg_native_escape_call, NativeCallFrame, SavedNativeContext};
 
@@ -137,6 +138,25 @@ pub struct TraceOutputEvent {
 /// 可插拔 `.rtrace` 输出回调
 pub type TraceSinkCallback = Arc<dyn Fn(TraceOutputEvent) + Send + Sync>;
 
+/// 录制开关控制文件的轮询结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlPollState {
+    /// 控制文件存在，携带单调修改戳 `stamp`（mtime 纳秒，0 表示不可用）与文本内容
+    Present { stamp: u64, content: String },
+    /// 控制文件确认不存在
+    Absent,
+    /// 控制通道暂时忙（如 Companion 正在落盘 `.rtrace`），保持现有开关状态不变
+    Busy,
+}
+
+/// 可插拔远端录制开关轮询回调（由 Android Zygisk Companion IPC 提供）
+pub type ControlPoller = Arc<dyn Fn() -> ControlPollState + Send + Sync>;
+
+/// 热路径控制开关轮询节流间隔（毫秒）：避免高频 Hook 每次触发文件/IPC 访问
+const CONTROL_POLL_INTERVAL_MS: u64 = 200;
+/// 控制文件单次读取最大字节数（仅需容纳 `start`/`stop`/`reset` 等短指令）
+const MAX_CONTROL_FILE_BYTES: usize = 64;
+
 /// `SVC #0` 系统调用透传上下文（由 Milestone 2 `android::svc` 实现具体处理器）
 #[derive(Debug, Clone, Copy)]
 pub struct SvcArgs {
@@ -167,6 +187,7 @@ struct HookEntry {
     target_pc: u64,
     module_base: u64,
     fallback_addr: u64,
+    skip_hits: u64,
     max_hits: u64,
     hit_count: AtomicU64,
     /// 卸载阶段先置 `true`，令并发在途调用方直接尾跳转回退跳板，彻底消除卸载竞态
@@ -288,7 +309,8 @@ struct PooledEngine {
     scs: GuardedBuffer,
     trace_level: TraceLevel,
     trace_capacity: usize,
-    symbol_cache: HashMap<u64, Option<String>>,
+    symbol_cache: HashMap<u64, (Option<String>, u64)>,
+    cxa_abort_cache: HashMap<u64, u64>,
 }
 
 impl PooledEngine {
@@ -358,7 +380,7 @@ impl PooledEngine {
                 .map_err(|e| format!("挂载 BinaryTracer mem hook 失败: {e}"))?;
         }
 
-        let mut symbol_cache: HashMap<u64, Option<String>> = HashMap::with_capacity(64);
+        let mut symbol_cache: HashMap<u64, (Option<String>, u64)> = HashMap::with_capacity(64);
         seed_libc_ifunc_symbols(&mut symbol_cache);
 
         Ok(Self {
@@ -368,6 +390,7 @@ impl PooledEngine {
             trace_level: level,
             trace_capacity: capacity,
             symbol_cache,
+            cxa_abort_cache: HashMap::with_capacity(8),
         })
     }
 
@@ -409,14 +432,28 @@ impl PooledEngine {
             return;
         }
         self.unmap_ephemeral_pages();
-        if self.symbol_cache.len() > 64 {
-            self.symbol_cache.clear();
-            seed_libc_ifunc_symbols(&mut self.symbol_cache);
-        }
+        // Router 版本变更（dlopen/dlclose/新 Hook）时始终清缓存，避免 dlclose+VA 复用返回陈旧符号/基址
+        self.symbol_cache.clear();
+        self.cxa_abort_cache.clear();
+        seed_libc_ifunc_symbols(&mut self.symbol_cache);
     }
 
-    /// 使用 `dladdr` 精确查询宿主原生函数符号名（要求 `dli_saddr == canonical_pc`，防止非导出内部函数误判）
-    fn resolve_native_symbol(&mut self, target_pc: u64) -> Option<String> {
+    /// 缓存同 DSO 基址到 `__cxa_guard_abort` 地址的映射，避免每次 acquire 重扫 `/proc/self/maps`
+    fn resolve_cxa_guard_abort(&mut self, fbase: u64) -> u64 {
+        let key = untag_tbi(fbase);
+        if let Some(&cached) = self.cxa_abort_cache.get(&key) {
+            return cached;
+        }
+        let va = resolve_cxa_guard_abort_in_dso(key);
+        if self.cxa_abort_cache.len() < 64 {
+            self.cxa_abort_cache.insert(key, va);
+        }
+        va
+    }
+
+    /// 使用 `dladdr` 精确查询宿主原生函数符号名与所属 DSO 基址 `dli_fbase`
+    /// （要求 `dli_saddr == canonical_pc`，防止非导出内部函数误判）
+    fn resolve_native_symbol(&mut self, target_pc: u64) -> (Option<String>, u64) {
         let canonical = untag_tbi(target_pc);
         if let Some(cached) = self.symbol_cache.get(&canonical) {
             return cached.clone();
@@ -424,6 +461,11 @@ impl PooledEngine {
         let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
         // SAFETY: dladdr 只读查询动态符号表
         let ok = unsafe { libc::dladdr(canonical as *const c_void, &mut info) };
+        let fbase = if ok != 0 {
+            untag_tbi(info.dli_fbase as usize as u64)
+        } else {
+            0
+        };
         let sym = if ok != 0
             && !info.dli_sname.is_null()
             && info.dli_saddr == canonical as *mut c_void
@@ -440,14 +482,15 @@ impl PooledEngine {
             self.symbol_cache.clear();
             seed_libc_ifunc_symbols(&mut self.symbol_cache);
         }
-        self.symbol_cache.insert(canonical, sym.clone());
-        sym
+        let val = (sym, fbase);
+        self.symbol_cache.insert(canonical, val.clone());
+        val
     }
 }
 
 /// 预装高频 libc 函数真实运行时地址（穿透 Android Bionic `STT_GNU_IFUNC` 隐藏实现如 `__memcpy_aarch64_simd` /
 /// `__memcpy_chk` / `__memset_chk` 与熵源函数，并用 `or_insert` 防止别名覆盖 `memcpy`）
-fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, Option<String>>) {
+fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, (Option<String>, u64)>) {
     let preseeded: [(*const c_void, &str); 10] = [
         (libc::malloc as *const c_void, "malloc"),
         (libc::calloc as *const c_void, "calloc"),
@@ -463,10 +506,12 @@ fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, Option<String>>) {
     for (ptr, name) in preseeded {
         let va = untag_tbi(ptr as usize as u64);
         if va != 0 {
-            cache.entry(va).or_insert_with(|| Some(name.to_string()));
+            cache
+                .entry(va)
+                .or_insert_with(|| (Some(name.to_string()), 0));
         }
     }
-    // 动态查询 Android FORTIFY 与熵源符号（不引入硬链接符号依赖）
+    // 动态查询 Android FORTIFY 与熵源符号（不查 __cxa_guard_*，避免误触 platform libc++.so 或污染 dlerror）
     let dyn_syms: [(&std::ffi::CStr, &str); 6] = [
         (c"__memcpy_chk", "memcpy"),
         (c"__memmove_chk", "memmove"),
@@ -480,15 +525,19 @@ fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, Option<String>>) {
         let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, csym.as_ptr()) };
         if !ptr.is_null() {
             let va = untag_tbi(ptr as usize as u64);
-            cache.entry(va).or_insert_with(|| Some(name.to_string()));
+            cache
+                .entry(va)
+                .or_insert_with(|| (Some(name.to_string()), 0));
         }
     }
 }
 
-/// 线程本地引擎池与当前重入深度
+/// 线程本地引擎池、零分配活跃 Hook 深度与 C++ 静态初始化守卫深度
 struct ThreadPoolState {
     engines: Vec<PooledEngine>,
     active_depth: usize,
+    active_hook_depth: usize,
+    active_cxa_guard_depth: usize,
 }
 
 thread_local! {
@@ -496,8 +545,189 @@ thread_local! {
         RefCell::new(ThreadPoolState {
             engines: Vec::new(),
             active_depth: 0,
+            active_hook_depth: 0,
+            active_cxa_guard_depth: 0,
         })
     };
+}
+
+/// 判断当前线程是否处于嵌套 Hook 重入（任意外层 Hook 尚未退出，覆盖静态链接 `libc++abi` 的场景）
+/// 或处于未完成的 C++ `__cxa_guard_acquire` 静态初始化中。
+/// 使用 `try_borrow()`：若当前线程正持有 `THREAD_ENGINE_POOL` 借用（如分配器 Hook 或信号处理器重入），
+/// 直接视为重入返回 `true`，杜绝 `RefCell` BorrowError panic。
+fn is_thread_reentrant_or_in_cxa_init() -> bool {
+    THREAD_ENGINE_POOL
+        .try_with(|cell| match cell.try_borrow() {
+            Ok(st) => st.active_cxa_guard_depth > 0 || st.active_hook_depth > 0,
+            Err(_) => true,
+        })
+        .unwrap_or(false)
+}
+
+/// RAII 活跃 Hook 守卫（零堆分配）：确保 panic / 错误返回时必定平衡 `active_hook_depth`
+struct ActiveHookGuard {
+    entered: bool,
+}
+
+impl ActiveHookGuard {
+    fn enter() -> Self {
+        let entered = THREAD_ENGINE_POOL
+            .try_with(|cell| {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.active_hook_depth = st.active_hook_depth.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        Self { entered }
+    }
+}
+
+impl Drop for ActiveHookGuard {
+    fn drop(&mut self) {
+        if !self.entered {
+            return;
+        }
+        let _ = THREAD_ENGINE_POOL.try_with(|cell| {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.active_hook_depth = st.active_hook_depth.saturating_sub(1);
+            }
+        });
+    }
+}
+
+/// RAII C++ 静态初始化守卫跟踪器：
+/// 追踪本次模拟执行期间逃逸获取但尚未释放的 `__cxa_guard_acquire(guard_ptr)`，
+/// 若模拟半途异常退出则自动调用对应 DSO 的 `__cxa_guard_abort(guard_ptr)` 回滚锁态，
+/// 彻底杜绝下一次调用触发 `__cxa_guard_acquire detected recursive initialization` 崩溃！
+/// 注：若目标库采用 `ANDROID_STL=c++_static` 静态内联 `libc++abi`，`__cxa_guard_acquire` 不走外部逃逸，
+/// 此时需搭配 `skip_hits >= 1` 跳过首调静态初始化。
+struct CxaGuardTracker {
+    acquired: Vec<(u64, u64)>, // (guard_ptr, abort_fn_pc)
+    disarmed: bool,
+}
+
+impl CxaGuardTracker {
+    fn new() -> Self {
+        Self {
+            acquired: Vec::new(),
+            disarmed: false,
+        }
+    }
+
+    fn on_acquire(&mut self, guard_ptr: u64, abort_fn_pc: u64) {
+        if untag_tbi(guard_ptr) == 0 {
+            return;
+        }
+        self.acquired.push((guard_ptr, abort_fn_pc));
+        let _ = THREAD_ENGINE_POOL.try_with(|cell| {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.active_cxa_guard_depth = st.active_cxa_guard_depth.saturating_add(1);
+            }
+        });
+    }
+
+    fn on_finish(&mut self, guard_ptr: u64) {
+        let canonical = untag_tbi(guard_ptr);
+        if let Some(pos) = self
+            .acquired
+            .iter()
+            .rposition(|&(g, _)| untag_tbi(g) == canonical)
+        {
+            self.acquired.remove(pos);
+            let _ = THREAD_ENGINE_POOL.try_with(|cell| {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.active_cxa_guard_depth = st.active_cxa_guard_depth.saturating_sub(1);
+                }
+            });
+        }
+    }
+
+    /// 模拟正常完成时解除回滚触发器（若函数有意未释放守卫则仅平衡线程计数，不误调 abort）
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        let rem = self.acquired.len();
+        if rem > 0 {
+            self.acquired.clear();
+            let _ = THREAD_ENGINE_POOL.try_with(|cell| {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.active_cxa_guard_depth = st.active_cxa_guard_depth.saturating_sub(rem);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for CxaGuardTracker {
+    fn drop(&mut self) {
+        if self.acquired.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.acquired);
+        let count = pending.len();
+        let _ = THREAD_ENGINE_POOL.try_with(|cell| {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.active_cxa_guard_depth = st.active_cxa_guard_depth.saturating_sub(count);
+            }
+        });
+        if !self.disarmed {
+            for (guard_ptr, abort_fn_pc) in pending.into_iter().rev() {
+                let canonical = untag_tbi(guard_ptr);
+                // 绕过 VMA_CACHE 二次校验：要求 8B 对齐、完整 8 字节 RW 且 abort_fn_pc 仍位于可执行 VMA（防 dlclose 后悬垂跳转）
+                let rw_ok = (canonical & 7) == 0
+                    && query_host_region_uncached(canonical).is_some_and(|r| {
+                        r.readable && r.writable && r.end.saturating_sub(canonical) >= 8
+                    });
+                let exec_ok = abort_fn_pc != 0
+                    && query_host_region_uncached(untag_tbi(abort_fn_pc))
+                        .is_some_and(|r| r.executable);
+                if rw_ok && exec_ok {
+                    // SAFETY: abort_fn_pc 来自同 DSO 内存态 ELF64 解析并刚经无缓存 VMA 校验可执行，
+                    // 保留原始带 MTE 标签的 guard_ptr 以兼容 Android 15 硬件 MTE
+                    unsafe {
+                        let abort_fn: extern "C" fn(u64) =
+                            std::mem::transmute(abort_fn_pc as usize);
+                        abort_fn(guard_ptr);
+                    }
+                } else {
+                    crate::android::log_error(&format!(
+                        "unable to rollback unreleased __cxa_guard 0x{guard_ptr:016x} (abort_fn=0x{abort_fn_pc:x}, rw={rw_ok}, exec={exec_ok})"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// 严格在持有 `__cxa_guard_acquire` 的同一个 DSO 内定位 `__cxa_guard_abort`：
+/// - Android/Linux：走纯 Rust 内存态 ELF64 解析（零 `dlopen`/`g_dl_mutex`/linker namespace 冲突，严禁跨 DSO 回退 `RTLD_DEFAULT`）；
+/// - macOS 桌面单测：回退 `dlsym(RTLD_DEFAULT, "__cxa_guard_abort")`。
+fn resolve_cxa_guard_abort_in_dso(fbase: u64) -> u64 {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        if fbase != 0 {
+            if let Some(va) = crate::android::linker::runtime::lookup_symbol_in_elf_at_fbase(
+                fbase,
+                "__cxa_guard_abort",
+            ) {
+                return untag_tbi(va);
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        let _ = fbase;
+        // SAFETY: macOS 单测环境只读符号查询
+        let global = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__cxa_guard_abort".as_ptr()) };
+        if global.is_null() {
+            0
+        } else {
+            untag_tbi(global as usize as u64)
+        }
+    }
 }
 
 /// RAII 借用守卫：归还前清理全部动态页映射，并使用 `try_with` 兼容线程析构阶段
@@ -514,7 +744,9 @@ impl EngineLease {
     ) -> Result<Option<Self>, String> {
         let popped = THREAD_ENGINE_POOL
             .try_with(|cell| {
-                let mut st = cell.borrow_mut();
+                let Ok(mut st) = cell.try_borrow_mut() else {
+                    return None;
+                };
                 if st.active_depth >= max_depth {
                     return None;
                 }
@@ -539,8 +771,9 @@ impl EngineLease {
                 Ok(e) => e,
                 Err(err) => {
                     let _ = THREAD_ENGINE_POOL.try_with(|cell| {
-                        let mut st = cell.borrow_mut();
-                        st.active_depth = st.active_depth.saturating_sub(1);
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.active_depth = st.active_depth.saturating_sub(1);
+                        }
                     });
                     return Err(err);
                 }
@@ -559,22 +792,35 @@ impl EngineLease {
 
 impl Drop for EngineLease {
     fn drop(&mut self) {
+        let mut overflow_to_drop: Option<PooledEngine> = None;
         if let Some(mut eng) = self.engine.take() {
             // 调用结束后立即卸载非栈页映射，消除跨调用的悬垂 host_ptr 风险
             eng.unmap_ephemeral_pages();
             let _ = THREAD_ENGINE_POOL.try_with(|cell| {
-                let mut st = cell.borrow_mut();
-                st.active_depth = st.active_depth.saturating_sub(1);
-                if st.engines.len() < 8 {
-                    st.engines.push(eng);
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.active_depth = st.active_depth.saturating_sub(1);
+                    if st.engines.len() < 8 {
+                        if st.engines.capacity() < 8 {
+                            let need = 8 - st.engines.len();
+                            st.engines.reserve(need);
+                        }
+                        st.engines.push(eng);
+                    } else {
+                        overflow_to_drop = Some(eng);
+                    }
+                } else {
+                    overflow_to_drop = Some(eng);
                 }
             });
         } else {
             let _ = THREAD_ENGINE_POOL.try_with(|cell| {
-                let mut st = cell.borrow_mut();
-                st.active_depth = st.active_depth.saturating_sub(1);
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.active_depth = st.active_depth.saturating_sub(1);
+                }
             });
         }
+        // 在释放 RefCell 借用之后再销毁溢出的 Unicorn 实例
+        drop(overflow_to_drop);
     }
 }
 
@@ -729,10 +975,26 @@ fn install_intr_hook(uc: &mut Unicorn<'static, EngineState>) -> Result<(), Strin
     Ok(())
 }
 
-/// 模拟调用错误（区分“零副作用可无损回退原生”与“已产生副作用”）
+/// 模拟调用正常返回结果分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmulateOutcome {
+    /// 函数正常返回至 `EMULATION_RETURN_SENTINEL`
+    Completed,
+    /// 因拦截 `SYS_EXIT`/`SYS_EXIT_GROUP` 提前优雅终止（严禁触发 `shadow_return` 原生重跑 `exit_group`）
+    TerminatedByExit,
+}
+
+/// 模拟调用错误（区分“零副作用可无损回退原生”与“已产生副作用”，并携带完整现场诊断信息）
 struct EmulateError {
     message: String,
     can_fallback_natively: bool,
+    pc: u64,
+    lr: u64,
+    sp: u64,
+    emu_x0: u64,
+    insns: u64,
+    escapes: u64,
+    svc_count: u64,
 }
 
 /// 全局混合执行运行时
@@ -744,6 +1006,24 @@ pub struct HybridRuntime {
     next_hook_id: AtomicU64,
     trace_sink: RwLock<Option<TraceSinkCallback>>,
     svc_handler: RwLock<Option<SvcHandler>>,
+    /// 实时录制总开关（`false` 时 `dispatch_hook` 零帧直通原函数且不消耗 `hit_count`）
+    recording_enabled: AtomicBool,
+    /// 本地控制开关文件路径（例如 `<app_cache>/runidbg/control` 或 `config.control_file`）
+    control_file_path: RwLock<Option<PathBuf>>,
+    /// 远端 Companion 控制开关轮询器（如 `/data/adb/runidbg/control`）
+    control_poller: RwLock<Option<ControlPoller>>,
+    /// 快路径标志：是否存在任意已配置的控制源（为 `false` 时热路径 1 次原子读即跳过轮询）
+    has_control_source: AtomicBool,
+    /// 上一次执行控制轮询的单调时钟毫秒数（0 表示尚未轮询）
+    last_control_poll_ms: AtomicU64,
+    /// 并发轮询序列化锁（防止两个线程同时进入 `poll_recording_switch_now` 导致旧快照覆盖新状态）
+    control_poll_in_flight: AtomicBool,
+    /// 是否曾经观测到本地控制文件存在
+    saw_local_control: AtomicBool,
+    /// 是否曾经观测到远端 Companion 控制文件存在
+    saw_remote_control: AtomicBool,
+    /// 上一次执行 `reset` 指令时的文件修改戳（防止同一份 `reset` 文件每 200ms 反复清零计数）
+    last_reset_stamp: AtomicU64,
 }
 
 static GLOBAL_RUNTIME: OnceLock<HybridRuntime> = OnceLock::new();
@@ -762,13 +1042,35 @@ impl HybridRuntime {
             next_hook_id: AtomicU64::new(1),
             trace_sink: RwLock::new(None),
             svc_handler: RwLock::new(None),
+            recording_enabled: AtomicBool::new(true),
+            control_file_path: RwLock::new(None),
+            control_poller: RwLock::new(None),
+            has_control_source: AtomicBool::new(false),
+            last_control_poll_ms: AtomicU64::new(0),
+            control_poll_in_flight: AtomicBool::new(false),
+            saw_local_control: AtomicBool::new(false),
+            saw_remote_control: AtomicBool::new(false),
+            last_reset_stamp: AtomicU64::new(0),
         }
     }
 
     pub fn set_config(&self, cfg: HybridConfig) {
+        let initial_recording = !cfg.start_paused;
+        let custom_ctrl = if cfg.control_file.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(cfg.control_file.trim()))
+        };
         if let Ok(mut guard) = self.config.write() {
             *guard = cfg;
         }
+        self.recording_enabled
+            .store(initial_recording, Ordering::Release);
+        self.saw_local_control.store(false, Ordering::Release);
+        self.saw_remote_control.store(false, Ordering::Release);
+        self.last_reset_stamp.store(0, Ordering::Release);
+        self.last_control_poll_ms.store(0, Ordering::Release);
+        self.set_control_file(custom_ctrl);
     }
 
     pub fn config(&self) -> HybridConfig {
@@ -776,6 +1078,193 @@ impl HybridRuntime {
             .read()
             .map(|c| c.clone())
             .unwrap_or_default()
+    }
+
+    /// 设置/读取当前录制开关状态（支持编程式启停）
+    #[inline]
+    pub fn set_recording(&self, enabled: bool) -> bool {
+        let prev = self.recording_enabled.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            crate::android::log_info(&format!(
+                "recording switch -> {}",
+                if enabled { "ON" } else { "OFF" }
+            ));
+        }
+        prev
+    }
+
+    #[inline]
+    pub fn start_recording(&self) {
+        self.set_recording(true);
+    }
+
+    #[inline]
+    pub fn stop_recording(&self) {
+        self.set_recording(false);
+    }
+
+    #[inline(always)]
+    pub fn is_recording(&self) -> bool {
+        self.recording_enabled.load(Ordering::Acquire)
+    }
+
+    /// 重置全部 Hook 的命中配额计数器：
+    /// 使用原子 `fetch_min(skip_hits)`，无 TOCTOU 竞态地保留已越过的 `skip_hits` 并立即恢复下一轮 `max_hits` 配额。
+    pub fn reset_hit_counts(&self) {
+        if let Ok(map) = self.hooks.read() {
+            for entry in map.values() {
+                entry.hit_count.fetch_min(entry.skip_hits, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// 设置本地控制开关文件路径（例如 `<app_cache>/runidbg/control`）
+    pub fn set_control_file(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.control_file_path.write() {
+            *guard = path;
+        }
+        self.refresh_control_source_flag();
+    }
+
+    /// 设置远端控制开关轮询回调（如 Root Companion `CMD_POLL_CONTROL`）
+    pub fn set_control_poller(&self, poller: Option<ControlPoller>) {
+        if let Ok(mut guard) = self.control_poller.write() {
+            *guard = poller;
+        }
+        self.refresh_control_source_flag();
+    }
+
+    fn refresh_control_source_flag(&self) {
+        let has_file = self
+            .control_file_path
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let has_poller = self
+            .control_poller
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        self.has_control_source
+            .store(has_file || has_poller, Ordering::Release);
+    }
+
+    /// 节流轮询录制控制开关（每 `CONTROL_POLL_INTERVAL_MS` 最多实际 I/O 一次，并发严格串行）
+    #[inline]
+    pub fn poll_recording_switch(&self) {
+        if !self.has_control_source.load(Ordering::Acquire) {
+            return;
+        }
+        let now = monotonic_millis();
+        if now != 0 {
+            let last = self.last_control_poll_ms.load(Ordering::Acquire);
+            if last != 0 && now.saturating_sub(last) < CONTROL_POLL_INTERVAL_MS {
+                return;
+            }
+        }
+        if self
+            .control_poll_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.poll_recording_switch_inner();
+        let finished_now = monotonic_millis();
+        if finished_now != 0 {
+            self.last_control_poll_ms
+                .store(finished_now, Ordering::Release);
+        }
+        self.control_poll_in_flight.store(false, Ordering::Release);
+    }
+
+    /// 立即同步轮询一次录制控制开关（绕过 200ms 节流，适用于初始化与单元测试）
+    pub fn poll_recording_switch_now(&self) {
+        if !self.has_control_source.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .control_poll_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.poll_recording_switch_inner();
+        let finished_now = monotonic_millis();
+        if finished_now != 0 {
+            self.last_control_poll_ms
+                .store(finished_now, Ordering::Release);
+        }
+        self.control_poll_in_flight.store(false, Ordering::Release);
+    }
+
+    fn poll_recording_switch_inner(&self) {
+        // 1. 优先读取本地可读控制文件（零 IPC 延迟）
+        let local_path = self
+            .control_file_path
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some((stamp, content)) = local_path.as_deref().and_then(read_local_control_file) {
+            self.saw_local_control.store(true, Ordering::Release);
+            self.apply_present_directive(stamp, &content);
+            return;
+        }
+        // 本地文件消失：若此前曾由本地控制文件接管，则回退默认态并继续检查远端
+        let local_was_seen = self.saw_local_control.swap(false, Ordering::AcqRel);
+
+        // 2. 查询 Root Companion 远端通道（如 /data/adb/runidbg/control）
+        let poller = self.control_poller.read().ok().and_then(|g| g.clone());
+        match poller.map(|f| f()) {
+            Some(ControlPollState::Present { stamp, content }) => {
+                self.saw_remote_control.store(true, Ordering::Release);
+                self.apply_present_directive(stamp, &content);
+            }
+            Some(ControlPollState::Busy) => {
+                // Companion 忙或已断连：若本地文件刚被删除仍回退默认态，否则保持当前状态不变
+                if local_was_seen {
+                    self.last_reset_stamp.store(0, Ordering::Release);
+                    self.set_recording(!self.config().start_paused);
+                }
+            }
+            Some(ControlPollState::Absent) | None => {
+                let remote_was_seen = self.saw_remote_control.swap(false, Ordering::AcqRel);
+                if local_was_seen || remote_was_seen {
+                    self.last_reset_stamp.store(0, Ordering::Release);
+                    self.set_recording(!self.config().start_paused);
+                }
+            }
+        }
+    }
+
+    fn apply_present_directive(&self, stamp: u64, content: &str) {
+        match parse_control_directive(content) {
+            ControlDirective::Start => {
+                self.set_recording(true);
+            }
+            ControlDirective::Stop => {
+                self.set_recording(false);
+            }
+            ControlDirective::ResetAndStart => {
+                let effective_stamp = if stamp != 0 {
+                    stamp
+                } else {
+                    fnv1a_u64(content.as_bytes()).max(1)
+                };
+                let prev = self
+                    .last_reset_stamp
+                    .swap(effective_stamp, Ordering::AcqRel);
+                if prev != effective_stamp {
+                    self.reset_hit_counts();
+                    crate::android::log_info(
+                        "recording switch -> RESET hit_counts + ON (control)",
+                    );
+                }
+                self.set_recording(true);
+            }
+            ControlDirective::Unknown => {}
+        }
     }
 
     pub fn set_trace_sink(&self, sink: Option<TraceSinkCallback>) {
@@ -820,8 +1309,9 @@ impl HybridRuntime {
         target_is_jit: bool,
     ) -> Result<u64, String> {
         let hook_id = self.next_hook_id.fetch_add(1, Ordering::Relaxed);
-        let cfg_max_hits = self.config().max_hits as u64;
-        let effective_max_hits = max_hits.unwrap_or(cfg_max_hits);
+        let cfg_snap = self.config();
+        let effective_max_hits = max_hits.unwrap_or(cfg_snap.max_hits as u64);
+        let effective_skip_hits = cfg_snap.skip_hits as u64;
 
         let mut mgr = self
             .hook_mgr
@@ -843,6 +1333,7 @@ impl HybridRuntime {
             target_pc: prepared.target_pc,
             module_base,
             fallback_addr: prepared.fallback_addr,
+            skip_hits: effective_skip_hits,
             max_hits: effective_max_hits,
             hit_count: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
@@ -908,6 +1399,8 @@ impl HybridRuntime {
         invalidate_host_region_cache();
         self.set_trace_sink(None);
         self.set_svc_handler(None);
+        self.set_control_file(None);
+        self.set_control_poller(None);
         self.set_config(HybridConfig::default());
         Ok(())
     }
@@ -916,11 +1409,16 @@ impl HybridRuntime {
     fn dispatch_hook(&self, ctx: &mut SavedNativeContext) -> u64 {
         let entry = {
             let Ok(map) = self.hooks.read() else {
+                // 绝不把入口 X0 (JNIEnv*) 当返回值泄露给调用方
+                ctx.x[..9].fill(0);
+                ctx.q[..8].fill([0, 0]);
                 return 0;
             };
             map.get(&ctx.hook_id).cloned()
         };
         let Some(entry) = entry else {
+            ctx.x[..9].fill(0);
+            ctx.q[..8].fill([0, 0]);
             return 0;
         };
 
@@ -928,14 +1426,69 @@ impl HybridRuntime {
             return entry.fallback_addr;
         }
 
-        // 命中次数限制检查（0 表示不限次）
-        let prev_hits = entry.hit_count.fetch_add(1, Ordering::Relaxed);
-        if entry.max_hits > 0 && prev_hits >= entry.max_hits {
+        // 在外层非重入上下文下节流轮询控制开关（以 ActiveHookGuard 防护 poller 内触发同线程 Hook 死锁）
+        if !is_thread_reentrant_or_in_cxa_init() {
+            let _poll_guard = ActiveHookGuard::enter();
+            self.poll_recording_switch();
+        }
+        if !self.is_recording() {
             return entry.fallback_addr;
         }
-        let hit_index = prev_hits + 1;
+
+        // 无锁热路径快退：超出 skip_hits + max_hits 配额后不再克隆 HybridConfig 或做原子 RMW
+        let total_budget = if entry.max_hits > 0 {
+            entry.skip_hits.saturating_add(entry.max_hits)
+        } else {
+            0
+        };
+        if total_budget > 0 && entry.hit_count.load(Ordering::Relaxed) >= total_budget {
+            return entry.fallback_addr;
+        }
 
         let cfg = self.config();
+
+        // 重入与静态初始化期防护：若当前线程已存在未退出的外层 Hook 或正处于未完成的
+        // C++ `__cxa_guard_acquire` 静态初始化中，直接走原生回退，不消耗命中配额，
+        // 彻底避免破坏静态初始化一次性保证触发 recursive initialization abort！
+        if cfg.skip_reentrant && is_thread_reentrant_or_in_cxa_init() {
+            return entry.fallback_addr;
+        }
+
+        // 原子申请配额（CAS 避免超出配额时无效递增）
+        let prev_hits = if total_budget > 0 {
+            let mut cur = entry.hit_count.load(Ordering::Relaxed);
+            loop {
+                if cur >= total_budget {
+                    return entry.fallback_addr;
+                }
+                match entry.hit_count.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break cur,
+                    Err(actual) => cur = actual,
+                }
+            }
+        } else {
+            entry.hit_count.fetch_add(1, Ordering::Relaxed)
+        };
+
+        // 命中 skip_hits（例如跳过首次调用的 C++ 静态初始化）：
+        // - 当关闭 skip_reentrant 或当前进程启用了硬件 MTE（`prctl(PR_GET_TAGGED_ADDR_CTRL)` 检测）时，
+        //   直接零栈帧尾跳回原函数（完整保留 C++ 异常展开、longjmp、>256B 栈参及 Android 15 Stack MTE 颗粒标签）；
+        // - 否则在持有 ActiveHookGuard 的前提下原生调用 fallback_addr，阻止该次首调内部的嵌套重入进入 Unicorn。
+        if prev_hits < entry.skip_hits {
+            if !cfg.skip_reentrant || is_process_mte_enabled() {
+                return entry.fallback_addr;
+            }
+            let _active_guard = ActiveHookGuard::enter();
+            execute_native_fallback_call(ctx, entry.fallback_addr);
+            return 0;
+        }
+        let hit_index = (prev_hits - entry.skip_hits) + 1;
+
         let trace_level = cfg.trace_level;
         let trace_capacity = if cfg.max_insns == 0 {
             DEFAULT_UNLIMITED_TRACE_CAPACITY
@@ -943,6 +1496,7 @@ impl HybridRuntime {
             cfg.max_insns.max(1024)
         };
 
+        let _active_guard = ActiveHookGuard::enter();
         let lease = match EngineLease::acquire(
             Arc::clone(&self.router),
             trace_level,
@@ -957,18 +1511,158 @@ impl HybridRuntime {
         };
 
         ctx.target_pc = entry.target_pc;
+        let orig_x0 = ctx.x[0];
         match self.run_emulated_call(ctx, &entry, hit_index, &cfg, lease) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!(
-                    "[runidbg-zygisk] emulate error hook={} hit={} fallback={}: {}",
-                    entry.name, hit_index, err.can_fallback_natively, err.message
-                );
-                if err.can_fallback_natively {
-                    entry.fallback_addr
+            Ok(EmulateOutcome::Completed) => {
+                if cfg.shadow_return {
+                    // 调试模式「返回值不写回」：ctx 未被改写，优先在持有 _active_guard 下执行原生回退（防递归重入）
+                    if cfg.skip_reentrant && !is_process_mte_enabled() {
+                        execute_native_fallback_call(ctx, entry.fallback_addr);
+                        0
+                    } else {
+                        entry.fallback_addr
+                    }
                 } else {
                     0
                 }
+            }
+            Ok(EmulateOutcome::TerminatedByExit) => {
+                // 因 SYS_EXIT/SYS_EXIT_GROUP 优雅中断：严禁触发 shadow_return 重跑原函数真正杀进程
+                if cfg.shadow_return {
+                    ctx.x[..9].fill(0);
+                    ctx.q[..8].fill([0, 0]);
+                }
+                0
+            }
+            Err(err) => {
+                let use_native_fallback = err.can_fallback_natively
+                    || cfg.error_fallback == ErrorFallbackPolicy::Native;
+                crate::android::log_error(&format!(
+                    "emulate error hook={} hit={} pc=0x{:x} lr=0x{:x} sp=0x{:x} orig_x0=0x{:x} emu_x0=0x{:x} insns={} escapes={} svcs={} no_side_effects={} action={}: {}",
+                    entry.name,
+                    hit_index,
+                    err.pc,
+                    err.lr,
+                    err.sp,
+                    orig_x0,
+                    err.emu_x0,
+                    err.insns,
+                    err.escapes,
+                    err.svc_count,
+                    err.can_fallback_natively,
+                    if use_native_fallback {
+                        "fallback_native"
+                    } else {
+                        "return_null"
+                    },
+                    err.message
+                ));
+                if use_native_fallback {
+                    // 严禁把未修改的入口 X0（例如 JNIEnv*）冒充 jobject 返回给 ART！
+                    // CxaGuardTracker 已在 Err 路径自动回滚未完成守卫；
+                    // 若启用 skip_reentrant 且非硬件 MTE，在持有 _active_guard 下原地执行原生回退以防递归重入死循环。
+                    if !err.can_fallback_natively && cfg.skip_reentrant && !is_process_mte_enabled()
+                    {
+                        execute_native_fallback_call(ctx, entry.fallback_addr);
+                        0
+                    } else {
+                        entry.fallback_addr
+                    }
+                } else {
+                    // error_fallback == Null：显式清零返回值寄存器，绝不泄露入口参数 X0（JNIEnv*）
+                    ctx.x[..9].fill(0);
+                    ctx.q[..8].fill([0, 0]);
+                    0
+                }
+            }
+        }
+    }
+
+    fn flush_trace_to_sink(
+        &self,
+        pooled: &PooledEngine,
+        entry: &HookEntry,
+        hit_index: u64,
+        escapes: u64,
+        svc_count: u64,
+        error_note: Option<&str>,
+    ) {
+        let sink = self.trace_sink.read().ok().and_then(|g| g.clone());
+        let Some(sink) = sink else {
+            return;
+        };
+        let note = match error_note {
+            Some(err_msg) => format!(
+                "hybrid hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}",
+                entry.name, hit_index, entry.target_pc, escapes, svc_count, err_msg
+            ),
+            None => format!(
+                "hybrid hook={} hit={} pc=0x{:x} escapes={} svcs={}",
+                entry.name, hit_index, entry.target_pc, escapes, svc_count
+            ),
+        };
+        let modules: Vec<runidbg_arm64_emu_tracer::tracer::TraceModuleInfo> = self
+            .router
+            .read()
+            .map(|r| {
+                r.emulated_modules()
+                    .iter()
+                    .map(|m| runidbg_arm64_emu_tracer::tracer::TraceModuleInfo {
+                        name: m.name.clone(),
+                        base: m.base,
+                        size: m.end.saturating_sub(m.base),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let opts = TraceArchivePackOptions {
+            base_addr: entry.module_base,
+            modules,
+            note: Some(note.clone()),
+            compression_level: 6,
+        };
+        let packed = match pooled.uc.get_data().tracer.to_rtrace_bytes(&opts) {
+            Ok(v) => Ok(v),
+            Err(first_err) => {
+                // 若因模块列表过大触发 64 KiB 元数据上限，仅保留命中目标模块重试，绝不静默丢弃 Trace
+                crate::android::log_error(&format!(
+                    "to_rtrace_bytes failed with full module list ({first_err}); retrying with target module only"
+                ));
+                let target_only: Vec<_> = opts
+                    .modules
+                    .into_iter()
+                    .filter(|m| m.base == entry.module_base)
+                    .take(1)
+                    .collect();
+                let minimal = TraceArchivePackOptions {
+                    base_addr: entry.module_base,
+                    modules: target_only,
+                    note: Some(note),
+                    compression_level: 6,
+                };
+                pooled.uc.get_data().tracer.to_rtrace_bytes(&minimal)
+            }
+        };
+        match packed {
+            Ok((rtrace_bytes, info)) => {
+                sink(TraceOutputEvent {
+                    hook_id: entry.hook_id,
+                    hook_name: entry.name.clone(),
+                    hit_index,
+                    target_pc: entry.target_pc,
+                    module_base: entry.module_base,
+                    tid: current_tid(),
+                    rtrace_bytes,
+                    info,
+                    escapes,
+                    svc_count,
+                });
+            }
+            Err(err) => {
+                crate::android::log_error(&format!(
+                    "failed to pack .rtrace for hook={} hit={}: {err}",
+                    entry.name, hit_index
+                ));
             }
         }
     }
@@ -980,9 +1674,21 @@ impl HybridRuntime {
         hit_index: u64,
         cfg: &HybridConfig,
         mut lease: EngineLease,
-    ) -> Result<(), EmulateError> {
+    ) -> Result<EmulateOutcome, EmulateError> {
         let pooled = lease.as_mut();
         pooled.sync_router_epoch();
+
+        let make_setup_err = |msg: String| EmulateError {
+            message: msg,
+            can_fallback_natively: true,
+            pc: entry.target_pc,
+            lr: ctx.x[30],
+            sp: ctx.sp,
+            emu_x0: ctx.x[0],
+            insns: 0,
+            escapes: 0,
+            svc_count: 0,
+        };
 
         // 1. 重置内存态 BinaryTracer（零重新分配，并启用入口 X0..X7/SP 快照以便离线 decompile 自动 PASS）
         {
@@ -994,19 +1700,31 @@ impl HybridRuntime {
         pooled.uc.get_data_mut().pending_escape = None;
         pooled.uc.get_data_mut().fatal_error = None;
 
-        // 2. 将入口栈参数窗口安全拷贝至独立 1:1 模拟栈顶（校验用去标签地址，拷贝保留 MTE 标签）
+        // 2. 将入口栈参数窗口安全拷贝至独立 1:1 模拟栈顶（硬件 MTE 下经 process_vm_readv 规避跨栈变量颗粒标签 SIGSEGV）
         let emu_sp = pooled.stack.top_addr() - (INCOMING_STACK_ARG_WINDOW as u64);
         let orig_sp_tagged = ctx.sp;
-        let orig_sp = untag_tbi(orig_sp_tagged);
-        let copy_len = query_host_region(orig_sp)
-            .filter(|r| r.readable)
-            .map(|r| (r.end.saturating_sub(orig_sp) as usize).min(INCOMING_STACK_ARG_WINDOW))
-            .unwrap_or(0);
-        // SAFETY: emu_sp 位于已分配的 256 KiB 模拟栈内；orig_sp..orig_sp+copy_len 经宿主映射校验可读
-        unsafe {
-            ptr::write_bytes(emu_sp as *mut u8, 0, INCOMING_STACK_ARG_WINDOW);
+        // SAFETY: emu_sp 位于已分配的 256 KiB 模拟栈内且对齐有效
+        let dst_slice = unsafe {
+            std::slice::from_raw_parts_mut(emu_sp as *mut u8, INCOMING_STACK_ARG_WINDOW)
+        };
+        dst_slice.fill(0);
+        if is_process_mte_enabled() {
+            let _ = safe_read_host_bytes(orig_sp_tagged, dst_slice);
+        } else {
+            let orig_sp = untag_tbi(orig_sp_tagged);
+            let copy_len = query_host_region(orig_sp)
+                .filter(|r| r.readable)
+                .map(|r| (r.end.saturating_sub(orig_sp) as usize).min(INCOMING_STACK_ARG_WINDOW))
+                .unwrap_or(0);
             if copy_len > 0 {
-                ptr::copy_nonoverlapping(orig_sp_tagged as *const u8, emu_sp as *mut u8, copy_len);
+                // SAFETY: 非 MTE 进程且 [orig_sp, orig_sp + copy_len) 经宿主 VMA 校验可读
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        orig_sp_tagged as *const u8,
+                        dst_slice.as_mut_ptr(),
+                        copy_len,
+                    );
+                }
             }
         }
 
@@ -1022,25 +1740,19 @@ impl HybridRuntime {
             } else {
                 ctx.x[i]
             };
-            pooled.uc.reg_write(reg, val).map_err(|e| EmulateError {
-                message: format!("写入寄存器 X{i} 失败: {e:?}"),
-                can_fallback_natively: true,
-            })?;
+            pooled
+                .uc
+                .reg_write(reg, val)
+                .map_err(|e| make_setup_err(format!("写入寄存器 X{i} 失败: {e:?}")))?;
         }
         pooled
             .uc
             .reg_write(RegisterARM64::SP, emu_sp)
-            .map_err(|e| EmulateError {
-                message: format!("写入 SP 失败: {e:?}"),
-                can_fallback_natively: true,
-            })?;
+            .map_err(|e| make_setup_err(format!("写入 SP 失败: {e:?}")))?;
         pooled
             .uc
             .reg_write(RegisterARM64::NZCV, ctx.nzcv)
-            .map_err(|e| EmulateError {
-                message: format!("写入 NZCV 失败: {e:?}"),
-                can_fallback_natively: true,
-            })?;
+            .map_err(|e| make_setup_err(format!("写入 NZCV 失败: {e:?}")))?;
         let _ = pooled.uc.reg_write(RegisterARM64::TPIDR_EL0, ctx.tpidr_el0);
         if ctx.tpidrro_el0 != 0 {
             let _ = pooled
@@ -1054,10 +1766,7 @@ impl HybridRuntime {
             pooled
                 .uc
                 .reg_write_long(qreg, &raw)
-                .map_err(|e| EmulateError {
-                    message: format!("写入寄存器 Q{i} 失败: {e:?}"),
-                    can_fallback_natively: true,
-                })?;
+                .map_err(|e| make_setup_err(format!("写入寄存器 Q{i} 失败: {e:?}")))?;
         }
 
         // 4. 外层驱动循环：模拟执行 <-> 原生函数逃逸 / SVC 透传
@@ -1067,7 +1776,7 @@ impl HybridRuntime {
         let hard_runaway_limit: u64 = if trace_limit == 0 {
             50_000_000
         } else {
-            trace_limit.saturating_mul(20).max(5_000_000)
+            trace_limit.saturating_mul(20).max(50_000_000)
         };
         let mut cur_pc = entry.target_pc;
         let mut escapes: u64 = 0;
@@ -1075,27 +1784,84 @@ impl HybridRuntime {
         let mut post_trace_insns: u64 = 0;
         let mut zero_progress_escapes: u32 = 0;
         let mut last_recorded_insns: u64 = 0;
+        let mut cxa_guards = CxaGuardTracker::new();
+        let mut exited_normally = false;
 
+        let abort_with_err = |pooled: &PooledEngine,
+                              cxa_guards: CxaGuardTracker,
+                              cur_pc: u64,
+                              escapes: u64,
+                              svc_count: u64,
+                              can_fallback_natively: bool,
+                              message: String|
+         -> EmulateError {
+            // 先回滚未释放的 C++ 静态初始化守卫，再尽力把已录制的半截 Trace 落盘供定位崩溃 PC！
+            drop(cxa_guards);
+            let insns = pooled.uc.get_data().tracer.stats.recorded_insns;
+            if insns > 0 {
+                self.flush_trace_to_sink(
+                    pooled,
+                    entry,
+                    hit_index,
+                    escapes,
+                    svc_count,
+                    Some(&message),
+                );
+            }
+            EmulateError {
+                message,
+                can_fallback_natively,
+                pc: pooled.uc.reg_read(RegisterARM64::PC).unwrap_or(cur_pc),
+                lr: pooled.uc.reg_read(RegisterARM64::X30).unwrap_or(0),
+                sp: pooled.uc.reg_read(RegisterARM64::SP).unwrap_or(0),
+                emu_x0: pooled.uc.reg_read(RegisterARM64::X0).unwrap_or(0),
+                insns,
+                escapes,
+                svc_count,
+            }
+        };
+
+        let mut last_escape_sig: (u64, u64) = (u64::MAX, 0);
         loop {
             let recorded = pooled.uc.get_data().tracer.stats.total_insns;
-            let tracing_active = pooled.uc.get_data().tracer.is_active();
+            let mut tracing_active = pooled.uc.get_data().tracer.is_active();
 
             let step_budget: usize = if tracing_active && trace_limit > 0 {
                 if recorded >= trace_limit {
                     pooled.uc.get_data_mut().tracer.set_active(false);
-                    (hard_runaway_limit.saturating_sub(post_trace_insns)).min(1_000_000) as usize
+                    tracing_active = false;
+                    let rem = hard_runaway_limit.saturating_sub(post_trace_insns);
+                    if rem == 0 {
+                        return Err(abort_with_err(
+                            pooled,
+                            cxa_guards,
+                            cur_pc,
+                            escapes,
+                            svc_count,
+                            false,
+                            format!(
+                                "触发防失控执行上限 ({hard_runaway_limit} 条指令) at PC=0x{cur_pc:016x}"
+                            ),
+                        ));
+                    }
+                    rem.min(1_000_000) as usize
                 } else {
                     (trace_limit - recorded).min(usize::MAX as u64) as usize
                 }
             } else {
                 let rem = hard_runaway_limit.saturating_sub(post_trace_insns);
                 if rem == 0 {
-                    return Err(EmulateError {
-                        message: format!(
+                    return Err(abort_with_err(
+                        pooled,
+                        cxa_guards,
+                        cur_pc,
+                        escapes,
+                        svc_count,
+                        false,
+                        format!(
                             "触发防失控执行上限 ({hard_runaway_limit} 条指令) at PC=0x{cur_pc:016x}"
                         ),
-                        can_fallback_natively: false,
-                    });
+                    ));
                 }
                 rem.min(1_000_000) as usize
             };
@@ -1107,38 +1873,64 @@ impl HybridRuntime {
 
             let pc_after = pooled.uc.reg_read(RegisterARM64::PC).unwrap_or(0);
             if untag_tbi(pc_after) == EMULATION_RETURN_SENTINEL {
+                exited_normally = true;
                 break;
             }
 
             if let Some(escape) = pooled.uc.get_data_mut().pending_escape.take() {
                 let now_recorded = pooled.uc.get_data().tracer.stats.total_insns;
-                if now_recorded == last_recorded_insns && tracing_active {
+                // 无论是否在录制态，均检测连续零进展逃逸，并在非录制/无限录制态累计防失控配额
+                let stalled = if tracing_active {
+                    now_recorded == last_recorded_insns
+                } else {
+                    last_escape_sig == (cur_pc, pc_after)
+                };
+                if stalled {
                     zero_progress_escapes += 1;
                     if zero_progress_escapes > MAX_ZERO_PROGRESS_ESCAPES {
-                        return Err(EmulateError {
-                            message: format!(
+                        return Err(abort_with_err(
+                            pooled,
+                            cxa_guards,
+                            pc_after,
+                            escapes,
+                            svc_count,
+                            escapes == 0 && svc_count == 0 && now_recorded == 0,
+                            format!(
                                 "检测到连续 {MAX_ZERO_PROGRESS_ESCAPES} 次零进展逃逸（疑似 LR/目标地址异常）at PC=0x{pc_after:016x}"
                             ),
-                            can_fallback_natively: escapes == 0 && svc_count == 0 && now_recorded == 0,
-                        });
+                        ));
                     }
                 } else {
                     zero_progress_escapes = 0;
                     last_recorded_insns = now_recorded;
+                    last_escape_sig = (cur_pc, pc_after);
+                }
+                if !tracing_active || trace_limit == 0 {
+                    post_trace_insns = post_trace_insns.saturating_add(1);
                 }
 
                 match escape {
                     EscapeRequest::ExternalCall { target_pc } => {
                         escapes += 1;
                         let lr = pooled.uc.reg_read(RegisterARM64::X30).unwrap_or(0);
-                        execute_native_escape(pooled, target_pc, lr).map_err(|msg| EmulateError {
-                            message: msg,
-                            can_fallback_natively: false,
-                        })?;
+                        if let Err(msg) =
+                            execute_native_escape(pooled, target_pc, lr, &mut cxa_guards)
+                        {
+                            return Err(abort_with_err(
+                                pooled,
+                                cxa_guards,
+                                target_pc,
+                                escapes,
+                                svc_count,
+                                false,
+                                msg,
+                            ));
+                        }
                         // 原生调用期间可能触发 dlopen / 新 Hook 安装，立即同步 Router 版本
                         pooled.sync_router_epoch();
 
                         if untag_tbi(lr) == EMULATION_RETURN_SENTINEL {
+                            exited_normally = true;
                             break;
                         }
                         cur_pc = lr;
@@ -1158,15 +1950,26 @@ impl HybridRuntime {
                         };
                         let handler = self.svc_handler.read().ok().and_then(|g| g.clone());
                         if let Some(h) = handler {
-                            let res = h(&args).map_err(|msg| EmulateError {
-                                message: msg,
-                                can_fallback_natively: false,
-                            })?;
+                            let res = match h(&args) {
+                                Ok(r) => r,
+                                Err(msg) => {
+                                    return Err(abort_with_err(
+                                        pooled,
+                                        cxa_guards,
+                                        next_pc.wrapping_sub(4),
+                                        escapes,
+                                        svc_count,
+                                        false,
+                                        msg,
+                                    ));
+                                }
+                            };
                             let _ = pooled.uc.reg_write(RegisterARM64::X0, res.ret_x0);
                             if let Some(hle) = res.hle_event {
                                 pooled.uc.get_data_mut().tracer.record_hle_event(hle);
                             }
                             if res.memory_mutated {
+                                invalidate_host_region_cache();
                                 pooled.unmap_ephemeral_pages();
                             }
                             if res.terminate_emulation {
@@ -1188,18 +1991,23 @@ impl HybridRuntime {
                 let no_side_effects = pooled.uc.get_data().tracer.stats.total_insns == 0
                     && escapes == 0
                     && svc_count == 0;
-                return Err(EmulateError {
-                    message: err,
-                    can_fallback_natively: no_side_effects,
-                });
+                return Err(abort_with_err(
+                    pooled,
+                    cxa_guards,
+                    pc_after,
+                    escapes,
+                    svc_count,
+                    no_side_effects,
+                    err,
+                ));
             }
 
             if emu_res.is_ok() {
-                // 到达单轮 budget：若是刚刚触达 trace_limit，则下一轮关闭 Tracer 并继续把函数跑完！
-                if !tracing_active {
+                // 到达单轮 budget：在非录制态或 trace_limit == 0（无限录制）下均累计防失控预算，
+                // 防止 `max_insns == 0` 时绕过 hard_runaway_limit！
+                if !tracing_active || trace_limit == 0 {
                     post_trace_insns = post_trace_insns.saturating_add(step_budget as u64);
-                } else if trace_limit > 0 && pooled.uc.get_data().tracer.stats.total_insns >= trace_limit
-                {
+                } else if pooled.uc.get_data().tracer.stats.total_insns >= trace_limit {
                     pooled.uc.get_data_mut().tracer.set_active(false);
                 }
                 cur_pc = pc_after;
@@ -1209,70 +2017,105 @@ impl HybridRuntime {
             let no_side_effects = pooled.uc.get_data().tracer.stats.total_insns == 0
                 && escapes == 0
                 && svc_count == 0;
-            return Err(EmulateError {
-                message: format!(
-                    "Unicorn 执行异常终止 at PC=0x{pc_after:016x}: {emu_res:?}"
-                ),
-                can_fallback_natively: no_side_effects,
-            });
+            return Err(abort_with_err(
+                pooled,
+                cxa_guards,
+                pc_after,
+                escapes,
+                svc_count,
+                no_side_effects,
+                format!("Unicorn 执行异常终止 at PC=0x{pc_after:016x}: {emu_res:?}"),
+            ));
         }
 
-        // 5. 将最终返回值回写到 SavedNativeContext（X0..X8, Q0..Q7, NZCV）
-        for i in 0..9 {
-            if let Ok(val) = pooled.uc.reg_read(GPR_REGS[i]) {
-                ctx.x[i] = val;
-            }
+        // 仅当函数正常返回至 EMULATION_RETURN_SENTINEL 时才解除 C++ 静态守卫回滚触发器；
+        // 若因 SYS_EXIT / SYS_EXIT_GROUP 提前中断循环（宿主线程未退出），Drop 仍自动回滚未释放守卫！
+        if exited_normally {
+            cxa_guards.disarm();
+        } else {
+            drop(cxa_guards);
         }
-        for i in 0..8 {
-            if let Ok(bytes) = pooled.uc.reg_read_long(Q_REGS[i]) {
-                let mut raw = [0u8; 16];
-                let n = bytes.len().min(16);
-                raw[..n].copy_from_slice(&bytes[..n]);
-                ctx.q[i][0] = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                ctx.q[i][1] = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+
+        // 5. 将最终返回值回写到 SavedNativeContext（shadow_return 调试模式下保持原入口 ctx 不变，交由原生重跑返回）
+        if !cfg.shadow_return {
+            for i in 0..9 {
+                if let Ok(val) = pooled.uc.reg_read(GPR_REGS[i]) {
+                    ctx.x[i] = val;
+                }
             }
-        }
-        if let Ok(nzcv) = pooled.uc.reg_read(RegisterARM64::NZCV) {
-            ctx.nzcv = nzcv;
+            for i in 0..8 {
+                if let Ok(bytes) = pooled.uc.reg_read_long(Q_REGS[i]) {
+                    let mut raw = [0u8; 16];
+                    let n = bytes.len().min(16);
+                    raw[..n].copy_from_slice(&bytes[..n]);
+                    ctx.q[i][0] = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    ctx.q[i][1] = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                }
+            }
+            if let Ok(nzcv) = pooled.uc.reg_read(RegisterARM64::NZCV) {
+                ctx.nzcv = nzcv;
+            }
         }
 
         // 6. 直接从内存打包压缩为 `.rtrace` 并投递至输出回调
-        let sink = self.trace_sink.read().ok().and_then(|g| g.clone());
-        if let Some(sink) = sink {
-            let note = format!(
-                "hybrid hook={} hit={} pc=0x{:x} escapes={} svcs={}",
-                entry.name, hit_index, entry.target_pc, escapes, svc_count
-            );
-            let opts = TraceArchivePackOptions {
-                base_addr: entry.module_base,
-                note: Some(note),
-                compression_level: 6,
-            };
-            if let Ok((rtrace_bytes, info)) = pooled.uc.get_data().tracer.to_rtrace_bytes(&opts) {
-                sink(TraceOutputEvent {
-                    hook_id: entry.hook_id,
-                    hook_name: entry.name.clone(),
-                    hit_index,
-                    target_pc: entry.target_pc,
-                    module_base: entry.module_base,
-                    tid: current_tid(),
-                    rtrace_bytes,
-                    info,
-                    escapes,
-                    svc_count,
-                });
-            }
-        }
+        self.flush_trace_to_sink(pooled, entry, hit_index, escapes, svc_count, None);
 
-        Ok(())
+        Ok(if exited_normally {
+            EmulateOutcome::Completed
+        } else {
+            EmulateOutcome::TerminatedByExit
+        })
     }
 }
 
-/// 在真实宿主 CPU 上执行单次外部原生函数调用，并自动通过 `dladdr` 注入 HLE Trace 事件
+/// 在持有 `ActiveHookGuard` 时于当前宿主栈直接调用 `fallback_addr`（专用于 `skip_hits`/防重入回退路径）
+fn execute_native_fallback_call(ctx: &mut SavedNativeContext, fallback_addr: u64) {
+    let mut frame = NativeCallFrame {
+        target_pc: untag_tbi(fallback_addr),
+        ..Default::default()
+    };
+    frame.x[..9].copy_from_slice(&ctx.x[..9]);
+    frame.q[..8].copy_from_slice(&ctx.q[..8]);
+
+    let orig_sp_tagged = ctx.sp;
+    let copy_len = if is_process_mte_enabled() {
+        safe_read_host_bytes(orig_sp_tagged, &mut frame.stack_args)
+    } else {
+        let orig_sp = untag_tbi(orig_sp_tagged);
+        let n = query_host_region(orig_sp)
+            .filter(|r| r.readable)
+            .map(|r| (r.end.saturating_sub(orig_sp) as usize).min(256))
+            .unwrap_or(0);
+        if n > 0 {
+            // SAFETY: 非 MTE 进程且 orig_sp..orig_sp+n 经宿主映射校验可读
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    orig_sp_tagged as *const u8,
+                    frame.stack_args.as_mut_ptr(),
+                    n,
+                );
+            }
+        }
+        n
+    };
+    frame.stack_arg_bytes = copy_len as u64;
+
+    // SAFETY: fallback_addr 指向已验证的重定位原生函数跳板
+    unsafe {
+        runidbg_native_escape_call(&mut frame as *mut NativeCallFrame);
+    }
+
+    ctx.x[..9].copy_from_slice(&frame.x[..9]);
+    ctx.q[..8].copy_from_slice(&frame.q[..8]);
+    ctx.nzcv = frame.nzcv;
+}
+
+/// 在真实宿主 CPU 上执行单次外部原生函数调用，并自动通过 `dladdr` 注入 HLE Trace 事件与 C++ 静态守卫追踪
 fn execute_native_escape(
     pooled: &mut PooledEngine,
     target_pc: u64,
     lr: u64,
+    cxa_guards: &mut CxaGuardTracker,
 ) -> Result<(), String> {
     let mut frame = NativeCallFrame {
         target_pc: untag_tbi(target_pc),
@@ -1292,27 +2135,41 @@ fn execute_native_escape(
         }
     }
 
-    // O(1) 快速路径：绝大多数情况下 uc_sp 位于 pooled.stack 内，无需扫描宿主 VMA 表（保留原始 MTE 标签拷贝）
+    // O(1) 快速路径：绝大多数情况下 uc_sp 位于 pooled.stack 内，无需扫描宿主 VMA 表；外部栈在 MTE 下走非故障读取
     let uc_sp_tagged = pooled.uc.reg_read(RegisterARM64::SP).unwrap_or(0);
     let uc_sp = untag_tbi(uc_sp_tagged);
     let copy_len = if pooled.stack.contains(uc_sp) {
-        (pooled.stack.top_addr().saturating_sub(uc_sp) as usize).min(256)
+        let n = (pooled.stack.top_addr().saturating_sub(uc_sp) as usize).min(256);
+        if n > 0 {
+            // SAFETY: uc_sp..uc_sp+n 位于自管非 MTE 模拟栈内
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    uc_sp as *const u8,
+                    frame.stack_args.as_mut_ptr(),
+                    n,
+                );
+            }
+        }
+        n
+    } else if is_process_mte_enabled() {
+        safe_read_host_bytes(uc_sp_tagged, &mut frame.stack_args)
     } else {
-        query_host_region(uc_sp)
+        let n = query_host_region(uc_sp)
             .filter(|r| r.readable)
             .map(|r| (r.end.saturating_sub(uc_sp) as usize).min(256))
-            .unwrap_or(0)
-    };
-    if copy_len > 0 {
-        // SAFETY: uc_sp..uc_sp+copy_len 经模拟栈边界或宿主 VMA 校验可读
-        unsafe {
-            ptr::copy_nonoverlapping(
-                uc_sp_tagged as *const u8,
-                frame.stack_args.as_mut_ptr(),
-                copy_len,
-            );
+            .unwrap_or(0);
+        if n > 0 {
+            // SAFETY: 非 MTE 进程且 uc_sp..uc_sp+n 经宿主 VMA 校验可读
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    uc_sp_tagged as *const u8,
+                    frame.stack_args.as_mut_ptr(),
+                    n,
+                );
+            }
         }
-    }
+        n
+    };
     frame.stack_arg_bytes = copy_len as u64;
 
     let arg0 = frame.x[0];
@@ -1335,8 +2192,22 @@ fn execute_native_escape(
     }
     let _ = pooled.uc.reg_write(RegisterARM64::NZCV, frame.nzcv);
 
-    // 仅在精确符号匹配时记录 HLE 扩展事件
-    if let Some(sym) = pooled.resolve_native_symbol(target_pc) {
+    // 仅在精确符号匹配时记录 HLE 扩展事件与 C++ 静态初始化守卫状态
+    let (resolved_sym, resolved_fbase) = pooled.resolve_native_symbol(target_pc);
+    if let Some(sym) = resolved_sym {
+        let stripped = sym.trim_start_matches('_');
+        let base_sym = stripped.split('$').next().unwrap_or(stripped);
+        match base_sym {
+            // AAPCS64: __cxa_guard_acquire 返回 32-bit C `int` (W0)，高 32 位未定义
+            "cxa_guard_acquire" if (frame.x[0] as i32) != 0 => {
+                let abort_fn_pc = pooled.resolve_cxa_guard_abort(resolved_fbase);
+                cxa_guards.on_acquire(arg0, abort_fn_pc);
+            }
+            "cxa_guard_release" | "cxa_guard_abort" => {
+                cxa_guards.on_finish(arg0);
+            }
+            _ => {}
+        }
         let caller_pc = if untag_tbi(lr) == EMULATION_RETURN_SENTINEL {
             pooled
                 .uc
@@ -1350,29 +2221,132 @@ fn execute_native_escape(
             lr.wrapping_sub(4)
         };
         let events = classify_native_hle(&sym, arg0, arg1, arg2, frame.x[0], caller_pc);
-        for ev in events {
-            pooled.uc.get_data_mut().tracer.record_hle_event(ev);
+        if !events.is_empty() && pooled.uc.get_data().tracer.is_active() {
+            let record_payload = pooled.trace_level == TraceLevel::Full;
+            for ev in events {
+                if record_payload && ev.kind == ExtKind::HleMemcpy && ev.dst != 0 && ev.len > 0 {
+                    let mut copy_buf = [0u8; MAX_HLE_MEM_WRITE_PAYLOAD_BYTES];
+                    let want = (ev.len as usize).min(MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
+                    let copy_len = safe_read_host_bytes(ev.dst, &mut copy_buf[..want]);
+                    let tracer = &mut pooled.uc.get_data_mut().tracer;
+                    tracer.record_hle_event(ev);
+                    if copy_len > 0 {
+                        tracer.record_mem_write_slice(ev.dst, &copy_buf[..copy_len], ev.caller_pc);
+                    }
+                } else {
+                    let tracer = &mut pooled.uc.get_data_mut().tracer;
+                    tracer.record_hle_event(ev);
+                    if record_payload && ev.kind == ExtKind::HleMemset && ev.dst != 0 && ev.len > 0 {
+                        tracer.record_mem_fill_bytes(
+                            ev.dst,
+                            ev.subop_or_byte,
+                            ev.len as usize,
+                            ev.caller_pc,
+                        );
+                    }
+                }
+            }
         }
     }
 
     Ok(())
 }
 
-/// 安全从宿主进程内存读取最多 8 字节并转为小端 `u64`（校验用去标签规范地址，解引用保留 MTE 标签 `[59:56]`）
+/// 检测当前 Android/Linux 进程是否启用了硬件 ARM64 MTE（`PR_GET_TAGGED_ADDR_CTRL` 的 `PR_MTE_TCF_MASK` 非零）
+fn is_process_mte_enabled() -> bool {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        static MTE_ENABLED: OnceLock<bool> = OnceLock::new();
+        *MTE_ENABLED.get_or_init(|| {
+            const PR_GET_TAGGED_ADDR_CTRL: libc::c_int = 56;
+            const PR_MTE_TCF_MASK: libc::c_long = 0x3 << 1;
+            // SAFETY: 只读 prctl 查询当前进程的 tagged-addr/MTE 控制位
+            let rc = unsafe { libc::prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0) };
+            rc >= 0 && ((rc as libc::c_long) & PR_MTE_TCF_MASK) != 0
+        })
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// 安全从宿主进程内存读取最多 `dst_buf.len()` 字节：
+/// - Android/Linux 优先使用内核非故障 `process_vm_readv(getpid(), ...)`（即便并发 `munmap`/`mprotect` 或 MTE 标签跨界也绝不触发 `SIGSEGV`）；
+/// - 若被 seccomp/EPERM 拒绝或在其他平台，回退至无缓存 VMA 校验读取。
+fn safe_read_host_bytes(ptr_va: u64, dst_buf: &mut [u8]) -> usize {
+    if untag_tbi(ptr_va) == 0 || dst_buf.is_empty() {
+        return 0;
+    }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let local = libc::iovec {
+            iov_base: dst_buf.as_mut_ptr() as *mut c_void,
+            iov_len: dst_buf.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: untag_tbi(ptr_va) as usize as *mut c_void,
+            iov_len: dst_buf.len(),
+        };
+        // SAFETY: 对自身 PID 发起只读内核拷贝，无效页返回 EFAULT 而不向进程投递 SIGSEGV
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_process_vm_readv,
+                libc::getpid() as libc::c_long,
+                &local as *const libc::iovec,
+                1usize,
+                &remote as *const libc::iovec,
+                1usize,
+                0usize,
+            )
+        };
+        if n >= 0 {
+            return (n as usize).min(dst_buf.len());
+        }
+        // EFAULT/ESRCH 说明源区不可读，直接安全返回 0；仅在 ENOSYS/EPERM（seccomp 禁调）时降级
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::ENOSYS && err != libc::EPERM {
+            return 0;
+        }
+    }
+    let mut copied = 0usize;
+    while copied < dst_buf.len() {
+        let cur_tagged = ptr_va.wrapping_add(copied as u64);
+        let cur_canon = untag_tbi(cur_tagged);
+        let Some(reg) = query_host_region_uncached(cur_canon) else {
+            break;
+        };
+        if !reg.readable {
+            break;
+        }
+        let avail = reg.end.saturating_sub(cur_canon) as usize;
+        if avail == 0 {
+            break;
+        }
+        let step = (dst_buf.len() - copied).min(avail);
+        // SAFETY: 已逐段经无缓存 VMA 校验可读，保留 MTE 标签解引用
+        unsafe {
+            ptr::copy_nonoverlapping(
+                cur_tagged as *const u8,
+                dst_buf.as_mut_ptr().add(copied),
+                step,
+            );
+        }
+        copied += step;
+    }
+    copied
+}
+
+/// 安全从宿主进程内存读取最多 8 字节并转为小端 `u64`（走 `safe_read_host_bytes` 兼容硬件 MTE 与并发 munmap）
 fn safe_read_host_u64_prefix(ptr_va: u64, byte_len: usize) -> Option<u64> {
-    if ptr_va == 0 || byte_len == 0 {
+    if untag_tbi(ptr_va) == 0 || byte_len == 0 {
         return None;
     }
-    let canonical = untag_tbi(ptr_va);
     let n = byte_len.min(8);
-    let reg = query_host_region(canonical)?;
-    if !reg.readable || reg.end.saturating_sub(canonical) < n as u64 {
-        return None;
-    }
     let mut buf = [0u8; 8];
-    // SAFETY: 已确认 [canonical, canonical + n) 位于宿主可读映射内，使用带标签 ptr_va 解引用兼容硬件 MTE
-    unsafe {
-        ptr::copy_nonoverlapping(ptr_va as *const u8, buf.as_mut_ptr(), n);
+    let got = safe_read_host_bytes(ptr_va, &mut buf[..n]);
+    if got < n {
+        return None;
     }
     Some(u64::from_le_bytes(buf))
 }
@@ -1667,10 +2641,94 @@ pub unsafe extern "C" fn runidbg_hook_dispatch(ctx: *mut SavedNativeContext) -> 
     match res {
         Ok(ret) => ret,
         Err(_) => {
-            eprintln!("[runidbg-zygisk] panic caught in runidbg_hook_dispatch");
+            crate::android::log_error("panic caught in runidbg_hook_dispatch");
+            // 严禁把入口参数 X0 (JNIEnv*) 冒充返回值交还 ART；显式清零返回寄存器
+            // SAFETY: ctx 非空且指向当前栈帧内的 SavedNativeContext
+            let ctx_ref = unsafe { &mut *ctx };
+            ctx_ref.x[..9].fill(0);
+            ctx_ref.q[..8].fill([0, 0]);
             0
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlDirective {
+    Start,
+    Stop,
+    ResetAndStart,
+    Unknown,
+}
+
+fn parse_control_directive(raw: &str) -> ControlDirective {
+    let token = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // 空内容返回 Unknown（防止 shell `O_TRUNC` -> `write("stop")` 窗口期被误判为 Start）
+    match token.as_str() {
+        "start" | "1" | "on" | "true" | "resume" | "record" => ControlDirective::Start,
+        "stop" | "0" | "off" | "false" | "pause" => ControlDirective::Stop,
+        "reset" | "start_reset" | "restart" => ControlDirective::ResetAndStart,
+        _ => ControlDirective::Unknown,
+    }
+}
+
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn monotonic_millis() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime(CLOCK_MONOTONIC) 仅写入有效栈结构体
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            let secs = (ts.tv_sec.max(0) as u64).saturating_mul(1000);
+            let ms = (ts.tv_nsec.max(0) as u64) / 1_000_000;
+            return secs.saturating_add(ms);
+        }
+    }
+    0
+}
+
+/// 安全读取控制文件（防符号链接 `O_NOFOLLOW`、仅限普通文件、上限 64 字节），返回 `(mtime_ns, content)`
+pub(crate) fn read_local_control_file(path: &Path) -> Option<(u64, String)> {
+    use std::io::Read;
+    use std::time::UNIX_EPOCH;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW 拒符号链接；O_NONBLOCK 杜绝 FIFO 命名管道阻塞宿主页/Companion 线程；O_CLOEXEC 防 FD 继承
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut buf = [0u8; MAX_CONTROL_FILE_BYTES];
+    let n = file.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+    Some((stamp, text))
 }
 
 #[cfg(test)]
@@ -1711,5 +2769,42 @@ mod tests {
         assert_eq!(re[0].kind, ExtKind::HleMalloc);
         assert_eq!(re[1].kind, ExtKind::HleMemcpy);
         assert_eq!(re[2].kind, ExtKind::HleFree);
+    }
+
+    #[test]
+    fn test_cxa_guard_tracker_rolls_back_on_error_and_disarms_on_success() {
+        static ABORT_CALLED_WITH: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn mock_cxa_guard_abort(guard_ptr: u64) {
+            ABORT_CALLED_WITH.store(guard_ptr, Ordering::SeqCst);
+            // SAFETY: 测试内指向有效的对齐 u64 守卫字
+            unsafe {
+                *(untag_tbi(guard_ptr) as *mut u64) = 0;
+            }
+        }
+
+        // 1) 未 disarm 时 Drop 必须回滚守卫并清零线程计数
+        let mut guard_word: u64 = 0x0100;
+        let guard_ptr = (&mut guard_word as *mut u64) as u64;
+        ABORT_CALLED_WITH.store(0, Ordering::SeqCst);
+        {
+            let mut tracker = CxaGuardTracker::new();
+            tracker.on_acquire(guard_ptr, mock_cxa_guard_abort as *const () as usize as u64);
+            assert!(is_thread_reentrant_or_in_cxa_init());
+        }
+        assert!(!is_thread_reentrant_or_in_cxa_init());
+        assert_eq!(ABORT_CALLED_WITH.load(Ordering::SeqCst), guard_ptr);
+        assert_eq!(guard_word, 0);
+
+        // 2) disarm 后 Drop 不应调用 abort，但仍须清零线程计数
+        guard_word = 1;
+        ABORT_CALLED_WITH.store(0, Ordering::SeqCst);
+        {
+            let mut tracker = CxaGuardTracker::new();
+            tracker.on_acquire(guard_ptr, mock_cxa_guard_abort as *const () as usize as u64);
+            tracker.disarm();
+        }
+        assert!(!is_thread_reentrant_or_in_cxa_init());
+        assert_eq!(ABORT_CALLED_WITH.load(Ordering::SeqCst), 0);
+        assert_eq!(guard_word, 1);
     }
 }

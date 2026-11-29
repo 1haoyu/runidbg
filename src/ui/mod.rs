@@ -15,7 +15,10 @@ use unicorn_engine::RegisterARM64;
 
 use crate::backend::CpuBackend;
 use crate::timetravel::{TimeTravelPlayer, TimeTravelStop, WatchKind};
-use crate::tracer::{format_ascii_hint, BinaryTracer, TraceReader};
+use crate::tracer::{
+    format_ascii_hint, BinaryTracer, FuncIdentifyOptions, FuncSortBy, StringScanOptions,
+    StringSortBy, TraceReader,
+};
 
 /// 嵌入的单页 Web UI（零外部依赖，离线可用）
 pub const INDEX_HTML: &str = include_str!("index.html");
@@ -46,8 +49,7 @@ struct TraceUiState {
 
 impl TraceUiState {
     fn rel_offset(&self, pc: u64) -> Option<String> {
-        (self.base_addr != 0 && pc >= self.base_addr)
-            .then(|| format!("+0x{:x}", pc - self.base_addr))
+        self.reader.format_addr_tag(pc, self.base_addr)
     }
 }
 
@@ -160,6 +162,8 @@ pub fn start_trace_ui_server(
                     .route("/api/trace/calltree", get(handle_calltree))
                     .route("/api/trace/crypto", get(handle_crypto))
                     .route("/api/trace/stats", get(handle_stats))
+                    .route("/api/trace/strings", get(handle_strings))
+                    .route("/api/trace/funcs", get(handle_funcs))
                     .route("/api/trace/search", get(handle_search))
                     .with_state(state);
 
@@ -192,11 +196,24 @@ fn json_resp(val: Value) -> Response {
 }
 
 async fn handle_info(State(st): State<Arc<TraceUiState>>) -> Response {
+    let mods: Vec<Value> = st
+        .reader
+        .modules()
+        .iter()
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "baseHex": format!("0x{:016x}", m.base),
+                "sizeHex": format!("0x{:x}", m.size),
+            })
+        })
+        .collect();
     json_resp(json!({
         "mode": "trace",
         "tracePath": st.trace_path,
         "base": st.base_addr,
         "baseHex": format!("0x{:x}", st.base_addr),
+        "modules": mods,
         "totalRecords": st.reader.len(),
         "totalExtRecords": st.reader.ext_len(),
     }))
@@ -286,6 +303,7 @@ async fn handle_dump(State(st): State<Arc<TraceUiState>>, uri: Uri) -> Response 
             items.push(json!({
                 "idx": idx,
                 "pcHex": format!("0x{pc:016x}"),
+                "opcodeHex": format!("{op:08x}"),
                 "offset": st.rel_offset(pc),
                 "asm": asm,
                 "regs": regs,
@@ -408,6 +426,164 @@ async fn handle_stats(State(st): State<Arc<TraceUiState>>, uri: Uri) -> Response
             "offset": st.rel_offset(addr),
             "count": count,
         })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn handle_strings(State(st): State<Arc<TraceUiState>>, uri: Uri) -> Response {
+    let params = parse_query_map(&uri);
+    let min_len: usize = params
+        .get("minLen")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .clamp(2, 64);
+    let limit: usize = params
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200)
+        .clamp(1, 500);
+    let include_utf16 = params
+        .get("utf16")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let filter = params
+        .get("filter")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sort_by = match params.get("sort").map(String::as_str) {
+        Some("hits") => StringSortBy::Hits,
+        Some("len") => StringSortBy::Length,
+        _ => StringSortBy::FirstSeq,
+    };
+    let opts = StringScanOptions {
+        min_len,
+        include_utf16,
+        filter,
+        sort_by,
+        limit,
+        ..Default::default()
+    };
+    let st_clone = Arc::clone(&st);
+    let hits = match tokio::task::spawn_blocking(move || {
+        st_clone
+            .reader
+            .scan_strings(&opts)
+            .into_iter()
+            .map(|h| {
+                json!({
+                    "value": h.value,
+                    "encoding": h.encoding,
+                    "byteLen": h.byte_len,
+                    "addrHex": format!("0x{:016x}", h.addr),
+                    "firstSeq": h.first_seq,
+                    "lastSeq": h.last_seq,
+                    "firstPcHex": format!("0x{:016x}", h.first_pc),
+                    "firstPcOffset": st_clone.rel_offset(h.first_pc),
+                    "source": h.source,
+                    "hitCount": h.hit_count,
+                })
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json_resp(json!({ "error": format!("strings scan task failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    json_resp(json!({
+        "count": hits.len(),
+        "strings": hits,
+    }))
+}
+
+async fn handle_funcs(State(st): State<Arc<TraceUiState>>, uri: Uri) -> Response {
+    let params = parse_query_map(&uri);
+    let min_calls: usize = params
+        .get("minCalls")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let limit: usize = params
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120)
+        .clamp(1, 500);
+    let sort_by = match params.get("sort").map(String::as_str) {
+        Some("calls") => FuncSortBy::Calls,
+        Some("seq") => FuncSortBy::FirstSeq,
+        Some("addr") => FuncSortBy::Addr,
+        _ => FuncSortBy::TotalInsns,
+    };
+    let opts = FuncIdentifyOptions {
+        base_addr: st.base_addr,
+        min_calls,
+        sort_by,
+        limit,
+        ..Default::default()
+    };
+    let st_clone = Arc::clone(&st);
+    let report = match tokio::task::spawn_blocking(move || st_clone.reader.identify_functions(&opts))
+        .await
+    {
+        Ok(Ok((r, _))) => r,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json_resp(json!({ "error": format!("identify_functions failed: {e}") })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json_resp(json!({ "error": format!("funcs task failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let funcs: Vec<Value> = report
+        .functions
+        .into_iter()
+        .map(|f| {
+            let loc = match (&f.module_name, f.module_offset) {
+                (Some(m), Some(o)) => Some(format!("{m}+0x{o:x}")),
+                (None, Some(o)) => Some(format!("+0x{o:x}")),
+                _ => None,
+            };
+            json!({
+                "entryPcHex": format!("0x{:016x}", f.entry_pc),
+                "location": loc,
+                "symbol": f.symbol_name,
+                "source": f.source,
+                "hasPrologue": f.has_prologue,
+                "callCount": f.call_count,
+                "totalInsns": f.total_insns,
+                "firstIdx": f.first_idx,
+                "lastIdx": f.last_idx,
+                "cryptoTags": f.crypto_tags,
+            })
+        })
+        .collect();
+    let exts: Vec<Value> = report
+        .external_calls
+        .into_iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "kind": e.kind,
+                "callCount": e.call_count,
+                "firstIdx": e.first_idx,
+            })
+        })
+        .collect();
+    json_resp(json!({
+        "total": report.total_identified,
+        "functions": funcs,
+        "externalCalls": exts,
     }))
 }
 

@@ -104,6 +104,7 @@ fn test_rtrace_pack_inspect_transparent_read_and_unpack_roundtrip() {
             base_addr: 0x4000_0000,
             note: Some("unit-test roundtrip".to_string()),
             compression_level: 6,
+            ..Default::default()
         },
     )
     .expect("pack .rtrace");

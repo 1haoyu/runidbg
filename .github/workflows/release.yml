@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -100,7 +100,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME}"
+          VERSION="${GITHUB_REF_NAME//\//-}"
           STAGE="${{ matrix.artifact_name }}-${VERSION}"
           mkdir -p "${STAGE}" dist
           cp "target/${{ matrix.target }}/release/runidbg-cli${{ matrix.bin_ext }}" "${STAGE}/"
@@ -120,14 +120,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:GITHUB_REF_NAME
+          $version = $env:GITHUB_REF_NAME -replace '/', '-'
           $stage = "${{ matrix.artifact_name }}-$version"
           New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\runidbg-cli.exe" "$stage\"
           Copy-Item LICENSE, README.md, README_EN.md "$stage\"
           Compress-Archive -Path "$stage" -DestinationPath "dist\$stage.zip" -Force
           $hash = (Get-FileHash -Algorithm SHA256 "dist\$stage.zip").Hash.ToLower()
-          "$hash  $stage.zip" | Out-File -Encoding ascii -NoNewline "dist\$stage.zip.sha256"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\$stage.zip.sha256"), "$hash  $stage.zip`n")
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -158,7 +158,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME:-v0.5.0}"
+          RAW_VER="${GITHUB_REF_NAME:-v0.5.1}"
+          VERSION="${RAW_VER//\//-}"
           OUT_ZIP="dist/runidbg-zygisk-${VERSION}.zip"
           chmod +x scripts/build-zygisk.sh
           MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh "${OUT_ZIP}"
@@ -175,6 +176,8 @@ jobs:
     needs: [build, build-zygisk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -187,7 +190,7 @@ jobs:
         run: |
           set -euo pipefail
           cd artifacts
-          cat *.sha256 > SHA256SUMS.txt
+          awk '{sub(/\r$/, ""); print}' *.sha256 > SHA256SUMS.txt
           ls -lh
 
       - name: Create GitHub Release

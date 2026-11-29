@@ -11,9 +11,8 @@
 //! 3. **零 `OnceLock` 跨复入污染与全回调 `catch_unwind`**：每次 `zygisk_module_entry` 独立分配状态并经 `ModuleAbi.impl_` 传递，
 //!    所有 `extern "C"` 回调统一包裹 `catch_unwind` 杜绝跨 FFI unwind 崩溃。
 
-use std::ffi::{c_char, c_int, c_long, c_void};
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::ffi::{c_char, c_int, c_long, c_void, CString};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,11 +25,16 @@ use crate::hybrid::TraceOutputEvent;
 pub const ZYGISK_API_VERSION: c_long = 4;
 /// 配置文件默认路径（仅 Root Companion 可读，应用沙盒不可见）
 pub const DEFAULT_CONFIG_PATH: &str = "/data/adb/runidbg/config.json";
+/// 默认录制开关控制文件路径（Root 侧可 `echo start/stop/reset > /data/adb/runidbg/control` 动态控制）
+pub const DEFAULT_CONTROL_PATH: &str = "/data/adb/runidbg/control";
 /// 默认 `.rtrace` 输出目录（由 Root Companion 写入）
 pub const DEFAULT_OUTPUT_DIR: &str = "/data/local/tmp/runidbg";
 /// Companion IPC 协议命令码
 pub const CMD_GET_CONFIG: u8 = 1;
 pub const CMD_WRITE_RTRACE: u8 = 2;
+pub const CMD_POLL_CONTROL: u8 = 3;
+/// 控制文件单次 IPC 返回最大字节数
+const MAX_IPC_CONTROL_BYTES: usize = 64;
 /// 单份 `.rtrace` IPC 传输上限（64 MiB）
 const MAX_IPC_RTRACE_BYTES: usize = 64 * 1024 * 1024;
 /// `config.json` 最大允许体积（256 KiB）
@@ -242,7 +246,7 @@ pub fn build_trace_filename(proc_name: &str, hook_name: &str, hit_index: u64, ti
     sanitize_filename(&format!("{p}_{h}_hit{hit_index}_tid{tid}.rtrace"))
 }
 
-/// 校验 Companion 允许写入的输出目录（必须为绝对路径、无 `..`，且在允许根目录下）
+/// 校验 Companion 允许写入的输出目录（必须为绝对路径、无 `..`，且在允许根目录下；严格按路径组件前缀匹配）
 fn resolve_safe_output_dir(configured: &str, default_dir: &Path) -> PathBuf {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
@@ -256,16 +260,73 @@ fn resolve_safe_output_dir(configured: &str, default_dir: &Path) -> PathBuf {
     {
         return default_dir.to_path_buf();
     }
-    // 生产 Android 仅允许 /data/local/tmp/... 或 /data/adb/...；单测允许 default_dir 自身或其子目录
-    let allowed = trimmed == "/data/local/tmp"
-        || trimmed.starts_with("/data/local/tmp/")
-        || trimmed.starts_with("/data/adb/runidbg")
-        || cand.starts_with(default_dir);
+    let allowed = cand.starts_with(Path::new("/data/local/tmp"))
+        || cand.starts_with(Path::new("/data/adb/runidbg"))
+        || (default_dir != Path::new("/") && cand.starts_with(default_dir));
     if allowed {
         cand.to_path_buf()
     } else {
         default_dir.to_path_buf()
     }
+}
+
+/// 校验 Companion 允许读取的控制文件路径（必须为绝对路径、无 `..`，且位于允许目录下；严格按路径组件前缀匹配）
+fn resolve_safe_control_path(configured: &str, default_path: &Path) -> PathBuf {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return default_path.to_path_buf();
+    }
+    let cand = Path::new(trimmed);
+    if !cand.is_absolute()
+        || cand
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return default_path.to_path_buf();
+    }
+    let default_parent = default_path.parent().filter(|p| *p != Path::new("/"));
+    let allowed = cand.starts_with(Path::new("/data/adb/runidbg"))
+        || cand.starts_with(Path::new("/data/local/tmp"))
+        || default_parent.is_some_and(|p| cand.starts_with(p));
+    if allowed {
+        cand.to_path_buf()
+    } else {
+        default_path.to_path_buf()
+    }
+}
+
+/// 客户端：向 Companion 查询录制控制文件状态（`Ok(Some((mtime_ns, text)))` 表示存在，`Ok(None)` 表示不存在）
+pub fn ipc_client_poll_control(fd: c_int) -> io::Result<Option<(u64, String)>> {
+    write_all_fd(fd, &[CMD_POLL_CONTROL])?;
+    let mut status = [0u8; 1];
+    read_exact_fd(fd, &mut status)?;
+    if status[0] == 0 {
+        return Ok(None);
+    }
+    if status[0] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid control poll status byte",
+        ));
+    }
+    let mut stamp_buf = [0u8; 8];
+    read_exact_fd(fd, &mut stamp_buf)?;
+    let stamp = u64::from_le_bytes(stamp_buf);
+    let mut len_buf = [0u8; 4];
+    read_exact_fd(fd, &mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_IPC_CONTROL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control payload too large",
+        ));
+    }
+    let mut text_buf = vec![0u8; len];
+    if len > 0 {
+        read_exact_fd(fd, &mut text_buf)?;
+    }
+    let text = String::from_utf8_lossy(&text_buf).into_owned();
+    Ok(Some((stamp, text)))
 }
 
 /// 客户端：向 Companion 请求指定 `process_name` 的配置 JSON（返回 `Ok(Some(json_str))` 表示命中目标进程）
@@ -281,11 +342,20 @@ pub fn ipc_client_fetch_config(fd: c_int, process_name: &str) -> io::Result<Opti
     if status[0] == 0 {
         return Ok(None);
     }
+    if status[0] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid fetch_config status byte",
+        ));
+    }
     let mut len_buf = [0u8; 4];
     read_exact_fd(fd, &mut len_buf)?;
     let cfg_len = u32::from_le_bytes(len_buf) as usize;
     if cfg_len == 0 || cfg_len > MAX_CONFIG_BYTES {
-        return Ok(None);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid config payload length",
+        ));
     }
     let mut cfg_bytes = vec![0u8; cfg_len];
     read_exact_fd(fd, &mut cfg_bytes)?;
@@ -320,6 +390,11 @@ pub fn ipc_client_write_rtrace(fd: c_int, filename: &str, data: &[u8]) -> io::Re
 /// - `CMD_WRITE_RTRACE` 以 64 KiB 分块流式落盘（零大堆分配）且全程防御符号链接提权。
 pub fn run_companion_session(fd: c_int, config_path: &Path, default_output_dir: &Path) {
     let mut out_dir_buf = default_output_dir.to_path_buf();
+    let default_control_path = config_path
+        .parent()
+        .map(|p| p.join("control"))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROL_PATH));
+    let mut control_path_buf = default_control_path.clone();
     let mut authorized = false;
 
     loop {
@@ -358,6 +433,10 @@ pub fn run_companion_session(fd: c_int, config_path: &Path, default_output_dir: 
                         if matched {
                             out_dir_buf =
                                 resolve_safe_output_dir(&cfg.output_dir, default_output_dir);
+                            control_path_buf = resolve_safe_control_path(
+                                &cfg.control_file,
+                                &default_control_path,
+                            );
                             Some(raw)
                         } else {
                             None
@@ -429,90 +508,260 @@ pub fn run_companion_session(fd: c_int, config_path: &Path, default_output_dir: 
                     break;
                 }
             }
+            CMD_POLL_CONTROL => {
+                if !authorized {
+                    let _ = write_all_fd(fd, &[0u8]);
+                    break;
+                }
+                match read_control_file_nofollow(&control_path_buf) {
+                    Some((stamp, text)) => {
+                        let bytes = text.as_bytes();
+                        let len = bytes.len().min(MAX_IPC_CONTROL_BYTES);
+                        if write_all_fd(fd, &[1u8]).is_err()
+                            || write_all_fd(fd, &stamp.to_le_bytes()).is_err()
+                            || write_all_fd(fd, &(len as u32).to_le_bytes()).is_err()
+                            || (len > 0 && write_all_fd(fd, &bytes[..len]).is_err())
+                        {
+                            break;
+                        }
+                    }
+                    None => {
+                        if write_all_fd(fd, &[0u8]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             _ => break,
         }
     }
 }
 
-/// 校验目标目录存在且绝非符号链接（防御 Root 在 `/data/local/tmp` 下的符号链接提权）
-fn ensure_real_directory(dir: &Path, dir_mode: u32, _chown_shell: bool) -> io::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "output dir is a symlink or non-directory",
-                ));
+/// RAII 目录 FD 守卫（自动 close）
+struct OwnedDirFd(c_int);
+
+impl Drop for OwnedDirFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: 持有该目录 fd 的唯一所有权
+            unsafe {
+                libc::close(self.0);
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
-            let meta = std::fs::symlink_metadata(dir)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "created output dir is not a real directory",
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode));
-            }
-            #[cfg(target_os = "android")]
-            if _chown_shell {
-                if let Ok(cdir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
-                    // SAFETY: 目录刚经非符号链接校验
-                    unsafe {
-                        libc::chown(cdir.as_ptr(), ANDROID_SHELL_UID, ANDROID_SHELL_UID);
+    }
+}
+
+/// 逐级 `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` 打开或创建真实目录，彻底杜绝中间目录符号链接 TOCTOU 提权
+fn open_real_directory_fd(
+    dir: &Path,
+    create: bool,
+    dir_mode: u32,
+    _chown_shell: bool,
+) -> io::Result<OwnedDirFd> {
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must be absolute",
+        ));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let dir_fd = {
+        // Android `/data` 与 `/data/user/0` 为 `0711`（仅执行遍历权限、无读权限），必须用 `O_PATH` 逐级安全遍历，
+        // 同时配合 `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 杜绝任何中间目录符号链接 TOCTOU！
+        let root_fd = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut cur = OwnedDirFd(root_fd);
+        let mut created_leaf = false;
+        let comps: Vec<&std::ffi::OsStr> = dir
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(seg) => Some(seg),
+                _ => None,
+            })
+            .collect();
+        for (idx, seg) in comps.iter().enumerate() {
+            let is_leaf = idx + 1 == comps.len();
+            let cseg = CString::new(seg.as_encoded_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+            // 仅在需要 fchmod/fchown 的叶目录上尝试 O_RDONLY（失败回退 O_PATH），中间目录全程使用 O_PATH
+            let open_flags = if is_leaf && create {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            } else {
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            };
+            let mut next = unsafe { libc::openat(cur.0, cseg.as_ptr(), open_flags) };
+            if next < 0 && create {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    let mk =
+                        unsafe { libc::mkdirat(cur.0, cseg.as_ptr(), dir_mode as libc::mode_t) };
+                    if mk != 0 {
+                        let merr = io::Error::last_os_error();
+                        if merr.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(merr);
+                        }
+                    } else if is_leaf {
+                        created_leaf = true;
                     }
+                    next = unsafe { libc::openat(cur.0, cseg.as_ptr(), open_flags) };
+                } else if is_leaf && err.kind() == io::ErrorKind::PermissionDenied {
+                    next = unsafe {
+                        libc::openat(
+                            cur.0,
+                            cseg.as_ptr(),
+                            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                } else {
+                    return Err(err);
+                }
+            }
+            if next < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            cur = OwnedDirFd(next);
+        }
+        if create {
+            // SAFETY: 对已校验非符号链接的叶目录 fd 直接 fchmod/fchown（若为 O_PATH 则内核安全返回 EBADF 并忽略）
+            unsafe {
+                if created_leaf {
+                    let _ = libc::fchmod(cur.0, dir_mode as libc::mode_t);
+                }
+                #[cfg(target_os = "android")]
+                if _chown_shell {
+                    let _ = libc::fchown(cur.0, ANDROID_SHELL_UID, ANDROID_SHELL_UID);
                 }
             }
         }
-        Err(e) => return Err(e),
-    }
-    Ok(())
+        cur
+    };
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let dir_fd = {
+        if create {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "output dir is a symlink or non-directory",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(dir)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let cdir = CString::new(dir.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in dir path"))?;
+        let fd = unsafe {
+            libc::open(
+                cdir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if create {
+            unsafe {
+                libc::fchmod(fd, dir_mode as libc::mode_t);
+            }
+        }
+        OwnedDirFd(fd)
+    };
+
+    Ok(dir_fd)
 }
 
-/// 打开唯一、非符号链接、原子新建的临时文件（`O_CREAT | O_EXCL | O_NOFOLLOW`）
-fn create_unique_tmp_file(
-    dir: &Path,
+/// Companion 侧安全读取控制文件（逐级 `O_DIRECTORY | O_NOFOLLOW` + `O_NONBLOCK | O_CLOEXEC` + 普通文件检查 + 64B 上限）
+fn read_control_file_nofollow(path: &Path) -> Option<(u64, String)> {
+    use std::os::unix::io::FromRawFd;
+    use std::time::UNIX_EPOCH;
+
+    let parent = path.parent()?;
+    let leaf = path.file_name()?;
+    let dir_fd = open_real_directory_fd(parent, false, 0, false).ok()?;
+    let cleaf = CString::new(leaf.as_encoded_bytes()).ok()?;
+    // SAFETY: dir_fd 为已验证无符号链接目录，O_NONBLOCK 杜绝 FIFO 阻塞 Root Companion
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.0,
+            cleaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut buf = [0u8; MAX_IPC_CONTROL_BYTES];
+    let n = file.read(&mut buf).ok()?;
+    Some((stamp, String::from_utf8_lossy(&buf[..n]).into_owned()))
+}
+
+/// 在已验证 `dir_fd` 内以 `openat(O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)` 原子新建临时文件
+fn create_unique_tmp_file_in_dir(
+    dir_fd: c_int,
     safe_filename: &str,
     file_mode: u32,
     _chown_shell: bool,
-) -> io::Result<(std::fs::File, PathBuf)> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+) -> io::Result<(std::fs::File, CString)> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let pid = std::process::id();
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".{safe_filename}.{pid}.{seq}.tmp"));
+    let tmp_name = format!(".{safe_filename}.{pid}.{seq}.tmp");
+    let ctmp = CString::new(tmp_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in tmp name"))?;
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(file_mode).custom_flags(libc::O_NOFOLLOW);
+    // SAFETY: dir_fd 已验证为真实目录，O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC 杜绝符号链接和竞争
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            ctmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            file_mode as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    let file = opts.open(&tmp_path)?;
+    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: 对已打开的 fd 直接 fchmod/fchown，完全不受路径竞争与符号链接影响
-        unsafe {
-            libc::fchmod(file.as_raw_fd(), file_mode as libc::mode_t);
-            #[cfg(target_os = "android")]
-            if _chown_shell {
-                libc::fchown(file.as_raw_fd(), ANDROID_SHELL_UID, ANDROID_SHELL_UID);
-            }
+    // SAFETY: 对已打开的 fd 直接 fchmod/fchown，完全不受路径竞争与符号链接影响
+    unsafe {
+        libc::fchmod(file.as_raw_fd(), file_mode as libc::mode_t);
+        #[cfg(target_os = "android")]
+        if _chown_shell {
+            libc::fchown(file.as_raw_fd(), ANDROID_SHELL_UID, ANDROID_SHELL_UID);
         }
     }
 
-    Ok((file, tmp_path))
+    Ok((file, ctmp))
 }
 
-/// 流式从 socket 读取 `total_len` 字节并原子落盘（固定 64 KiB 栈/堆缓冲，杜绝 64 MiB 堆峰值）
+/// 流式从 socket 读取 `total_len` 字节并在 `dir_fd` 内原子落盘（`openat` + `renameat`，零中间符号链接 TOCTOU）
 fn stream_fd_to_file_atomically(
     src_fd: c_int,
     total_len: usize,
@@ -522,11 +771,14 @@ fn stream_fd_to_file_atomically(
     file_mode: u32,
     chown_shell: bool,
 ) -> bool {
-    if ensure_real_directory(dir, dir_mode, chown_shell).is_err() {
+    let Ok(dir_fd) = open_real_directory_fd(dir, true, dir_mode, chown_shell) else {
         return false;
-    }
-    let Ok((mut file, tmp_path)) =
-        create_unique_tmp_file(dir, safe_filename, file_mode, chown_shell)
+    };
+    let Ok(cfinal) = CString::new(safe_filename.as_bytes()) else {
+        return false;
+    };
+    let Ok((mut file, ctmp)) =
+        create_unique_tmp_file_in_dir(dir_fd.0, safe_filename, file_mode, chown_shell)
     else {
         return false;
     };
@@ -539,24 +791,81 @@ fn stream_fd_to_file_atomically(
             || file.write_all(&buf[..want]).is_err()
         {
             drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
+            unsafe {
+                libc::unlinkat(dir_fd.0, ctmp.as_ptr(), 0);
+            }
             return false;
         }
         rem -= want;
     }
     if file.flush().is_err() {
         drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
+        unsafe {
+            libc::unlinkat(dir_fd.0, ctmp.as_ptr(), 0);
+        }
         return false;
     }
     drop(file);
 
-    let final_path = dir.join(safe_filename);
-    if std::fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    // SAFETY: 同一已校验 dir_fd 内原子 renameat，彻底消除路径级符号链接置换竞争
+    if unsafe { libc::renameat(dir_fd.0, ctmp.as_ptr(), dir_fd.0, cfinal.as_ptr()) } != 0 {
+        unsafe {
+            libc::unlinkat(dir_fd.0, ctmp.as_ptr(), 0);
+        }
         return false;
     }
     true
+}
+
+/// 打开应用沙盒自有的私有缓存目录 FD（专供 `untrusted_app` 进程内降级落盘）
+///
+/// Android 15 SELinux 策略对 `untrusted_app` 仅授予 `/`、`/data`、`/data/user` 的 `dir { search }` 权限，
+/// 不允许哪怕带 `O_PATH` 的 `open("/")`；因此不能走 Root Companion 用的逐级 `open_real_directory_fd`，
+/// 而是在校验目标路径非符号链接后直接 `open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`。
+/// 随后仍在该 `dir_fd` 内通过 `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` + `renameat` 原子落盘。
+fn open_app_owned_directory_fd(dir: &Path, dir_mode: u32) -> io::Result<OwnedDirFd> {
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must be absolute",
+        ));
+    }
+    let mut created = false;
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fallback output dir is a symlink or non-directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+            created = true;
+        }
+        Err(e) => return Err(e),
+    }
+
+    let cdir = CString::new(dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in dir path"))?;
+    // SAFETY: 直接打开叶目录本身，O_DIRECTORY | O_NOFOLLOW 拒绝叶目录为符号链接
+    let fd = unsafe {
+        libc::open(
+            cdir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if created {
+        // SAFETY: 对新建目录 fd 设置私有权限（失败不致命，继续落盘）
+        unsafe {
+            let _ = libc::fchmod(fd, dir_mode as libc::mode_t);
+        }
+    }
+    Ok(OwnedDirFd(fd))
 }
 
 /// 内存切片直接原子落盘（用于 app 私有缓存降级路径，权限 `0700`/`0600`）
@@ -566,26 +875,28 @@ fn write_rtrace_atomically(
     payload: &[u8],
     dir_mode: u32,
     file_mode: u32,
-) -> bool {
-    if ensure_real_directory(dir, dir_mode, false).is_err() {
-        return false;
-    }
-    let Ok((mut file, tmp_path)) = create_unique_tmp_file(dir, safe_filename, file_mode, false)
-    else {
-        return false;
-    };
-    if file.write_all(payload).is_err() || file.flush().is_err() {
+) -> io::Result<()> {
+    let dir_fd = open_app_owned_directory_fd(dir, dir_mode)?;
+    let cfinal = CString::new(safe_filename.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in filename"))?;
+    let (mut file, ctmp) =
+        create_unique_tmp_file_in_dir(dir_fd.0, safe_filename, file_mode, false)?;
+    if let Err(err) = file.write_all(payload).and_then(|_| file.flush()) {
         drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
+        unsafe {
+            libc::unlinkat(dir_fd.0, ctmp.as_ptr(), 0);
+        }
+        return Err(err);
     }
     drop(file);
-    let final_path = dir.join(safe_filename);
-    if std::fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
+    if unsafe { libc::renameat(dir_fd.0, ctmp.as_ptr(), dir_fd.0, cfinal.as_ptr()) } != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir_fd.0, ctmp.as_ptr(), 0);
+        }
+        return Err(err);
     }
-    true
+    Ok(())
 }
 
 // ============================================================================
@@ -650,6 +961,29 @@ unsafe fn jstring_to_rust(env: *mut c_void, jstr: *mut c_void) -> Option<String>
     Some(s)
 }
 
+/// 为客户端 Companion socket 强制设置 `FD_CLOEXEC` 与收发超时（防子进程继承权限 FD 及 Companion 阻塞导致 App ANR）
+unsafe fn harden_companion_client_fd(cfd: c_int) {
+    let _ = libc::fcntl(cfd, libc::F_SETFD, libc::FD_CLOEXEC);
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    let _ = libc::setsockopt(
+        cfd,
+        libc::SOL_SOCKET,
+        libc::SO_RCVTIMEO,
+        &tv as *const libc::timeval as *const c_void,
+        std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+    );
+    let _ = libc::setsockopt(
+        cfd,
+        libc::SOL_SOCKET,
+        libc::SO_SNDTIMEO,
+        &tv as *const libc::timeval as *const c_void,
+        std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+    );
+}
+
 #[inline]
 unsafe fn request_dlclose(api: *mut ApiTable) {
     if !api.is_null() {
@@ -707,6 +1041,7 @@ unsafe extern "C" fn on_pre_app_specialize(
             request_dlclose(state.api);
             return;
         }
+        harden_companion_client_fd(cfd);
 
         let cfg_json = match ipc_client_fetch_config(cfd, &proc_name) {
             Ok(Some(json)) => json,
@@ -731,6 +1066,8 @@ unsafe extern "C" fn on_pre_app_specialize(
         if exempted {
             if let Ok(mut g) = state.companion_fd.lock() {
                 *g = Some(cfd);
+            } else {
+                libc::close(cfd);
             }
         } else {
             libc::close(cfd);
@@ -795,25 +1132,81 @@ unsafe extern "C" fn on_post_app_specialize(
             if let Some(connect) = api.connect_companion {
                 let cfd = connect(api.impl_);
                 if cfd >= 0 {
+                    harden_companion_client_fd(cfd);
                     match ipc_client_fetch_config(cfd, &proc_name) {
                         Ok(Some(_)) => {
                             if let Ok(mut g) = companion_fd_arc.lock() {
                                 *g = Some(cfd);
+                                log_info(&format!(
+                                    "reconnected companion in postAppSpecialize for `{proc_name}` (fd={cfd})"
+                                ));
+                            } else {
+                                libc::close(cfd);
                             }
-                            log_info(&format!(
-                                "reconnected companion in postAppSpecialize for `{proc_name}` (fd={cfd})"
-                            ));
                         }
                         _ => {
                             libc::close(cfd);
+                            log_warn(&format!(
+                                "postAppSpecialize companion auth failed for `{proc_name}`; using app cache fallback"
+                            ));
                         }
                     }
+                } else {
+                    log_warn(&format!(
+                        "postAppSpecialize companion reconnect unavailable for `{proc_name}`; traces & control will use app cache fallback"
+                    ));
                 }
             }
         }
 
+        let has_companion = companion_fd_arc
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+
         let rt = crate::hybrid::HybridRuntime::global();
         rt.set_config(cfg.clone());
+        // 本地控制开关路径：
+        // - 若 config.control_file 为空或指向仅 Root/Shell 可访问目录（/data/adb 或 /data/local/tmp），
+        //   应用沙盒内统一轮询私有 `<app_data>/cache/runidbg/control`（避免每 200ms 触发 SELinux AVC 审计日志），
+        //   当 Companion 通道可用时再额外轮询 Root 侧 control 文件。
+        let ctrl_trimmed = cfg.control_file.trim();
+        let ctrl_is_privileged = ctrl_trimmed.starts_with("/data/adb/")
+            || ctrl_trimmed.starts_with("/data/local/tmp/");
+        if ctrl_trimmed.is_empty() || ctrl_is_privileged {
+            rt.set_control_file(
+                fallback_dir
+                    .as_ref()
+                    .map(|dir| PathBuf::from(dir).join("control")),
+            );
+        }
+        // Root Companion 控制开关轮询器（仅在通道已建立时挂载；断连后返回 Busy 保持最后已知状态，绝不误判为控制文件已删除）
+        if has_companion {
+            let companion_fd_for_ctrl = Arc::clone(&companion_fd_arc);
+            rt.set_control_poller(Some(Arc::new(move || {
+                let Ok(mut fd_guard) = companion_fd_for_ctrl.try_lock() else {
+                    return crate::hybrid::ControlPollState::Busy;
+                };
+                let Some(cfd) = *fd_guard else {
+                    return crate::hybrid::ControlPollState::Busy;
+                };
+                match ipc_client_poll_control(cfd) {
+                    Ok(Some((stamp, content))) => {
+                        crate::hybrid::ControlPollState::Present { stamp, content }
+                    }
+                    Ok(None) => crate::hybrid::ControlPollState::Absent,
+                    Err(_) => {
+                        libc::close(cfd);
+                        *fd_guard = None;
+                        crate::hybrid::ControlPollState::Busy
+                    }
+                }
+            })));
+        } else {
+            rt.set_control_poller(None);
+        }
+        // 启动时立刻读取一次控制文件（支持在启动 App 前预先写入 stop/start）
+        rt.poll_recording_switch_now();
         rt.set_svc_handler(Some(crate::android::svc::build_android_svc_handler(
             cfg.stealth,
         )));
@@ -854,19 +1247,24 @@ unsafe extern "C" fn on_post_app_specialize(
             }
             if !written_via_ipc {
                 if let Some(ref dir) = fallback_dir {
-                    if write_rtrace_atomically(
+                    match write_rtrace_atomically(
                         Path::new(dir),
                         &filename,
                         &ev.rtrace_bytes,
                         0o700,
                         0o600,
                     ) {
-                        log_info(&format!(
-                            "saved trace to app cache fallback: {dir}/{filename} ({} B)",
-                            ev.rtrace_bytes.len()
-                        ));
-                    } else {
-                        log_warn(&format!("failed to save trace {filename} to fallback {dir}"));
+                        Ok(()) => {
+                            log_info(&format!(
+                                "saved trace to app cache fallback: {dir}/{filename} ({} B)",
+                                ev.rtrace_bytes.len()
+                            ));
+                        }
+                        Err(err) => {
+                            log_warn(&format!(
+                                "failed to save trace {filename} to fallback {dir}: {err}"
+                            ));
+                        }
                     }
                 }
             }
@@ -1069,6 +1467,100 @@ mod tests {
 
         let saved = out_dir.join("evil_test_hit1.rtrace");
         assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_companion_poll_control_ipc_over_socketpair() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "runidbg_companion_ctrl_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let ctrl_path = tmp_dir.join("control");
+        let out_dir = tmp_dir.join("out");
+        let cfg_text = format!(
+            r#"{{
+                "package_name": "com.example.ctrl",
+                "start_paused": true,
+                "output_dir": "{}"
+            }}"#,
+            out_dir.display()
+        );
+        std::fs::write(&cfg_path, &cfg_text).unwrap();
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let (client_fd, server_fd) = (fds[0], fds[1]);
+        let cfg_c = cfg_path.clone();
+        let out_c = out_dir.clone();
+        let server = std::thread::spawn(move || {
+            run_companion_session(server_fd, &cfg_c, &out_c);
+            unsafe {
+                libc::close(server_fd);
+            }
+        });
+
+        // 鉴权
+        assert!(ipc_client_fetch_config(client_fd, "com.example.ctrl")
+            .unwrap()
+            .is_some());
+
+        // 1. 控制文件不存在 -> None
+        assert_eq!(ipc_client_poll_control(client_fd).unwrap(), None);
+
+        // 2. 写入 start -> Some((stamp, "start\n"))
+        std::fs::write(&ctrl_path, "start\n").unwrap();
+        let got = ipc_client_poll_control(client_fd)
+            .unwrap()
+            .expect("control should exist");
+        assert_eq!(got.1, "start\n");
+
+        // 3. 改写 stop -> Some((stamp, "stop\n"))
+        std::fs::write(&ctrl_path, "stop\n").unwrap();
+        let got2 = ipc_client_poll_control(client_fd)
+            .unwrap()
+            .expect("control should exist");
+        assert_eq!(got2.1, "stop\n");
+
+        // 4. 删除 -> None
+        std::fs::remove_file(&ctrl_path).unwrap();
+        assert_eq!(ipc_client_poll_control(client_fd).unwrap(), None);
+
+        unsafe {
+            libc::close(client_fd);
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_write_rtrace_atomically_creates_dir_and_rejects_symlink() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "runidbg_fallback_write_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let nested = tmp_dir.join("cache").join("runidbg");
+        write_rtrace_atomically(&nested, "sample_hit1.rtrace", b"RTRC_OK", 0o700, 0o600)
+            .expect("app-owned fallback write should create dir and write file");
+        assert_eq!(
+            std::fs::read(nested.join("sample_hit1.rtrace")).unwrap(),
+            b"RTRC_OK"
+        );
+
+        // 符号链接目标目录必须被拒绝
+        let sym_dir = tmp_dir.join("sym_runidbg");
+        std::os::unix::fs::symlink(&nested, &sym_dir).unwrap();
+        let err = write_rtrace_atomically(&sym_dir, "evil.rtrace", b"BAD", 0o700, 0o600)
+            .expect_err("symlink fallback dir must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use runidbg_arm64_emu_tracer::tracer::{
-    decode_instruction_with_reg, format_ascii_hint, BinaryTracer, TraceReader,
+    decode_instruction_with_options, format_ascii_hint, format_strings_report,
+    parse_elf_source_spec, BinaryTracer, ElfSymbolSource, FuncIdentifyOptions, FuncSortBy,
+    StringScanOptions, StringSortBy, SymbolResolver, TraceReader,
 };
 
 fn parse_u64_hex_or_dec(s: &str) -> Result<u64> {
@@ -111,9 +113,13 @@ fn print_usage() {
            runidbg-cli tape info <file.rtape>                                                 查看 .rtape 磁带检查点、时间轴事件与压缩统计\n\
            runidbg-cli asm \"<insns>\" [--pc <hex>]                                             使用内置 good64 汇编器将 ARM64 汇编转为机器码并反汇编校验\n\
            runidbg-cli init-types [dir]                                                       生成 runidbg.d.ts 类型声明\n\
-           runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--base <hex>] [--skip N] [--limit N]\n\
-           runidbg-cli search|find <trace.idx> [--ext <trace.ext>] [--base <hex>] [--val <hex>] [--addr <hex> [--len N]] [--pc <hex>]\n\
+           runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--skip N] [--limit N]\n\
+           runidbg-cli search|find <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--val <hex>] [--addr <hex> [--len N]] [--pc <hex>]\n\
                      [--ascii <text>] [--bytes <hex>] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--limit N]\n\
+           runidbg-cli strings <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--min-len N] [--max-len N]\n\
+                     [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--utf16] [--filter <text>] [--sort seq|hits|len] [--limit N]\n\
+           runidbg-cli funcs <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--seq-range <start>..<end>]\n\
+                     [--min-calls N] [--min-insns N] [--sort insns|calls|seq|addr] [--limit|--top N]\n\
            runidbg-cli mem <trace.idx> --addr <hex> --len <N> [--at <seq>] [--ext <trace.ext>] [--hex|--hexdump|--out <file.bin>]\n\
            runidbg-cli diff <a.idx> <b.idx> [--ext-a <a.ext>] [--ext-b <b.ext>] [--base <hex>] [--limit N]\n\
                      [--target-addr <hex> [--len N] [--max-insns N]]\n\
@@ -124,9 +130,9 @@ fn print_usage() {
            runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--bc-reg <x23>] [--bc-deref]\n\
                      [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8]\n\
                      [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--limit N] [--max-insns N]\n\
-           runidbg-cli stats <trace.idx> [--base <hex>] [--top N]\n\
-           runidbg-cli calltree <trace.idx> [--base <hex>] [--max-depth N] [--min-insns N]\n\
-           runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--base <hex>]\n\
+           runidbg-cli stats <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--top N]\n\
+           runidbg-cli calltree <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--max-depth N] [--min-insns N]\n\
+           runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
            runidbg-cli ui <trace.idx|.rtrace|file.rtape> [--ext <trace.ext>] [--base <hex>] [--listen 127.0.0.1:8088] [--open]\n\
            runidbg-cli export-ida <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
            runidbg-cli export-bn  <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
@@ -548,6 +554,21 @@ fn take_flag_value<'a>(
     flag: &str,
 ) -> Result<&'a str> {
     if *i + 1 >= args.len() || args[*i + 1].starts_with("--") {
+        bail!("{cmd} 参数 `{flag}` 缺少参数值");
+    }
+    let val = args[*i + 1].as_str();
+    *i += 2;
+    Ok(val)
+}
+
+/// 自由文本参数读取（允许搜索串以 `--` 开头，例如 `--filter "-----BEGIN"` 或 `--ascii "--boundary"`）
+fn take_raw_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    cmd: &str,
+    flag: &str,
+) -> Result<&'a str> {
+    if *i + 1 >= args.len() {
         bail!("{cmd} 参数 `{flag}` 缺少参数值");
     }
     let val = args[*i + 1].as_str();
@@ -1526,6 +1547,192 @@ fn mem_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn strings_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli strings <trace.idx|.rtrace> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
+                   [--min-len N] [--max-len N] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--utf16]\n\
+                   [--filter <substr>] [--sort seq|hits|len] [--limit N]";
+    if args.is_empty() {
+        bail!("{usage}");
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let idx_path = PathBuf::from(&args[0]);
+    let mut ext_path: Option<PathBuf> = None;
+    let mut base_addr: u64 = 0;
+    let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
+    let mut opts = StringScanOptions::default();
+    let mut only_writes = false;
+    let mut only_reads = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ext" => {
+                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "strings", "--ext")?));
+            }
+            "--base" => {
+                base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "strings", "--base")?)?;
+            }
+            "--elf" => {
+                let spec = take_flag_value(args, &mut i, "strings", "--elf")?;
+                elf_sources.push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            "--min-len" => {
+                opts.min_len = take_flag_value(args, &mut i, "strings", "--min-len")?
+                    .parse::<usize>()
+                    .context("无效的 --min-len 值")?
+                    .clamp(2, 64);
+            }
+            "--max-len" => {
+                opts.max_len = take_flag_value(args, &mut i, "strings", "--max-len")?
+                    .parse::<usize>()
+                    .context("无效的 --max-len 值")?
+                    .clamp(2, 4096);
+            }
+            "--seq-range" => {
+                let (s, e) = parse_seq_range(take_flag_value(args, &mut i, "strings", "--seq-range")?)?;
+                opts.min_seq = s.map(|v| v.min(u32::MAX as usize) as u32);
+                opts.max_seq = e.map(|v| v.min(u32::MAX as usize) as u32);
+            }
+            "--only-writes" => {
+                only_writes = true;
+                i += 1;
+            }
+            "--only-reads" => {
+                only_reads = true;
+                i += 1;
+            }
+            "--no-hle" => {
+                opts.include_hle = false;
+                i += 1;
+            }
+            "--utf16" => {
+                opts.include_utf16 = true;
+                i += 1;
+            }
+            "--filter" => {
+                opts.filter = Some(take_raw_flag_value(args, &mut i, "strings", "--filter")?.to_string());
+            }
+            "--sort" => {
+                opts.sort_by = match take_flag_value(args, &mut i, "strings", "--sort")? {
+                    "seq" | "first" => StringSortBy::FirstSeq,
+                    "hits" | "count" => StringSortBy::Hits,
+                    "len" | "length" => StringSortBy::Length,
+                    other => bail!("strings 无效 --sort 值: {other}（支持 seq|hits|len）"),
+                };
+            }
+            "--limit" => {
+                let lim: usize = take_flag_value(args, &mut i, "strings", "--limit")?
+                    .parse()
+                    .context("无效的 --limit 值")?;
+                if lim == 0 {
+                    bail!("strings 参数 --limit 必须 >= 1");
+                }
+                opts.limit = lim;
+            }
+            other => bail!("strings 未知参数: {other}"),
+        }
+    }
+    if only_writes && only_reads {
+        bail!("--only-writes 与 --only-reads 互斥，请只提供其中一个");
+    }
+    if only_writes {
+        opts.include_reads = false;
+    }
+    if only_reads {
+        opts.include_writes = false;
+    }
+    if ext_path.is_none() {
+        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
+    }
+    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    warn_if_missing_ext(&reader, &idx_path);
+    let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
+    for src in &elf_sources {
+        resolver.load_elf(&src.path, src.base_override)?;
+    }
+    let hits = reader.scan_strings(&opts);
+    print!("{}", format_strings_report(&hits, &resolver, reader.len(), reader.ext_len()));
+    Ok(())
+}
+
+fn funcs_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli funcs <trace.idx|.rtrace> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
+                   [--seq-range <start>..<end>] [--min-calls N] [--min-insns N] [--sort insns|calls|seq|addr] [--limit|--top N]";
+    if args.is_empty() {
+        bail!("{usage}");
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let idx_path = PathBuf::from(&args[0]);
+    let mut ext_path: Option<PathBuf> = None;
+    let mut opts = FuncIdentifyOptions::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ext" => {
+                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "funcs", "--ext")?));
+            }
+            "--base" => {
+                opts.base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "funcs", "--base")?)?;
+            }
+            "--elf" => {
+                let spec = take_flag_value(args, &mut i, "funcs", "--elf")?;
+                opts.elf_sources
+                    .push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            "--seq-range" => {
+                let (s, e) = parse_seq_range(take_flag_value(args, &mut i, "funcs", "--seq-range")?)?;
+                opts.min_seq = s.map(|v| v.min(u32::MAX as usize) as u32);
+                opts.max_seq = e.map(|v| v.min(u32::MAX as usize) as u32);
+            }
+            "--min-calls" => {
+                opts.min_calls = take_flag_value(args, &mut i, "funcs", "--min-calls")?
+                    .parse()
+                    .context("无效的 --min-calls 值")?;
+            }
+            "--min-insns" => {
+                opts.min_insns = take_flag_value(args, &mut i, "funcs", "--min-insns")?
+                    .parse()
+                    .context("无效的 --min-insns 值")?;
+            }
+            "--sort" => {
+                opts.sort_by = match take_flag_value(args, &mut i, "funcs", "--sort")? {
+                    "insns" | "hot" => FuncSortBy::TotalInsns,
+                    "calls" | "count" => FuncSortBy::Calls,
+                    "seq" | "first" => FuncSortBy::FirstSeq,
+                    "addr" | "pc" => FuncSortBy::Addr,
+                    other => bail!("funcs 无效 --sort 值: {other}（支持 insns|calls|seq|addr）"),
+                };
+            }
+            "--limit" | "--top" => {
+                let flag = args[i].as_str();
+                let lim: usize = take_flag_value(args, &mut i, "funcs", flag)?
+                    .parse()
+                    .context("无效的 --limit/--top 值")?;
+                if lim == 0 {
+                    bail!("funcs 参数 {flag} 必须 >= 1");
+                }
+                opts.limit = lim;
+            }
+            other => bail!("funcs 未知参数: {other}"),
+        }
+    }
+    if ext_path.is_none() {
+        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
+    }
+    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    warn_if_missing_ext(&reader, &idx_path);
+    let (report, resolver) = reader.identify_functions(&opts)?;
+    print!("{}", report.format_summary(&resolver));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let raw_args: Vec<String> = env::args().collect();
     let mut log_level: Option<String> = None;
@@ -1579,6 +1786,8 @@ fn main() -> Result<()> {
         "decompile" => return decompile_command(&args[2..]),
         "vm" => return vm_command(&args[2..]),
         "mem" => return mem_command(&args[2..]),
+        "strings" => return strings_command(&args[2..]),
+        "funcs" | "functions" => return funcs_command(&args[2..]),
         "pack" => return pack_command(&args[2..]),
         "unpack" => return unpack_command(&args[2..]),
         "ui" => return ui_command(&args[2..]),
@@ -1611,6 +1820,8 @@ fn main() -> Result<()> {
     let mut ascii_filter: Option<String> = None;
     let mut bytes_filter: Option<Vec<u8>> = None;
     let mut base_addr: u64 = 0;
+    let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
+    let mut show_opcode = false;
     let mut top_n: usize = 20;
     let mut max_depth: usize = 4;
     let mut min_insns: usize = 1000;
@@ -1688,7 +1899,7 @@ fn main() -> Result<()> {
                 )?)?);
             }
             "--ascii" => {
-                ascii_filter = Some(take_flag_value(&args, &mut i, cmd, "--ascii")?.to_string());
+                ascii_filter = Some(take_raw_flag_value(&args, &mut i, cmd, "--ascii")?.to_string());
             }
             "--bytes" => {
                 bytes_filter = Some(parse_hex_bytes(take_flag_value(
@@ -1699,6 +1910,14 @@ fn main() -> Result<()> {
                 base_addr = parse_u64_hex_or_dec(take_flag_value(
                     &args, &mut i, cmd, "--base",
                 )?)?;
+            }
+            "--elf" => {
+                let spec = take_flag_value(&args, &mut i, cmd, "--elf")?;
+                elf_sources.push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            "--opcode" | "--opcodes" => {
+                show_opcode = true;
+                i += 1;
             }
             "--top" => {
                 top_n = take_flag_value(&args, &mut i, cmd, "--top")?
@@ -1734,20 +1953,19 @@ fn main() -> Result<()> {
         }
     }
 
-    let format_rel = |pc: u64| -> String {
-        if base_addr != 0 && pc >= base_addr {
-            format!(" [+0x{:x}]", pc - base_addr)
-        } else {
-            String::new()
-        }
-    };
+    let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
+    for src in &elf_sources {
+        resolver.load_elf(&src.path, src.base_override)?;
+    }
+    let format_rel = |pc: u64| -> String { resolver.format_rel_and_sym(pc) };
 
     match cmd {
         "dump" => {
             println!(
-                "# trace.idx: {} 条指令 | trace.ext: {} 条扩展事件",
+                "# trace.idx: {} 条指令 | trace.ext: {} 条扩展事件 | 模块表: {} 个",
                 reader.len(),
-                reader.ext_len()
+                reader.ext_len(),
+                resolver.modules().len()
             );
             let end = reader.len().min(skip.saturating_add(limit));
             for idx in skip..end {
@@ -1759,7 +1977,7 @@ fn main() -> Result<()> {
                     println!(
                         "#{idx:06}{} {}",
                         format_rel(pc),
-                        decode_instruction_with_reg(pc, op, primary)
+                        decode_instruction_with_options(pc, op, primary, show_opcode)
                     );
                     for &(reg_id, reg_val) in deltas.iter().skip(1) {
                         let name = if reg_id == 31 {
@@ -1823,7 +2041,7 @@ fn main() -> Result<()> {
                     println!(
                         "#{idx:06}{} {}",
                         format_rel(pc),
-                        decode_instruction_with_reg(pc, op, Some((reg_id, target)))
+                        decode_instruction_with_options(pc, op, Some((reg_id, target)), show_opcode)
                     );
                 }
                 if reader.has_ext() {
@@ -1935,7 +2153,7 @@ fn main() -> Result<()> {
                                 println!(
                                     "#{idx:06}{} {}",
                                     format_rel(pc),
-                                    decode_instruction_with_reg(pc, op, primary)
+                                    decode_instruction_with_options(pc, op, primary, show_opcode)
                                 );
                             }
                             count += 1;

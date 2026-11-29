@@ -922,13 +922,39 @@
           },
         },
         trace: {
-          start(traceOpts = {}) {
-            const output = traceOpts.output ? String(traceOpts.output) : "";
-            const level = traceOpts.level ? String(traceOpts.level) : "reg_delta";
-            const start = traceOpts.start !== undefined ? toAddr(traceOpts.start) : 0;
-            const end = traceOpts.end !== undefined ? toAddr(traceOpts.end) : -1;
-            const capacity = traceOpts.capacity !== undefined ? Number(traceOpts.capacity) : 262144;
-            __native.traceStart(emuId, output, level, start, end, capacity);
+          start(traceOpts) {
+            if (
+              traceOpts !== undefined &&
+              traceOpts !== null &&
+              (typeof traceOpts !== "object" || Array.isArray(traceOpts))
+            ) {
+              throw new TypeError("emu.trace.start(opts) 参数 opts 必须为普通对象");
+            }
+            const o = traceOpts || {};
+            if (o.paused !== undefined && typeof o.paused !== "boolean") {
+              throw new TypeError("emu.trace.start({ paused }) 必须为布尔值");
+            }
+            const payload = {
+              output: o.output !== undefined && o.output !== null ? String(o.output) : "",
+              level: o.level !== undefined && o.level !== null ? String(o.level) : "reg_delta",
+              capacity: o.capacity !== undefined && o.capacity !== null ? Number(o.capacity) : 262144,
+              paused: o.paused === true,
+            };
+            if (o.start !== undefined && o.start !== null) payload.start = o.start;
+            if (o.end !== undefined && o.end !== null) payload.end = o.end;
+            __native.traceStart(emuId, payload);
+          },
+          pause() {
+            __native.traceSetActive(emuId, false);
+          },
+          resume() {
+            __native.traceSetActive(emuId, true);
+          },
+          setActive(enabled) {
+            return Boolean(__native.traceSetActive(emuId, Boolean(enabled)));
+          },
+          isActive() {
+            return Boolean(__native.traceIsActive(emuId));
           },
           stop() {
             const stats = __native.traceStop(emuId);
@@ -1560,6 +1586,28 @@
         },
         vmAnalyze(opts) {
           return __native.traceVmAnalyze(traceId, opts || {});
+        },
+        modules() {
+          return __native.traceModules(traceId);
+        },
+        resolveAddr(pc, fallbackBase) {
+          return __native.traceResolveAddr(
+            traceId,
+            pc,
+            fallbackBase !== undefined && fallbackBase !== null ? fallbackBase : null
+          );
+        },
+        scanStrings(opts) {
+          if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+            throw new TypeError("trace.scanStrings(opts) 参数 opts 必须为普通对象");
+          }
+          return __native.traceScanStrings(traceId, opts || {});
+        },
+        identifyFunctions(opts) {
+          if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+            throw new TypeError("trace.identifyFunctions(opts) 参数 opts 必须为普通对象");
+          }
+          return __native.traceIdentifyFunctions(traceId, opts || {});
         },
         close() {
           return __native.traceClose(traceId);

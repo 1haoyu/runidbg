@@ -11,8 +11,14 @@
   ],
   "trace_level": "full",
   "max_insns": 500000,
+  "skip_hits": 0,
   "max_hits": 4,
+  "skip_reentrant": true,
   "max_reentry_depth": 8,
   "stealth": true,
+  "start_paused": false,
+  "control_file": "",
+  "error_fallback": "native",
+  "shadow_return": false,
   "output_dir": "/data/local/tmp/runidbg"
 }

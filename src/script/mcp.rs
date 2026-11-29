@@ -1,11 +1,16 @@
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use crate::script::JsSession;
-use crate::tracer::{decode_instruction_with_reg, format_ascii_hint, BinaryTracer, TraceReader};
+use crate::tracer::{
+    decode_instruction_with_options, format_ascii_hint, format_strings_report,
+    parse_elf_source_spec, BinaryTracer, FuncIdentifyOptions, FuncSortBy, StringScanOptions,
+    StringSortBy, SymbolResolver, TraceReader,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -26,6 +31,7 @@ globalThis.__mcp = {
 /// 让 Claude / Cursor / Antigravity 等 AI Agent 直接驱动 ARM64 `.so` 仿真、Hook、内存扫描与 Trace 分析。
 pub struct McpServer {
     session: JsSession,
+    base_dir: PathBuf,
 }
 
 impl McpServer {
@@ -37,7 +43,34 @@ impl McpServer {
             session.eval_file(script)?;
             let _ = session.take_logs();
         }
-        Ok(Self { session })
+        let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+        Ok(Self {
+            session,
+            base_dir: canon_base,
+        })
+    }
+
+    /// 将相对路径基于 `--cwd` 解析（并校验相对路径不得通过 `..` 逃逸出 `--cwd`）
+    fn resolve_mcp_path(&self, raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(anyhow!("无效的文件路径: {raw:?}"));
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            return Ok(p.to_path_buf());
+        }
+        let joined = self.base_dir.join(p);
+        let canon = fs::canonicalize(&joined).with_context(|| {
+            format!("无法解析工作目录相对路径 `{trimmed}` (cwd={})", self.base_dir.display())
+        })?;
+        if !canon.starts_with(&self.base_dir) {
+            return Err(anyhow!(
+                "相对路径 `{trimmed}` 超出 MCP 工作目录边界 ({})",
+                self.base_dir.display()
+            ));
+        }
+        Ok(canon)
     }
 
     /// 阻塞运行 stdio JSON-RPC 2.0 主循环（每行一个 JSON 消息）
@@ -308,9 +341,15 @@ impl McpServer {
                 Ok(json!({ "result": result, "logs": logs }))
             }
             "trace_inspect" => {
-                let idx_path_str = req_str(args, "idxPath")?;
-                let idx_path = Path::new(idx_path_str);
-                let ext_path = resolve_ext_path(idx_path, args.get("extPath").and_then(Value::as_str));
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = match opt_str_strict(args, "extPath")?.filter(|s| !s.trim().is_empty()) {
+                    Some(s) => Some(self.resolve_mcp_path(s)?),
+                    None => None,
+                };
+                let ext_path = resolve_ext_path(
+                    &idx_path,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
+                );
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("dump");
                 let mut base_addr = args
                     .get("base")
@@ -319,17 +358,17 @@ impl McpServer {
                     .unwrap_or(0);
                 let skip = args.get("skip").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let reader = TraceReader::open(idx_path, ext_path.as_deref())?;
+                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
 
+                let show_opcode = opt_bool_strict(args, "showOpcode")?.unwrap_or(false);
                 let fmt_rel = |pc: u64| -> String {
-                    if base_addr != 0 && pc >= base_addr {
-                        format!(" [+0x{:x}]", pc - base_addr)
-                    } else {
-                        String::new()
-                    }
+                    reader
+                        .format_addr_tag(pc, base_addr)
+                        .map(|t| format!(" [{t}]"))
+                        .unwrap_or_default()
                 };
 
                 let mut lines = Vec::new();
@@ -344,7 +383,12 @@ impl McpServer {
                             lines.push(format!(
                                 "#{idx:06}{} {}",
                                 fmt_rel(pc),
-                                decode_instruction_with_reg(pc, op, Some((reg_id, target)))
+                                decode_instruction_with_options(
+                                    pc,
+                                    op,
+                                    Some((reg_id, target)),
+                                    show_opcode
+                                )
                             ));
                         }
                     }
@@ -410,7 +454,7 @@ impl McpServer {
                                 lines.push(format!(
                                     "#{idx:06}{} {}",
                                     fmt_rel(pc),
-                                    decode_instruction_with_reg(pc, op, primary)
+                                    decode_instruction_with_options(pc, op, primary, show_opcode)
                                 ));
                                 for &(reg_id, reg_val) in deltas.iter().skip(1) {
                                     let name = if reg_id == 31 {
@@ -1022,10 +1066,15 @@ impl McpServer {
                 self.eval_js_value(&code)
             }
             "trace_taint" => {
-                let idx_path = PathBuf::from(req_str(args, "idxPath")?);
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = opt_str_strict(args, "extPath")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
                 let ext_path = resolve_ext_path(
                     &idx_path,
-                    opt_str_strict(args, "extPath")?,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
                 );
                 let mode = opt_str_strict(args, "mode")?
                     .unwrap_or("backward")
@@ -1149,10 +1198,15 @@ impl McpServer {
                 }))
             }
             "trace_query" => {
-                let idx_path = PathBuf::from(req_str(args, "idxPath")?);
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = opt_str_strict(args, "extPath")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
                 let ext_path = resolve_ext_path(
                     &idx_path,
-                    opt_str_strict(args, "extPath")?,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
                 );
                 let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
                 let limit = opt_u64_range(args, "limit", 1, 1000)?.unwrap_or(100) as usize;
@@ -1227,15 +1281,25 @@ impl McpServer {
                 }))
             }
             "trace_diff" => {
-                let idx_a = PathBuf::from(req_str(args, "idxPathA")?);
-                let idx_b = PathBuf::from(req_str(args, "idxPathB")?);
+                let idx_a = self.resolve_mcp_path(req_str(args, "idxPathA")?)?;
+                let idx_b = self.resolve_mcp_path(req_str(args, "idxPathB")?)?;
+                let ext_a_ov = opt_str_strict(args, "extPathA")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
+                let ext_b_ov = opt_str_strict(args, "extPathB")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
                 let ext_a = resolve_ext_path(
                     &idx_a,
-                    opt_str_strict(args, "extPathA")?,
+                    ext_a_ov.as_deref().and_then(|p| p.to_str()),
                 );
                 let ext_b = resolve_ext_path(
                     &idx_b,
-                    opt_str_strict(args, "extPathB")?,
+                    ext_b_ov.as_deref().and_then(|p| p.to_str()),
                 );
                 let limit = opt_u64_range(args, "limit", 1, 500)?.unwrap_or(64) as usize;
                 let ra = TraceReader::open(&idx_a, ext_a.as_deref())?;
@@ -1299,10 +1363,15 @@ impl McpServer {
                 }))
             }
             "trace_vm_analyze" => {
-                let idx_path = PathBuf::from(req_str(args, "idxPath")?);
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = opt_str_strict(args, "extPath")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
                 let ext_path = resolve_ext_path(
                     &idx_path,
-                    opt_str_strict(args, "extPath")?,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
                 );
                 let mut opts = crate::tracer::VmAnalysisOptions::default();
                 if let Some(v) = args.get("dispatcherPc").filter(|v| !v.is_null()) {
@@ -1429,8 +1498,16 @@ impl McpServer {
                 }))
             }
             "trace_decompile" => {
-                let idx_path = PathBuf::from(req_str(args, "idxPath")?);
-                let ext_path = resolve_ext_path(&idx_path, opt_str_strict(args, "extPath")?);
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = opt_str_strict(args, "extPath")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
+                let ext_path = resolve_ext_path(
+                    &idx_path,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
+                );
                 let reg_opt = args.get("reg").filter(|v| !v.is_null());
                 let addr_opt = args.get("addr").filter(|v| !v.is_null());
                 if reg_opt.is_some() && addr_opt.is_some() {
@@ -1559,8 +1636,16 @@ impl McpServer {
                 }))
             }
             "trace_mem" => {
-                let idx_path = PathBuf::from(req_str(args, "idxPath")?);
-                let ext_path = resolve_ext_path(&idx_path, opt_str_strict(args, "extPath")?);
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = opt_str_strict(args, "extPath")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|p| self.resolve_mcp_path(p))
+                    .transpose()?;
+                let ext_path = resolve_ext_path(
+                    &idx_path,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
+                );
                 let addr = parse_addr_val(args.get("addr"))?;
                 let len = opt_u64_range(args, "len", 1, 65536)?.unwrap_or(64) as usize;
                 let at_seq = opt_u64_strict(args, "atSeq")?
@@ -1587,6 +1672,276 @@ impl McpServer {
                     "knownBytes": known,
                     "hex": hex,
                     "missingExtWarning": reader.missing_ext_warning(),
+                }))
+            }
+            "trace_strings" => {
+                const MAX_MCP_ELF_PATHS: usize = 16;
+                const MAX_MCP_SUMMARY_BYTES: usize = 32 * 1024;
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = match opt_str_strict(args, "extPath")?.filter(|s| !s.trim().is_empty()) {
+                    Some(s) => Some(self.resolve_mcp_path(s)?),
+                    None => None,
+                };
+                let ext_path = resolve_ext_path(
+                    &idx_path,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
+                );
+                let base_addr = args
+                    .get("base")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_addr_val(Some(v)))
+                    .transpose()?
+                    .unwrap_or(0);
+                let mut opts = StringScanOptions::default();
+                if let Some(v) = opt_u64_range(args, "minLen", 2, 64)? {
+                    opts.min_len = v as usize;
+                }
+                if let Some(v) = opt_u64_range(args, "maxLen", 2, 4096)? {
+                    opts.max_len = v as usize;
+                }
+                if let Some(v) = opt_u64_strict(args, "minSeq")? {
+                    opts.min_seq = Some(v.min(u32::MAX as u64) as u32);
+                }
+                if let Some(v) = opt_u64_strict(args, "maxSeq")? {
+                    opts.max_seq = Some(v.min(u32::MAX as u64) as u32);
+                }
+                let only_writes = opt_bool_strict(args, "onlyWrites")?.unwrap_or(false);
+                let only_reads = opt_bool_strict(args, "onlyReads")?.unwrap_or(false);
+                if only_writes && only_reads {
+                    return Err(anyhow!("trace_strings 参数 onlyWrites 与 onlyReads 互斥，请只提供其中一个"));
+                }
+                if only_writes {
+                    opts.include_reads = false;
+                }
+                if only_reads {
+                    opts.include_writes = false;
+                    opts.include_hle = false;
+                }
+                if let Some(v) = opt_bool_strict(args, "includeHle")? {
+                    opts.include_hle = v;
+                }
+                if let Some(v) = opt_bool_strict(args, "utf16")? {
+                    opts.include_utf16 = v;
+                }
+                if let Some(s) = opt_str_strict(args, "filter")? {
+                    if !s.trim().is_empty() {
+                        opts.filter = Some(s.to_string());
+                    }
+                }
+                if let Some(s) = opt_str_strict(args, "sort")? {
+                    opts.sort_by = match s {
+                        "seq" | "first" => StringSortBy::FirstSeq,
+                        "hits" | "count" => StringSortBy::Hits,
+                        "len" | "length" => StringSortBy::Length,
+                        other => return Err(anyhow!("trace_strings 无效 sort 值: {other}（支持 seq|hits|len）")),
+                    };
+                }
+                if let Some(v) = opt_u64_range(args, "limit", 1, 500)? {
+                    opts.limit = v as usize;
+                }
+                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
+                if let Some(raw_elfs) = args.get("elfPaths").filter(|v| !v.is_null()) {
+                    let arr = raw_elfs
+                        .as_array()
+                        .ok_or_else(|| anyhow!("trace_strings elfPaths 必须为字符串数组"))?;
+                    if arr.len() > MAX_MCP_ELF_PATHS {
+                        return Err(anyhow!(
+                            "trace_strings elfPaths 数量 {} 超出上限 ({MAX_MCP_ELF_PATHS})",
+                            arr.len()
+                        ));
+                    }
+                    for item in arr {
+                        let spec = item
+                            .as_str()
+                            .ok_or_else(|| anyhow!("trace_strings elfPaths 元素必须为字符串"))?;
+                        let trimmed = spec.trim();
+                        let src = if !trimmed.is_empty()
+                            && self
+                                .resolve_mcp_path(trimmed)
+                                .ok()
+                                .is_some_and(|p| p.is_file())
+                        {
+                            crate::tracer::ElfSymbolSource {
+                                path: self.resolve_mcp_path(trimmed)?,
+                                base_override: None,
+                            }
+                        } else {
+                            let mut parsed =
+                                parse_elf_source_spec(spec).map_err(|e| anyhow!(e))?;
+                            parsed.path = self.resolve_mcp_path(
+                                parsed.path.to_str().ok_or_else(|| anyhow!("无效 ELF 路径编码"))?,
+                            )?;
+                            parsed
+                        };
+                        resolver.load_elf(&src.path, src.base_override)?;
+                    }
+                }
+                let hits = reader.scan_strings(&opts);
+                let summary_slice = &hits[..hits.len().min(60)];
+                let mut summary =
+                    format_strings_report(summary_slice, &resolver, reader.len(), reader.ext_len());
+                if summary.len() > MAX_MCP_SUMMARY_BYTES {
+                    let mut cut = MAX_MCP_SUMMARY_BYTES;
+                    while cut > 0 && !summary.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    summary.truncate(cut);
+                    summary.push_str("\n... (summary truncated)\n");
+                }
+                let items: Vec<Value> = hits
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "value": h.value,
+                            "encoding": h.encoding,
+                            "byteLen": h.byte_len,
+                            "addrHex": format!("0x{:016x}", h.addr),
+                            "firstSeq": h.first_seq,
+                            "lastSeq": h.last_seq,
+                            "firstPcHex": format!("0x{:016x}", h.first_pc),
+                            "location": resolver.resolve_addr(h.first_pc).map(|r| r.format_short()),
+                            "symbol": resolver.resolve_symbol(h.first_pc),
+                            "source": h.source,
+                            "hitCount": h.hit_count,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "count": items.len(),
+                    "missingExtWarning": reader.missing_ext_warning(),
+                    "strings": items,
+                    "summary": summary,
+                }))
+            }
+            "trace_funcs" => {
+                const MAX_MCP_ELF_PATHS: usize = 16;
+                const MAX_MCP_SUMMARY_BYTES: usize = 32 * 1024;
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let ext_override = match opt_str_strict(args, "extPath")?.filter(|s| !s.trim().is_empty()) {
+                    Some(s) => Some(self.resolve_mcp_path(s)?),
+                    None => None,
+                };
+                let ext_path = resolve_ext_path(
+                    &idx_path,
+                    ext_override.as_deref().and_then(|p| p.to_str()),
+                );
+                let mut opts = FuncIdentifyOptions::default();
+                if let Some(v) = args.get("base").filter(|v| !v.is_null()) {
+                    opts.base_addr = parse_addr_val(Some(v))?;
+                }
+                if let Some(raw_elfs) = args.get("elfPaths").filter(|v| !v.is_null()) {
+                    let arr = raw_elfs
+                        .as_array()
+                        .ok_or_else(|| anyhow!("trace_funcs elfPaths 必须为字符串数组"))?;
+                    if arr.len() > MAX_MCP_ELF_PATHS {
+                        return Err(anyhow!(
+                            "trace_funcs elfPaths 数量 {} 超出上限 ({MAX_MCP_ELF_PATHS})",
+                            arr.len()
+                        ));
+                    }
+                    for item in arr {
+                        let spec = item
+                            .as_str()
+                            .ok_or_else(|| anyhow!("trace_funcs elfPaths 元素必须为字符串"))?;
+                        let trimmed = spec.trim();
+                        let src = if !trimmed.is_empty()
+                            && self
+                                .resolve_mcp_path(trimmed)
+                                .ok()
+                                .is_some_and(|p| p.is_file())
+                        {
+                            crate::tracer::ElfSymbolSource {
+                                path: self.resolve_mcp_path(trimmed)?,
+                                base_override: None,
+                            }
+                        } else {
+                            let mut parsed =
+                                parse_elf_source_spec(spec).map_err(|e| anyhow!(e))?;
+                            parsed.path = self.resolve_mcp_path(
+                                parsed.path.to_str().ok_or_else(|| anyhow!("无效 ELF 路径编码"))?,
+                            )?;
+                            parsed
+                        };
+                        opts.elf_sources.push(src);
+                    }
+                }
+                if let Some(v) = opt_u64_strict(args, "minSeq")? {
+                    opts.min_seq = Some(v.min(u32::MAX as u64) as u32);
+                }
+                if let Some(v) = opt_u64_strict(args, "maxSeq")? {
+                    opts.max_seq = Some(v.min(u32::MAX as u64) as u32);
+                }
+                if let Some(v) = opt_u64_range(args, "minCalls", 1, 1_000_000)? {
+                    opts.min_calls = v as usize;
+                }
+                if let Some(v) = opt_u64_strict(args, "minInsns")? {
+                    opts.min_insns = v as usize;
+                }
+                if let Some(s) = opt_str_strict(args, "sort")? {
+                    opts.sort_by = match s {
+                        "insns" | "hot" => FuncSortBy::TotalInsns,
+                        "calls" | "count" => FuncSortBy::Calls,
+                        "seq" | "first" => FuncSortBy::FirstSeq,
+                        "addr" | "pc" => FuncSortBy::Addr,
+                        other => return Err(anyhow!("trace_funcs 无效 sort 值: {other}（支持 insns|calls|seq|addr）")),
+                    };
+                }
+                if let Some(v) = opt_u64_range(args, "limit", 1, 500)? {
+                    opts.limit = v as usize;
+                }
+                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let (report, resolver) = reader.identify_functions(&opts)?;
+                let mut summary = report.format_summary(&resolver);
+                if summary.len() > MAX_MCP_SUMMARY_BYTES {
+                    let mut cut = MAX_MCP_SUMMARY_BYTES;
+                    while cut > 0 && !summary.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    summary.truncate(cut);
+                    summary.push_str("\n... (summary truncated)\n");
+                }
+                let functions: Vec<Value> = report
+                    .functions
+                    .into_iter()
+                    .map(|f| {
+                        json!({
+                            "entryPcHex": format!("0x{:016x}", f.entry_pc),
+                            "module": f.module_name,
+                            "offsetHex": f.module_offset.map(|o| format!("0x{o:x}")),
+                            "symbol": f.symbol_name,
+                            "source": f.source,
+                            "hasPrologue": f.has_prologue,
+                            "callCount": f.call_count,
+                            "totalInsns": f.total_insns,
+                            "minInsns": f.min_insns,
+                            "maxInsns": f.max_insns,
+                            "firstIdx": f.first_idx,
+                            "lastIdx": f.last_idx,
+                            "cryptoTags": f.crypto_tags,
+                        })
+                    })
+                    .collect();
+                let external_calls: Vec<Value> = report
+                    .external_calls
+                    .into_iter()
+                    .map(|e| {
+                        json!({
+                            "name": e.name,
+                            "kind": e.kind,
+                            "callCount": e.call_count,
+                            "firstIdx": e.first_idx,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "scannedInsns": report.scanned_insns,
+                    "loadedElfSymbols": report.loaded_elf_symbols,
+                    "totalIdentified": report.total_identified,
+                    "missingExtWarning": reader.missing_ext_warning(),
+                    "functions": functions,
+                    "externalCalls": external_calls,
+                    "summary": summary,
                 }))
             }
             "emu_asm" => {
@@ -1878,6 +2233,7 @@ fn tool_definitions() -> Value {
                     "addr": { "description": "Target memory address for search_addr (int or '0x...')" },
                     "ascii": { "type": "string", "description": "Target ASCII substring in MemWrite stream for search_ascii" },
                     "bytes": { "type": "string", "description": "Target hex byte sequence in MemWrite stream for search_bytes" },
+                    "showOpcode": { "type": "boolean", "description": "Include 32-bit raw ARM64 opcode hex in dump lines (default false)" },
                     "skip": { "type": "integer", "default": 0 },
                     "limit": { "type": "integer", "default": 50 }
                 }
@@ -2330,6 +2686,51 @@ fn tool_definitions() -> Value {
                     "len": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Byte length to reconstruct (default 64, max 65536)" },
                     "atSeq": { "type": "integer", "minimum": 0, "description": "Optional upper sequence number (default end of trace)" },
                     "at": { "type": "integer", "minimum": 0, "description": "Alias of atSeq" }
+                }
+            }
+        },
+        {
+            "name": "trace_strings",
+            "description": "Replay offline trace .ext memory & HLE events to automatically extract all printable ASCII / UTF-8 / optional UTF-16LE strings with first/last seq, instruction PC (module+offset), and buffer address.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["idxPath"],
+                "properties": {
+                    "idxPath": { "type": "string", "description": "Path to trace.idx or single-file .rtrace archive" },
+                    "extPath": { "type": "string", "description": "Optional trace.ext path" },
+                    "base": { "description": "Optional fallback module base address" },
+                    "elfPaths": { "type": "array", "maxItems": 16, "items": { "type": "string" }, "description": "Optional ELF symbol files ('path' or 'path@0xbase')" },
+                    "minLen": { "type": "integer", "minimum": 2, "maximum": 64, "description": "Minimum string length (default 4)" },
+                    "maxLen": { "type": "integer", "minimum": 2, "maximum": 4096, "description": "Maximum string length (default 512)" },
+                    "minSeq": { "type": "integer", "minimum": 0 },
+                    "maxSeq": { "type": "integer", "minimum": 0 },
+                    "onlyWrites": { "type": "boolean" },
+                    "onlyReads": { "type": "boolean" },
+                    "includeHle": { "type": "boolean" },
+                    "utf16": { "type": "boolean", "description": "Also scan UTF-16LE strings (default false)" },
+                    "filter": { "type": "string", "description": "Case-insensitive substring filter" },
+                    "sort": { "type": "string", "enum": ["seq", "hits", "len"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }
+            }
+        },
+        {
+            "name": "trace_funcs",
+            "description": "Identify traced ARM64 functions (BL/BLR/prologues), resolve ELF .dynsym/.symtab symbols, recognize JNIEnv vtable & HLE external calls, and cross-link crypto algorithm tags.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["idxPath"],
+                "properties": {
+                    "idxPath": { "type": "string", "description": "Path to trace.idx or single-file .rtrace archive" },
+                    "extPath": { "type": "string", "description": "Optional trace.ext path" },
+                    "base": { "description": "Optional fallback module base address" },
+                    "elfPaths": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Optional ELF symbol files ('path' or 'path@0xbase')" },
+                    "minSeq": { "type": "integer", "minimum": 0 },
+                    "maxSeq": { "type": "integer", "minimum": 0 },
+                    "minCalls": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+                    "minInsns": { "type": "integer", "minimum": 0 },
+                    "sort": { "type": "string", "enum": ["insns", "calls", "seq", "addr"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
                 }
             }
         },

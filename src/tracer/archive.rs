@@ -20,6 +20,9 @@ use flate2::{Compression, Crc};
 use memmap2::Mmap;
 
 use crate::error::{EmuError, EmuResult};
+use crate::tracer::analysis::{
+    decode_modules_meta, encode_modules_meta, resolve_sibling_modules_path, TraceModuleInfo,
+};
 use crate::tracer::record::{ExtRecord, TraceRecord};
 
 /// `.rtrace` 单文件归档魔数
@@ -44,6 +47,8 @@ pub const MAX_RTRACE_RAW_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
 pub struct TraceArchivePackOptions {
     /// 可选模块加载基址（写入文件头后，离线 `stats`/`dump` 可自动作为默认 `--base`）
     pub base_addr: u64,
+    /// 可选多模块基址表（写入 `meta["modules"]`，离线自动显示 `libxxx.so+0xoffset`）
+    pub modules: Vec<TraceModuleInfo>,
     /// 可选人工备注信息（UTF-8）
     pub note: Option<String>,
     /// Deflate 压缩等级：`0` 为不压缩直接存储，`1..=9` 为 Deflate 压缩（默认 `6`）
@@ -54,6 +59,7 @@ impl Default for TraceArchivePackOptions {
     fn default() -> Self {
         Self {
             base_addr: 0,
+            modules: Vec::new(),
             note: None,
             compression_level: 6,
         }
@@ -68,6 +74,7 @@ pub struct TraceArchiveInfo {
     pub has_ext: bool,
     pub compressed: bool,
     pub base_addr: u64,
+    pub modules: Vec<TraceModuleInfo>,
     pub idx_insns: usize,
     pub idx_raw_len: u64,
     pub idx_comp_len: u64,
@@ -110,6 +117,14 @@ impl TraceArchiveInfo {
         }
         if self.base_addr != 0 {
             out.push_str(&format!("  模块基址 : 0x{:016x}\n", self.base_addr));
+        }
+        if !self.modules.is_empty() {
+            let list: Vec<String> = self
+                .modules
+                .iter()
+                .map(|m| format!("{}@0x{:x}+0x{:x}", m.name, m.base, m.size))
+                .collect();
+            out.push_str(&format!("  模块列表 : {}\n", list.join(", ")));
         }
         out.push_str(&format!(
             "  指令流   : {} 条 ({} B -> {} B, crc32=0x{:08x})\n",
@@ -242,7 +257,27 @@ impl TraceArchive {
             None => &[],
         };
 
-        // 3. 计算 CRC32 与压缩载荷
+        // 3. 先组装并校验元数据（优先保留命中 base_addr 的主模块，超 64 KiB 上限时自动截断多余模块，避免压缩前白做功）
+        let raw_modules: Vec<TraceModuleInfo> = if !opts.modules.is_empty() {
+            opts.modules.clone()
+        } else if let Some(mp) = resolve_sibling_modules_path(idx_path) {
+            fs::read_to_string(&mp)
+                .map(|s| decode_modules_meta(&s))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (meta, meta_bytes, normalized_mods, clean_note) = build_bounded_archive_meta(
+            recorded_level.as_deref(),
+            idx_count,
+            ext_count,
+            idx_path.file_name().and_then(|s| s.to_str()),
+            opts.note.as_deref(),
+            opts.base_addr,
+            raw_modules,
+        )?;
+
+        // 4. 计算 CRC32 与压缩载荷
         let level = opts.compression_level.min(9);
         let use_deflate = level > 0;
         let idx_crc32 = crc32_bytes(idx_active);
@@ -257,32 +292,6 @@ impl TraceArchive {
         // 压缩完毕立即释放输入 mmap，避免与目标文件共享句柄/锁冲突
         drop(idx_mmap);
         drop(ext_mmap_holder);
-
-        // 4. 组装精简 UTF-8 key=value 元数据（零 serde 依赖，兼容 --no-default-features）
-        let mut meta = BTreeMap::new();
-        if let Some(ref lvl) = recorded_level {
-            meta.insert("level".to_string(), lvl.clone());
-        }
-        meta.insert("insns".to_string(), idx_count.to_string());
-        meta.insert("ext_events".to_string(), ext_count.to_string());
-        if let Some(fname) = idx_path.file_name().and_then(|s| s.to_str()) {
-            meta.insert("source_idx".to_string(), sanitize_meta_value(fname));
-        }
-        let clean_note = opts
-            .note
-            .as_deref()
-            .map(sanitize_meta_value)
-            .filter(|s| !s.is_empty());
-        if let Some(ref n) = clean_note {
-            meta.insert("note".to_string(), n.clone());
-        }
-        let meta_bytes = encode_meta(&meta);
-        if meta_bytes.len() > MAX_RTRACE_META_LEN {
-            return Err(invalid_data(format!(
-                "归档元数据长度 {} 超出上限 ({MAX_RTRACE_META_LEN})",
-                meta_bytes.len()
-            )));
-        }
 
         // 5. 编码 64B 文件头（header_crc32 同时覆盖 60B 头与 meta_bytes 防元数据篡改）并原子写入目标文件
         let mut flags = 0u16;
@@ -355,6 +364,7 @@ impl TraceArchive {
             has_ext,
             compressed: use_deflate,
             base_addr: opts.base_addr,
+            modules: normalized_mods,
             idx_insns: idx_count,
             idx_raw_len,
             idx_comp_len: idx_payload.len() as u64,
@@ -413,6 +423,17 @@ impl TraceArchive {
             (0usize, 0u64, &[])
         };
 
+        // 先组装并校验元数据大小（超 64 KiB 上限时优先保留 base_addr 所属主模块并截断冗余模块，避免浪费 Deflate 压缩）
+        let (meta, meta_bytes, normalized_mods, clean_note) = build_bounded_archive_meta(
+            recorded_level.as_deref(),
+            idx_count,
+            ext_count,
+            source_idx_name,
+            opts.note.as_deref(),
+            opts.base_addr,
+            opts.modules.clone(),
+        )?;
+
         let level = opts.compression_level.min(9);
         let use_deflate = level > 0;
         let idx_crc32 = crc32_bytes(idx_active);
@@ -424,31 +445,6 @@ impl TraceArchive {
         } else {
             Vec::new()
         };
-
-        let mut meta = BTreeMap::new();
-        if let Some(ref lvl) = recorded_level {
-            meta.insert("level".to_string(), lvl.clone());
-        }
-        meta.insert("insns".to_string(), idx_count.to_string());
-        meta.insert("ext_events".to_string(), ext_count.to_string());
-        if let Some(fname) = source_idx_name {
-            meta.insert("source_idx".to_string(), sanitize_meta_value(fname));
-        }
-        let clean_note = opts
-            .note
-            .as_deref()
-            .map(sanitize_meta_value)
-            .filter(|s| !s.is_empty());
-        if let Some(ref n) = clean_note {
-            meta.insert("note".to_string(), n.clone());
-        }
-        let meta_bytes = encode_meta(&meta);
-        if meta_bytes.len() > MAX_RTRACE_META_LEN {
-            return Err(invalid_data(format!(
-                "归档元数据长度 {} 超出上限 ({MAX_RTRACE_META_LEN})",
-                meta_bytes.len()
-            )));
-        }
 
         let mut flags = 0u16;
         if has_ext {
@@ -489,6 +485,7 @@ impl TraceArchive {
             has_ext,
             compressed: use_deflate,
             base_addr: opts.base_addr,
+            modules: normalized_mods,
             idx_insns: idx_count,
             idx_raw_len,
             idx_comp_len: idx_payload.len() as u64,
@@ -585,6 +582,22 @@ impl TraceArchive {
                 return Err(e);
             }
         }
+        if !info.modules.is_empty() {
+            let encoded = encode_modules_meta(&info.modules);
+            if !encoded.is_empty() {
+                let modules_out = out_dir.join(format!("{safe_stem}.modules"));
+                let lines = encoded.replace(';', "\n") + "\n";
+                if let Err(e) = write_unpack_file(&modules_out, lines.as_bytes(), overwrite) {
+                    if !overwrite {
+                        let _ = fs::remove_file(&idx_out);
+                        if let Some(ref ep) = ext_out {
+                            let _ = fs::remove_file(ep);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
 
         Ok(TraceArchiveUnpackResult {
             idx_path: idx_out,
@@ -592,6 +605,74 @@ impl TraceArchive {
             info,
         })
     }
+}
+
+type BoundedArchiveMeta = (
+    BTreeMap<String, String>,
+    Vec<u8>,
+    Vec<TraceModuleInfo>,
+    Option<String>,
+);
+
+fn build_bounded_archive_meta(
+    recorded_level: Option<&str>,
+    idx_count: usize,
+    ext_count: usize,
+    source_idx_name: Option<&str>,
+    note: Option<&str>,
+    base_addr: u64,
+    mut modules: Vec<TraceModuleInfo>,
+) -> EmuResult<BoundedArchiveMeta> {
+    let mut meta = BTreeMap::new();
+    if let Some(lvl) = recorded_level {
+        meta.insert("level".to_string(), lvl.to_string());
+    }
+    meta.insert("insns".to_string(), idx_count.to_string());
+    meta.insert("ext_events".to_string(), ext_count.to_string());
+    if let Some(fname) = source_idx_name {
+        meta.insert("source_idx".to_string(), sanitize_meta_value(fname));
+    }
+    let clean_note = note
+        .map(sanitize_meta_value)
+        .filter(|s| !s.is_empty());
+    if let Some(ref n) = clean_note {
+        meta.insert("note".to_string(), n.clone());
+    }
+    // 将命中 base_addr 的主模块排到最前，确保即便发生 64 KiB 截断也绝不丢失目标主模块
+    if base_addr != 0 && modules.len() > 1 {
+        if let Some(pos) = modules
+            .iter()
+            .position(|m| m.base == base_addr || m.contains(base_addr))
+        {
+            modules.swap(0, pos);
+        }
+    }
+    let (meta_bytes, normalized_mods) = loop {
+        let encoded_mods = encode_modules_meta(&modules);
+        if !encoded_mods.is_empty() {
+            meta.insert("modules".to_string(), encoded_mods.clone());
+        } else {
+            meta.remove("modules");
+        }
+        let mb = encode_meta(&meta);
+        if mb.len() <= MAX_RTRACE_META_LEN {
+            let norm = if !encoded_mods.is_empty() {
+                decode_modules_meta(&encoded_mods)
+            } else {
+                Vec::new()
+            };
+            break (mb, norm);
+        }
+        if modules.is_empty() {
+            return Err(invalid_data(format!(
+                "归档元数据长度 {} 超出上限 ({MAX_RTRACE_META_LEN})",
+                mb.len()
+            )));
+        }
+        let new_len = modules.len() / 2;
+        modules.truncate(new_len);
+    };
+    Ok((meta, meta_bytes, normalized_mods, clean_note))
 }
 
 fn write_unpack_file(path: &Path, data: &[u8], overwrite: bool) -> EmuResult<()> {
@@ -621,8 +702,13 @@ fn write_unpack_file(path: &Path, data: &[u8], overwrite: bool) -> EmuResult<()>
                 }
             })?
     };
-    file.write_all(data)?;
-    file.flush()?;
+    if let Err(e) = file.write_all(data).and_then(|_| file.flush()) {
+        drop(file);
+        if !overwrite {
+            let _ = fs::remove_file(path);
+        }
+        return Err(EmuError::Io(e));
+    }
     Ok(())
 }
 
@@ -873,6 +959,10 @@ fn build_info(
 ) -> TraceArchiveInfo {
     let recorded_level = meta.get("level").cloned();
     let note = meta.get("note").cloned();
+    let modules = meta
+        .get("modules")
+        .map(|s| decode_modules_meta(s))
+        .unwrap_or_default();
     let _ = hdr.meta_len;
     TraceArchiveInfo {
         version: hdr.version,
@@ -880,6 +970,7 @@ fn build_info(
         has_ext: (hdr.flags & RTRACE_FLAG_HAS_EXT) != 0,
         compressed: (hdr.flags & RTRACE_FLAG_DEFLATE) != 0,
         base_addr: hdr.base_addr,
+        modules,
         idx_insns: (hdr.idx_raw_len as usize) / size_of::<TraceRecord>(),
         idx_raw_len: hdr.idx_raw_len,
         idx_comp_len: hdr.idx_comp_len,

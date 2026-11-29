@@ -1,6 +1,6 @@
 ---
 name: runidbg
-description: Use runidbg (runidbg-cli) to emulate Android ARM64 .so libraries across 4 backends (Unicorn/Dynarmic/KVM/Hypervisor), assemble/relocate ARM64 patches with built-in good64, write QuickJS JNI/Hook/VM/DEX scripts, diagnose missing Android environments with EnvDiag, capture high-speed binary instruction + HLE traces (and pack/unpack transparent single-file `.rtrace` archives), run offline byte-granular taint/slicing and decompile v2 (1..64B multi-output joint CSE, LOAD_LE folding, NEON 128-bit lanes & ARMv8-CE hardware AES, --from-seq/--stop-at-pc/--stop-mem/--fold-rodata, byte-reassembly & MBA simplification, UMULH/SMULH magic-div recovery & QF_BV/QF_UFBV SMT-LIB2), offline memory reconstruction (`mem`), omniscient query, dual-run diff-taint linkage, custom VM analysis, `.rtape` time-travel debugging, multi-core HTTP/JSON-RPC services, embedded Web UI, MCP (39 tools), or GDB RSP.
+description: Use runidbg (runidbg-cli) to emulate Android ARM64 .so libraries across 4 backends (Unicorn/Dynarmic/KVM/Hypervisor), assemble/relocate ARM64 patches with built-in good64, write QuickJS JNI/Hook/VM/DEX scripts, diagnose missing Android environments with EnvDiag, capture high-speed binary instruction + HLE traces (with automatic multi-module base maps and single-file `.rtrace` archives), run offline string scanning (`strings`), function/JNI/HLE identification (`funcs`), byte-granular taint/slicing and decompile v2 (1..64B multi-output joint CSE, LOAD_LE folding, NEON 128-bit lanes & ARMv8-CE hardware AES, --from-seq/--stop-at-pc/--stop-mem/--fold-rodata, byte-reassembly & MBA simplification, UMULH/SMULH magic-div recovery & QF_BV/QF_UFBV SMT-LIB2), offline memory reconstruction (`mem`), omniscient query, dual-run diff-taint linkage, custom VM analysis, `.rtape` time-travel debugging, multi-core HTTP/JSON-RPC services, embedded Web UI, MCP (41 tools), or GDB RSP.
 ---
 
 # runidbg Agent Skill
@@ -111,11 +111,12 @@ watcher.detach();
 ### High-Speed Full Trace + Offline Taint, Omniscient Query, Diff & VM Analysis
 ```javascript
 emu.trace.start({
-  output: "run.idx",     // auto-creates run.ext in "full" mode (includes HLE memcpy/memset/malloc/free)
+  output: "run.idx",     // auto-creates run.ext in "full" mode (includes HLE memcpy/memmove/memset payload MemWrites + malloc/free)
   level: "full",
   start: mod.base,
   end: mod.base + mod.size,
   capacity: 2000000,
+  paused: false,         // optional: start paused, then call emu.trace.resume()/pause() re-entrantly inside hook.attach/code/jni hooks!
 });
 emu.call(mod.base + 0x120be0, ...);
 const st = emu.trace.stop();
@@ -125,8 +126,10 @@ if (st.truncated) console.warn("Trace truncated!", st);
 Trace.pack("run.idx", "run.rtrace", { baseAddr: mod.base, note: "sign round" });
 const arcInfo = Trace.inspectArchive("run.rtrace");
 
-// Offline omniscient query, backward causal slicing, decompile v2 (1..64B, NEON/AES) & VM auto-analysis:
-const tr = Trace.open("run.rtrace"); // or "run.idx"; check tr.isArchive / tr.missingExtWarning / tr.recordedLevel
+// Offline omniscient query, string/function analysis, backward causal slicing, decompile v2 (1..64B, NEON/AES) & VM auto-analysis:
+const tr = Trace.open("run.rtrace"); // or "run.idx"; auto-loads multi-module map (.modules / .rtrace meta)
+const strs   = tr.scanStrings({ minLen: 4, utf16: true, limit: 200 });
+const funcs  = tr.identifyFunctions({ elfPaths: ["./libtarget.so"], limit: 30 });
 const writes = tr.findWrites(0xdeadbeefn, { width: 4 }); // lossless BigInt hit.value64
 const hist   = tr.findMem(0x50006470, { kind: "w", len: 8, minSeq: 1000, maxSeq: 50000, includeHle: false });
 const snap   = tr.reconstructMem(0x50006470, 16); // snap.bytes is a Uint8Array
@@ -151,7 +154,9 @@ Offline CLI equivalents:
 runidbg-cli stats       run.idx --base 0x40000000 --top 20
 runidbg-cli calltree    run.idx --base 0x40000000 --max-depth 4 --min-insns 1000
 runidbg-cli crypto-scan run.idx --base 0x40000000
-runidbg-cli dump        run.idx --base 0x40000000 --skip 0 --limit 50
+runidbg-cli dump        run.rtrace --opcode --skip 0 --limit 50
+runidbg-cli strings     run.rtrace --min-len 4 --utf16 --filter "http"
+runidbg-cli funcs       run.rtrace --elf ./libtarget.so --top 30
 runidbg-cli mem         run.idx --addr 0x50006170 --len 576 --at 1820000
 runidbg-cli find        run.idx --base 0x40000000 --val 0x03000001
 runidbg-cli find        run.idx --addr 0x50006470 --len 8 --seq-range 1000..50000 --only-writes --no-hle
@@ -183,20 +188,21 @@ const writer = tt.findPrevWrite(dst, 8);
 tt.close();
 ```
 
-### Using MCP Tools (39 Tools for Direct AI Agent Control)
+### Using MCP Tools (41 Tools for Direct AI Agent Control)
 Start MCP server via stdio (`runidbg-cli mcp --cwd .`) or Streamable HTTP (`runidbg-cli mcp --http 127.0.0.1:8090 --cwd .`):
 - **Lifecycle & Execution**: `emu_create` (supports `backend`, `freezeLayout`), `emu_load`, `emu_jni_onload`, `emu_exports`, `emu_call`, `emu_eval_js`
 - **DEX & JNI**: `emu_load_dex`, `emu_dex_class_info`, `emu_jni_set_field`, `emu_jni_call_native`
 - **Inspection, Memory & Assembler**: `emu_regs`, `emu_mem_read`, `emu_mem_scan`, `emu_disasm`, `emu_asm`
-- **Tracing, Taint, Slice-to-C, Mem, Diff, VM & Hooks**: `emu_trace_call`, `trace_inspect`, `trace_calltree`, `trace_crypto_scan`, `trace_taint`, `trace_decompile`, `trace_mem`, `trace_query`, `trace_diff`, `trace_vm_analyze`, `emu_hook_capture`
+- **Tracing, Strings, Functions, Taint, Slice-to-C, Mem, Diff, VM & Hooks**: `emu_trace_call`, `trace_inspect` (supports `showOpcode`), `trace_strings`, `trace_funcs`, `trace_calltree`, `trace_crypto_scan`, `trace_taint`, `trace_decompile`, `trace_mem`, `trace_query`, `trace_diff`, `trace_vm_analyze`, `emu_hook_capture`
 - **`.rtape` & Time-Travel**: `emu_save_tape`, `emu_load_tape`, `emu_seek_tape`, `tape_info`, `tt_record_start`, `tt_record_stop`, `tt_open`, `tt_seek`, `tt_reverse_watch`, `tt_mem_read`, `tt_close`
 - **Diagnostics**: `emu_diag_missing`, `emu_last_crash`
 
-### On-Device Hybrid Tracing (`runidbg-zygisk`, v0.5.0)
+### On-Device Hybrid Tracing (`runidbg-zygisk`, v0.5.1)
 When a target `.so` relies heavily on live Android Binder / TEE / Keystore / complex ART callbacks that are costly to stub offline, use `crates/runidbg-zygisk` (`./scripts/build-zygisk.sh` -> flashable 1.3 MB Magisk/KernelSU/APatch Zygisk v4 Zip):
-- Configure `/data/adb/runidbg/config.json` with `package_name`, `target_libs`, `hooks` (`"libfoo.so!JNI_OnLoad"`, `"libfoo.so+0x12340"`), `trace_level: "full"`, `max_hits`, `max_insns`, and `stealth: true`.
-- Target `.so` + app-private `DT_NEEDED` deps (including Split APKs) run 1:1 zero-copy inside Unicorn 2.1 `arch_aarch64` with Shadow Pristine Pages, isolated ShadowCallStack `X18`, BTI/PAC-safe `good64` inline hooks, automatic IFUNC/dladdr HLE recording, and native escape for `libc`/`libart`/`JNIEnv`/`SVC #0`.
-- Root Companion streams `.rtrace` archives directly to `/data/local/tmp/runidbg/*.rtrace`; `adb pull` them and run `runidbg-cli stats` / `taint` / `decompile` / `vm` / MCP `trace_*` tools directly with zero unpacking.
+- Configure `/data/adb/runidbg/config.json` with `package_name`, `target_libs`, `hooks` (`"libfoo.so!JNI_OnLoad"`, `"libfoo.so+0x12340"`), `trace_level: "full"`, `skip_hits`, `max_hits`, `skip_reentrant` (default `true`), `start_paused` (optional live toggle), `control_file` (optional), `max_insns`, and `stealth: true`.
+- Control recording live without restarting the app via `adb shell su -c "echo start|stop|reset > /data/adb/runidbg/control"` (or `<app_data_dir>/cache/runidbg/control`).
+- Target `.so` + app-private `DT_NEEDED` deps (including Split APKs; C++ runtime DSOs such as `libc++_shared.so` are automatically excluded to preserve `__cxa_guard_acquire` invariants) run 1:1 zero-copy inside Unicorn 2.1 `arch_aarch64` with Shadow Pristine Pages, isolated ShadowCallStack `X18`, same-thread re-entrancy & C++ static-init guard rollback protection, BTI/PAC-safe `good64` inline hooks, automatic IFUNC/dladdr HLE + `memcpy`/`memmove`/`memset` `MemWrite` payload recording (with `caller_pc`), and native escape for `libc`/`libart`/`JNIEnv`/`SVC #0`.
+- Root Companion streams `.rtrace` archives (with embedded multi-module base map) directly to `/data/local/tmp/runidbg/*.rtrace`; `adb pull` them and run `runidbg-cli strings` / `funcs` / `stats` / `taint` / `decompile` / `vm` / MCP `trace_*` tools directly with zero unpacking.
 
 ## Guardrails & Best Practices
 - Only targets **Android ARM64 (`aarch64`)** ELF shared libraries.

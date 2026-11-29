@@ -99,10 +99,17 @@ core::arch::global_asm!(
     .globl _runidbg_native_escape_call
     .private_extern _runidbg_native_escape_call
 _runidbg_native_escape_call:
+    .cfi_startproc
     .inst 0xd503245f                  // bti c (NOP on non-BTI)
     stp x29, x30, [sp, #-32]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset x29, -32
+    .cfi_offset x30, -24
     stp x19, x20, [sp, #16]
+    .cfi_offset x19, -16
+    .cfi_offset x20, -8
     mov x29, sp
+    .cfi_def_cfa_register x29
 
     mov x19, x0                       // x19 = NativeCallFrame*
     sub sp, sp, #256                  // 预留 256B 原生栈参数区（保持 16B 对齐）
@@ -149,17 +156,26 @@ _runidbg_native_escape_call:
     str x9, [x19, #208]
 
     add sp, sp, #256
+    .cfi_def_cfa sp, 32
     ldp x19, x20, [sp, #16]
+    .cfi_restore x19
+    .cfi_restore x20
     ldp x29, x30, [sp], #32
+    .cfi_restore x29
+    .cfi_restore x30
+    .cfi_def_cfa sp, 0
     ret
+    .cfi_endproc
 
     .p2align 4
     .globl _runidbg_hook_common_trampoline
     .private_extern _runidbg_hook_common_trampoline
 _runidbg_hook_common_trampoline:
+    .cfi_startproc
     .inst 0xd50324df                  // bti jc (NOP on non-BTI)
     // 入口约定：X16 = hook_id，其余全部寄存器（X0..X15, X18..X30, SP, Q0..Q31, NZCV）均原样保持
     sub sp, sp, #816
+    .cfi_def_cfa_offset 816
 
     // 保存 X0..X30
     stp x0,  x1,  [sp, #0]
@@ -178,6 +194,18 @@ _runidbg_hook_common_trampoline:
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
     str x30,      [sp, #240]
+    .cfi_offset x19, -664
+    .cfi_offset x20, -656
+    .cfi_offset x21, -648
+    .cfi_offset x22, -640
+    .cfi_offset x23, -632
+    .cfi_offset x24, -624
+    .cfi_offset x25, -616
+    .cfi_offset x26, -608
+    .cfi_offset x27, -600
+    .cfi_offset x28, -592
+    .cfi_offset x29, -584
+    .cfi_offset x30, -576
 
     // 保存原始 SP、NZCV（并清零 _pad0）、hook_id、TLS
     add x9, sp, #816
@@ -208,13 +236,22 @@ _runidbg_hook_common_trampoline:
     stp q26, q27, [sp, #688]
     stp q28, q29, [sp, #720]
     stp q30, q31, [sp, #752]
+    .cfi_offset d8,  -416
+    .cfi_offset d9,  -400
+    .cfi_offset d10, -384
+    .cfi_offset d11, -368
+    .cfi_offset d12, -352
+    .cfi_offset d13, -336
+    .cfi_offset d14, -320
+    .cfi_offset d15, -304
 
     // 调用 Rust 分发器：u64 runidbg_hook_dispatch(SavedNativeContext *ctx)
     mov x0, sp
     bl _runidbg_hook_dispatch
     cbnz x0, 2f
 
-    // 路径 A：模拟已完成，恢复返回值与 callee-saved 寄存器并直接返回原调用方
+    // 路径 A：模拟已完成，恢复返回值与 callee-saved 寄存器（绝不覆写平台保留寄存器 X18）并直接返回原调用方
+    .cfi_remember_state
     ldp q0,  q1,  [sp, #272]
     ldp q2,  q3,  [sp, #304]
     ldp q4,  q5,  [sp, #336]
@@ -231,6 +268,14 @@ _runidbg_hook_common_trampoline:
     ldp q26, q27, [sp, #688]
     ldp q28, q29, [sp, #720]
     ldp q30, q31, [sp, #752]
+    .cfi_restore d8
+    .cfi_restore d9
+    .cfi_restore d10
+    .cfi_restore d11
+    .cfi_restore d12
+    .cfi_restore d13
+    .cfi_restore d14
+    .cfi_restore d15
 
     ldr x9, [sp, #256]
     msr nzcv, x9
@@ -243,19 +288,33 @@ _runidbg_hook_common_trampoline:
     ldp x10, x11, [sp, #80]
     ldp x12, x13, [sp, #96]
     ldp x14, x15, [sp, #112]
-    ldp x18, x19, [sp, #144]
+    ldr x19,      [sp, #152]
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldr x30,      [sp, #240]
+    .cfi_restore x19
+    .cfi_restore x20
+    .cfi_restore x21
+    .cfi_restore x22
+    .cfi_restore x23
+    .cfi_restore x24
+    .cfi_restore x25
+    .cfi_restore x26
+    .cfi_restore x27
+    .cfi_restore x28
+    .cfi_restore x29
+    .cfi_restore x30
 
     add sp, sp, #816
+    .cfi_def_cfa_offset 0
     ret
 
 2:
-    // 路径 B：零栈帧尾跳转至重定位后的原始函数回退跳板（X0 = fallback_addr）
+    // 路径 B：零栈帧尾跳转至重定位后的原始函数回退跳板（X0 = fallback_addr；绝不覆写平台保留寄存器 X18）
+    .cfi_restore_state
     mov x16, x0
     ldp q0,  q1,  [sp, #272]
     ldp q2,  q3,  [sp, #304]
@@ -273,6 +332,14 @@ _runidbg_hook_common_trampoline:
     ldp q26, q27, [sp, #688]
     ldp q28, q29, [sp, #720]
     ldp q30, q31, [sp, #752]
+    .cfi_restore d8
+    .cfi_restore d9
+    .cfi_restore d10
+    .cfi_restore d11
+    .cfi_restore d12
+    .cfi_restore d13
+    .cfi_restore d14
+    .cfi_restore d15
 
     ldr x17, [sp, #256]
     msr nzcv, x17
@@ -285,16 +352,30 @@ _runidbg_hook_common_trampoline:
     ldp x10, x11, [sp, #80]
     ldp x12, x13, [sp, #96]
     ldp x14, x15, [sp, #112]
-    ldp x18, x19, [sp, #144]
+    ldr x19,      [sp, #152]
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldr x30,      [sp, #240]
+    .cfi_restore x19
+    .cfi_restore x20
+    .cfi_restore x21
+    .cfi_restore x22
+    .cfi_restore x23
+    .cfi_restore x24
+    .cfi_restore x25
+    .cfi_restore x26
+    .cfi_restore x27
+    .cfi_restore x28
+    .cfi_restore x29
+    .cfi_restore x30
 
     add sp, sp, #816
+    .cfi_def_cfa_offset 0
     br x16
+    .cfi_endproc
     "#
 );
 
@@ -307,10 +388,17 @@ core::arch::global_asm!(
     .hidden runidbg_native_escape_call
     .type runidbg_native_escape_call, %function
 runidbg_native_escape_call:
+    .cfi_startproc
     .inst 0xd503245f                  // bti c
     stp x29, x30, [sp, #-32]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset x29, -32
+    .cfi_offset x30, -24
     stp x19, x20, [sp, #16]
+    .cfi_offset x19, -16
+    .cfi_offset x20, -8
     mov x29, sp
+    .cfi_def_cfa_register x29
 
     mov x19, x0                       // x19 = NativeCallFrame*
     sub sp, sp, #256
@@ -353,9 +441,16 @@ runidbg_native_escape_call:
     str x9, [x19, #208]
 
     add sp, sp, #256
+    .cfi_def_cfa sp, 32
     ldp x19, x20, [sp, #16]
+    .cfi_restore x19
+    .cfi_restore x20
     ldp x29, x30, [sp], #32
+    .cfi_restore x29
+    .cfi_restore x30
+    .cfi_def_cfa sp, 0
     ret
+    .cfi_endproc
     .size runidbg_native_escape_call, .-runidbg_native_escape_call
 
     .p2align 4
@@ -363,8 +458,10 @@ runidbg_native_escape_call:
     .hidden runidbg_hook_common_trampoline
     .type runidbg_hook_common_trampoline, %function
 runidbg_hook_common_trampoline:
+    .cfi_startproc
     .inst 0xd50324df                  // bti jc
     sub sp, sp, #816
+    .cfi_def_cfa_offset 816
 
     stp x0,  x1,  [sp, #0]
     stp x2,  x3,  [sp, #16]
@@ -382,6 +479,18 @@ runidbg_hook_common_trampoline:
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
     str x30,      [sp, #240]
+    .cfi_offset x19, -664
+    .cfi_offset x20, -656
+    .cfi_offset x21, -648
+    .cfi_offset x22, -640
+    .cfi_offset x23, -632
+    .cfi_offset x24, -624
+    .cfi_offset x25, -616
+    .cfi_offset x26, -608
+    .cfi_offset x27, -600
+    .cfi_offset x28, -592
+    .cfi_offset x29, -584
+    .cfi_offset x30, -576
 
     add x9, sp, #816
     str x9,  [sp, #248]
@@ -409,11 +518,20 @@ runidbg_hook_common_trampoline:
     stp q26, q27, [sp, #688]
     stp q28, q29, [sp, #720]
     stp q30, q31, [sp, #752]
+    .cfi_offset d8,  -416
+    .cfi_offset d9,  -400
+    .cfi_offset d10, -384
+    .cfi_offset d11, -368
+    .cfi_offset d12, -352
+    .cfi_offset d13, -336
+    .cfi_offset d14, -320
+    .cfi_offset d15, -304
 
     mov x0, sp
     bl runidbg_hook_dispatch
     cbnz x0, 2f
 
+    .cfi_remember_state
     ldp q0,  q1,  [sp, #272]
     ldp q2,  q3,  [sp, #304]
     ldp q4,  q5,  [sp, #336]
@@ -430,6 +548,14 @@ runidbg_hook_common_trampoline:
     ldp q26, q27, [sp, #688]
     ldp q28, q29, [sp, #720]
     ldp q30, q31, [sp, #752]
+    .cfi_restore d8
+    .cfi_restore d9
+    .cfi_restore d10
+    .cfi_restore d11
+    .cfi_restore d12
+    .cfi_restore d13
+    .cfi_restore d14
+    .cfi_restore d15
 
     ldr x9, [sp, #256]
     msr nzcv, x9
@@ -442,18 +568,32 @@ runidbg_hook_common_trampoline:
     ldp x10, x11, [sp, #80]
     ldp x12, x13, [sp, #96]
     ldp x14, x15, [sp, #112]
-    ldp x18, x19, [sp, #144]
+    ldr x19,      [sp, #152]
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldr x30,      [sp, #240]
+    .cfi_restore x19
+    .cfi_restore x20
+    .cfi_restore x21
+    .cfi_restore x22
+    .cfi_restore x23
+    .cfi_restore x24
+    .cfi_restore x25
+    .cfi_restore x26
+    .cfi_restore x27
+    .cfi_restore x28
+    .cfi_restore x29
+    .cfi_restore x30
 
     add sp, sp, #816
+    .cfi_def_cfa_offset 0
     ret
 
 2:
+    .cfi_restore_state
     mov x16, x0
     ldp q0,  q1,  [sp, #272]
     ldp q2,  q3,  [sp, #304]
@@ -471,6 +611,14 @@ runidbg_hook_common_trampoline:
     ldp q26, q27, [sp, #688]
     ldp q28, q29, [sp, #720]
     ldp q30, q31, [sp, #752]
+    .cfi_restore d8
+    .cfi_restore d9
+    .cfi_restore d10
+    .cfi_restore d11
+    .cfi_restore d12
+    .cfi_restore d13
+    .cfi_restore d14
+    .cfi_restore d15
 
     ldr x17, [sp, #256]
     msr nzcv, x17
@@ -483,16 +631,30 @@ runidbg_hook_common_trampoline:
     ldp x10, x11, [sp, #80]
     ldp x12, x13, [sp, #96]
     ldp x14, x15, [sp, #112]
-    ldp x18, x19, [sp, #144]
+    ldr x19,      [sp, #152]
     ldp x20, x21, [sp, #160]
     ldp x22, x23, [sp, #176]
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldr x30,      [sp, #240]
+    .cfi_restore x19
+    .cfi_restore x20
+    .cfi_restore x21
+    .cfi_restore x22
+    .cfi_restore x23
+    .cfi_restore x24
+    .cfi_restore x25
+    .cfi_restore x26
+    .cfi_restore x27
+    .cfi_restore x28
+    .cfi_restore x29
+    .cfi_restore x30
 
     add sp, sp, #816
+    .cfi_def_cfa_offset 0
     br x16
+    .cfi_endproc
     .size runidbg_hook_common_trampoline, .-runidbg_hook_common_trampoline
     "#
 );
