@@ -8,15 +8,57 @@ use runidbg_arm64_emu_tracer::tracer::TraceLevel;
 /// JSON 嵌套解析最大深度（防止恶意构造深层嵌套导致目标进程栈溢出）
 const MAX_JSON_DEPTH: usize = 64;
 
-/// 目标函数切入点规格
+/// 目标函数切入点规格（支持可选单 Hook `backend` 覆写，例如 `JNI_OnLoad` 走 `unicorn`、热点算法走 `qbdi`）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookTargetSpec {
     /// 拦截目标 `.so` 的 `JNI_OnLoad`
-    JniOnLoad { lib: String },
+    JniOnLoad {
+        lib: String,
+        backend: Option<TraceBackend>,
+    },
     /// 拦截目标 `.so` 的导出符号
-    Symbol { lib: String, symbol: String },
+    Symbol {
+        lib: String,
+        symbol: String,
+        backend: Option<TraceBackend>,
+    },
     /// 拦截目标 `.so` 相对基址的固定偏移（如 `libmetasec_ov.so+0x120be0`）
-    Offset { lib: String, offset: u64 },
+    Offset {
+        lib: String,
+        offset: u64,
+        backend: Option<TraceBackend>,
+    },
+}
+
+impl HookTargetSpec {
+    #[inline]
+    pub const fn backend_override(&self) -> Option<TraceBackend> {
+        match self {
+            Self::JniOnLoad { backend, .. }
+            | Self::Symbol { backend, .. }
+            | Self::Offset { backend, .. } => *backend,
+        }
+    }
+}
+
+/// 真机 Trace 执行后端
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceBackend {
+    /// 默认：1:1 零拷贝 Unicorn 混合模拟（高隔离、Shadow Page、更隐蔽）
+    #[default]
+    Unicorn,
+    /// 可选：QBDI AArch64 LLVM MCJIT DBI（5x~20x 提速、原生系统/异常/锁/ARMv8.x 兼容）
+    Qbdi,
+}
+
+impl TraceBackend {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicorn => "unicorn",
+            Self::Qbdi => "qbdi",
+        }
+    }
 }
 
 /// 模拟中途发生错误（已产生副作用）时的安全回退策略（严禁把未修改的入口 `X0 = JNIEnv*` 当返回值交还 ART）
@@ -33,6 +75,10 @@ pub enum ErrorFallbackPolicy {
 pub struct HybridConfig {
     /// 目标 Android 应用包名 / 进程名（为空时匹配全部——仅限单测使用）
     pub package_name: String,
+    /// 真机 Trace 执行后端：`unicorn`（默认）或 `qbdi`（需编译时开启 `qbdi` feature，否则自动降级为 `unicorn`）
+    pub backend: TraceBackend,
+    /// QBDI 虚拟栈大小（字节，默认 1 MiB，独立匿名 mmap + 警戒页按需分页，范围 `[256 KiB, 8 MiB]`）
+    pub qbdi_stack_size: usize,
     /// 核心目标 `.so` 列表（文件名或路径子串，如 `"libmetasec_ov.so"`）
     pub target_libs: Vec<String>,
     /// 是否自动把同应用私有目录（`/data/app/.../lib/arm64/`）下的 `DT_NEEDED` 依赖 `.so` 纳入 Unicorn 白名单
@@ -73,6 +119,8 @@ impl Default for HybridConfig {
     fn default() -> Self {
         Self {
             package_name: String::new(),
+            backend: TraceBackend::Unicorn,
+            qbdi_stack_size: 1024 * 1024,
             target_libs: Vec::new(),
             auto_include_app_deps: true,
             extra_emulate_libs: Vec::new(),
@@ -188,6 +236,17 @@ impl HybridConfig {
                 "package_name" | "package" => {
                     cfg.package_name = v.as_str()?.to_string();
                 }
+                "backend" | "trace_backend" => {
+                    cfg.backend = parse_backend_str(v.as_str()?.trim())?;
+                }
+                "qbdi_stack_size" => {
+                    let raw = v.as_u64()?;
+                    cfg.qbdi_stack_size = if raw == 0 {
+                        1024 * 1024
+                    } else {
+                        raw.clamp(256 * 1024, 8 * 1024 * 1024) as usize
+                    };
+                }
                 "target_libs" => {
                     cfg.target_libs = v.into_string_vec()?;
                 }
@@ -276,6 +335,14 @@ fn lib_matches(full_path: &str, pattern: &str) -> bool {
     full_path.contains(p)
 }
 
+fn parse_backend_str(raw: &str) -> Result<TraceBackend, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "unicorn" | "uc" => Ok(TraceBackend::Unicorn),
+        "qbdi" => Ok(TraceBackend::Qbdi),
+        other => Err(format!("无效的 backend: {other}")),
+    }
+}
+
 fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
     match v {
         MiniJson::String(s) => {
@@ -289,11 +356,13 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
                 if sym == "JNI_OnLoad" {
                     return Ok(HookTargetSpec::JniOnLoad {
                         lib: lib.to_string(),
+                        backend: None,
                     });
                 }
                 return Ok(HookTargetSpec::Symbol {
                     lib: lib.to_string(),
                     symbol: sym.to_string(),
+                    backend: None,
                 });
             }
             // 再从右侧按 `+` 拆分（正确兼容 `libc++_shared.so+0x1234`）
@@ -307,6 +376,7 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
                 return Ok(HookTargetSpec::Offset {
                     lib: lib.to_string(),
                     offset: off,
+                    backend: None,
                 });
             }
             Err(format!(
@@ -318,6 +388,7 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
             let mut symbol: Option<String> = None;
             let mut offset: Option<u64> = None;
             let mut jni_onload = false;
+            let mut backend: Option<TraceBackend> = None;
             for (k, v) in entries {
                 match k.as_str() {
                     "lib" => lib = v.as_str()?.trim().to_string(),
@@ -330,6 +401,9 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
                         });
                     }
                     "jni_onload" => jni_onload = v.as_bool()?,
+                    "backend" | "trace_backend" => {
+                        backend = Some(parse_backend_str(v.as_str()?.trim())?);
+                    }
                     _ => {}
                 }
             }
@@ -337,17 +411,25 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
                 return Err("hook 对象缺少非空 `lib` 字段".to_string());
             }
             if jni_onload {
-                Ok(HookTargetSpec::JniOnLoad { lib })
+                Ok(HookTargetSpec::JniOnLoad { lib, backend })
             } else if let Some(off) = offset {
-                Ok(HookTargetSpec::Offset { lib, offset: off })
+                Ok(HookTargetSpec::Offset {
+                    lib,
+                    offset: off,
+                    backend,
+                })
             } else if let Some(sym) = symbol {
                 if sym.is_empty() {
                     return Err("hook.symbol 不能为空".to_string());
                 }
                 if sym == "JNI_OnLoad" {
-                    Ok(HookTargetSpec::JniOnLoad { lib })
+                    Ok(HookTargetSpec::JniOnLoad { lib, backend })
                 } else {
-                    Ok(HookTargetSpec::Symbol { lib, symbol: sym })
+                    Ok(HookTargetSpec::Symbol {
+                        lib,
+                        symbol: sym,
+                        backend,
+                    })
                 }
             } else {
                 Err("hook 对象必须提供 symbol、offset 或 jni_onload: true".to_string())
@@ -696,18 +778,20 @@ mod tests {
                 "libc++_shared.so!_Z4testv",
                 "libc++_shared.so+0x1234",
                 "libmetasec_ov.so!JNI_OnLoad",
-                { "lib": "libfoo.so", "offset": "0x2000" }
+                { "lib": "libfoo.so", "offset": "0x2000", "backend": "qbdi" },
+                { "lib": "libcas.so", "symbol": "JNI_OnLoad", "backend": "unicorn" }
             ]
         }"#;
         let cfg = HybridConfig::from_json_str(json).expect("valid config should parse");
         assert_eq!(cfg.package_name, "com.android.settings");
         assert_eq!(cfg.max_insns, 200_000);
-        assert_eq!(cfg.hooks.len(), 4);
+        assert_eq!(cfg.hooks.len(), 5);
         assert_eq!(
             cfg.hooks[0],
             HookTargetSpec::Symbol {
                 lib: "libc++_shared.so".to_string(),
                 symbol: "_Z4testv".to_string(),
+                backend: None,
             }
         );
         assert_eq!(
@@ -715,12 +799,29 @@ mod tests {
             HookTargetSpec::Offset {
                 lib: "libc++_shared.so".to_string(),
                 offset: 0x1234,
+                backend: None,
             }
         );
         assert_eq!(
             cfg.hooks[2],
             HookTargetSpec::JniOnLoad {
                 lib: "libmetasec_ov.so".to_string(),
+                backend: None,
+            }
+        );
+        assert_eq!(
+            cfg.hooks[3],
+            HookTargetSpec::Offset {
+                lib: "libfoo.so".to_string(),
+                offset: 0x2000,
+                backend: Some(TraceBackend::Qbdi),
+            }
+        );
+        assert_eq!(
+            cfg.hooks[4],
+            HookTargetSpec::JniOnLoad {
+                lib: "libcas.so".to_string(),
+                backend: Some(TraceBackend::Unicorn),
             }
         );
     }
@@ -766,5 +867,77 @@ mod tests {
         assert!(!cfg.should_emulate_library("/data/app/com.demo/lib/arm64/librunidbg_zygisk.so", app_dir));
         // 强制原生逃逸优先级高于自动纳入
         assert!(!cfg.should_emulate_library("/data/app/com.demo/lib/arm64/libskip.so", app_dir));
+    }
+
+    #[test]
+    fn test_config_json_parses_backend_unicorn_qbdi_and_stack_size() {
+        let def = HybridConfig::from_json_str("{}").unwrap();
+        assert_eq!(def.backend, TraceBackend::Unicorn);
+        assert_eq!(def.qbdi_stack_size, 1024 * 1024);
+
+        let qbdi_cfg = HybridConfig::from_json_str(
+            r#"{"backend": "QBDI", "qbdi_stack_size": 524288}"#,
+        )
+        .unwrap();
+        assert_eq!(qbdi_cfg.backend, TraceBackend::Qbdi);
+        assert_eq!(qbdi_cfg.qbdi_stack_size, 524_288);
+
+        // 别名与 0 默认值
+        let alias_cfg = HybridConfig::from_json_str(
+            r#"{"trace_backend": "uc", "qbdi_stack_size": 0}"#,
+        )
+        .unwrap();
+        assert_eq!(alias_cfg.backend, TraceBackend::Unicorn);
+        assert_eq!(alias_cfg.qbdi_stack_size, 1024 * 1024);
+
+        // 边界 clamp：过小钳位至 256 KiB，过大钳位至 8 MiB
+        let small = HybridConfig::from_json_str(r#"{"qbdi_stack_size": 1024}"#).unwrap();
+        assert_eq!(small.qbdi_stack_size, 256 * 1024);
+        let huge = HybridConfig::from_json_str(r#"{"qbdi_stack_size": 99999999}"#).unwrap();
+        assert_eq!(huge.qbdi_stack_size, 8 * 1024 * 1024);
+
+        // 非法 backend 与非法 qbdi_stack_size 必须拒绝
+        assert!(HybridConfig::from_json_str(r#"{"backend": "frida"}"#).is_err());
+        assert!(HybridConfig::from_json_str(r#"{"qbdi_stack_size": -1}"#).is_err());
+        assert!(HybridConfig::from_json_str(r#"{"qbdi_stack_size": "1048576"}"#).is_err());
+        // 单 Hook 对象非法 backend 必须拒绝，合法 symbol / jni_onload / trace_backend 别名均应正确解析
+        assert!(HybridConfig::from_json_str(
+            r#"{"hooks": [{"lib": "libfoo.so", "symbol": "bar", "backend": "frida"}]}"#
+        )
+        .is_err());
+        assert!(HybridConfig::from_json_str(
+            r#"{"hooks": [{"lib": "libfoo.so", "symbol": "bar", "backend": 123}]}"#
+        )
+        .is_err());
+        let hook_overrides = HybridConfig::from_json_str(
+            r#"{
+                "hooks": [
+                    {"lib": "liba.so", "symbol": "sign", "trace_backend": "qbdi"},
+                    {"lib": "libb.so", "jni_onload": true, "backend": "uc"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            hook_overrides.hooks[0],
+            HookTargetSpec::Symbol {
+                lib: "liba.so".to_string(),
+                symbol: "sign".to_string(),
+                backend: Some(TraceBackend::Qbdi),
+            }
+        );
+        assert_eq!(
+            hook_overrides.hooks[1],
+            HookTargetSpec::JniOnLoad {
+                lib: "libb.so".to_string(),
+                backend: Some(TraceBackend::Unicorn),
+            }
+        );
+
+        // 验证仓库随附 config.example.json 合法可解析
+        let example = include_str!("../module/config.example.json");
+        let parsed_example = HybridConfig::from_json_str(example).unwrap();
+        assert_eq!(parsed_example.backend, TraceBackend::Unicorn);
+        assert_eq!(parsed_example.qbdi_stack_size, 1024 * 1024);
     }
 }

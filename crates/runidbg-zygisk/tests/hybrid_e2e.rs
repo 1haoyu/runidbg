@@ -1041,3 +1041,1105 @@ fn test_mid_emulation_error_flushes_partial_trace_and_never_returns_incoming_x0(
     rt.uninstall_hook(h3).unwrap();
     rt.reset_for_tests().unwrap();
 }
+
+#[cfg(not(feature = "qbdi"))]
+#[test]
+fn test_qbdi_config_graceful_fallback_without_feature() {
+    use runidbg_zygisk::config::TraceBackend;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    let code_page = JitCodePage::from_asm(
+        r#"
+        add x0, x0, x1
+        add x0, x0, #13
+        ret
+        "#,
+    );
+
+    let captured: Arc<Mutex<Vec<TraceOutputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        max_insns: 1000,
+        max_hits: 2,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    })));
+    rt.register_emulated_module(
+        "libfallback_qbdi.so",
+        code_page.base_va(),
+        code_page.end_va(),
+        vec![(code_page.base_va(), code_page.end_va())],
+    );
+    let hook_id = rt
+        .install_hook(
+            "add13",
+            code_page.base_va(),
+            code_page.base_va(),
+            Some(2),
+            code_page.is_jit,
+        )
+        .expect("install add13 hook");
+
+    type AddFn = extern "C" fn(u64, u64) -> u64;
+    let f: AddFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
+    assert_eq!(f(10, 20), 43);
+    {
+        let evs = captured.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(
+            evs[0]
+                .info
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("backend=unicorn"),
+            "未编入 qbdi feature 时应自动降级至 unicorn 后端: {:?}",
+            evs[0].info.note
+        );
+    }
+
+    rt.uninstall_hook(hook_id).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_e2e_trace_mem_hle_and_decompile_parity() {
+    use runidbg_zygisk::config::TraceBackend;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 与 Unicorn E2E 完全相同的 ARM64 目标函数：调用真实 malloc/memcpy/gettimeofday/free + 算术变换
+    let code_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-80]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+        stp x21, x22, [sp, #32]
+        stp x23, x24, [sp, #48]
+
+        mov x19, x0              // a
+        mov x20, x1              // b
+        mov x21, x3              // memcpy
+        mov x22, x4              // free
+        mov x23, x5              // gettimeofday
+
+        mov x0, #64
+        blr x2
+        mov x24, x0              // heap_ptr
+
+        mov x9, #0x1234
+        eor x10, x19, x9
+        add x11, x20, x20, lsl #2   // b * 5
+        str x10, [sp, #64]
+        str x11, [sp, #72]
+
+        mov x0, x24
+        add x1, sp, #64
+        mov x2, #16
+        blr x21
+
+        add x0, sp, #64
+        mov x1, #0
+        blr x23
+
+        ldr x12, [x24, #0]
+        ldr x13, [x24, #8]
+        add x19, x12, x13
+        mov x14, #0x99
+        eor x19, x19, x14
+
+        mov x0, x24
+        blr x22
+
+        mov x0, x19
+        ldp x23, x24, [sp, #48]
+        ldp x21, x22, [sp, #32]
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #80
+        ret
+        "#,
+    );
+
+    let captured: Arc<Mutex<Vec<TraceOutputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Full,
+        max_insns: 100_000,
+        max_hits: 4,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    })));
+    rt.register_emulated_module(
+        "libqbdi_demo.so",
+        code_page.base_va(),
+        code_page.end_va(),
+        vec![(code_page.base_va(), code_page.end_va())],
+    );
+    let hook_id = rt
+        .install_hook(
+            "qbdi_demo_compute",
+            code_page.base_va(),
+            code_page.base_va(),
+            Some(4),
+            code_page.is_jit,
+        )
+        .expect("install_hook failed");
+
+    type TargetFn = extern "C" fn(
+        u64,
+        u64,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+    ) -> u64;
+    let f: TargetFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
+    let a = 0x1000_2000u64;
+    let b = 0x0000_0042u64;
+    let expected = ((a ^ 0x1234).wrapping_add(b.wrapping_mul(5))) ^ 0x99;
+
+    // 连续调用 2 次：验证首次冷编译 + 二次热代码缓存复用均返回完全一致的结果
+    for _ in 0..2 {
+        let ret = f(
+            a,
+            b,
+            libc::malloc as *const c_void,
+            libc::memcpy as *const c_void,
+            libc::free as *const c_void,
+            libc::gettimeofday as *const c_void,
+        );
+        assert_eq!(ret, expected, "QBDI 执行结果必须与原生完全一致");
+    }
+
+    let events = captured.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    let ev = &events[0];
+    assert!(
+        ev.info
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("backend=qbdi"),
+        "note 必须标明 backend=qbdi: {:?}",
+        ev.info.note
+    );
+    assert!(ev.info.idx_insns >= 25, "应录到完整指令序列: {}", ev.info.idx_insns);
+    assert!(
+        ev.info.has_ext && ev.info.ext_events > 0,
+        "Full 模式必须产出访存与 HLE 扩展流"
+    );
+    assert!(ev.escapes >= 4, "应捕获 malloc/memcpy/gettimeofday/free 至少 4 次外部转移");
+
+    // 落盘验证下游 TraceReader + HLE + decompile v2 全链路无缝兼容
+    let rtrace_path = std::env::temp_dir().join(format!(
+        "runidbg_qbdi_e2e_{}.rtrace",
+        std::process::id()
+    ));
+    std::fs::write(&rtrace_path, &ev.rtrace_bytes).unwrap();
+    let reader = TraceReader::open(&rtrace_path, None).expect("TraceReader::open QBDI .rtrace");
+    let _ = std::fs::remove_file(&rtrace_path);
+
+    assert!(reader.len() >= 25);
+    // 验证所有录制 PC 均落在目标函数真实地址区间内（序言精确还原至 base_va，零 fallback_addr 泄漏）
+    let first_pc = { reader.get(0).expect("first trace record").pc };
+    assert_eq!(
+        first_pc,
+        code_page.base_va(),
+        "首条录制指令必须精确映射回目标函数入口 PC"
+    );
+    for idx in 0..reader.len() {
+        let rec_pc = { reader.get(idx).expect("trace record").pc };
+        assert!(
+            rec_pc >= code_page.base_va() && rec_pc < code_page.end_va(),
+            "不允许回退跳板 PC 泄漏进 .rtrace: idx={idx} pc=0x{:x}",
+            rec_pc
+        );
+    }
+    // 校验二次热代码缓存复用结果一致
+    assert_eq!(events[1].info.idx_insns, ev.info.idx_insns);
+    assert!(events[1]
+        .info
+        .note
+        .as_deref()
+        .unwrap_or("")
+        .contains("backend=qbdi"));
+
+    let hles = reader.hle_events();
+    let hle_ops: Vec<&str> = hles.iter().map(|h| h.op).collect();
+    assert!(
+        hle_ops.contains(&"malloc"),
+        "QBDI HLE 列表应包含 malloc，实际: {hle_ops:?}"
+    );
+    assert!(
+        hle_ops.contains(&"memcpy") || hle_ops.contains(&"memmove"),
+        "QBDI HLE 列表应包含 memcpy/memmove，实际: {hle_ops:?}"
+    );
+    assert!(
+        hle_ops.contains(&"gettimeofday"),
+        "QBDI HLE 列表应包含 gettimeofday，实际: {hle_ops:?}"
+    );
+    assert!(
+        hle_ops.contains(&"free"),
+        "QBDI HLE 列表应包含 free，实际: {hle_ops:?}"
+    );
+
+    let last_idx = reader.len() - 1;
+    let decomp = reader.decompile_slice(
+        &TaintSeed::Reg { reg_id: 0 },
+        &DecompileOptions {
+            anchor_idx: Some(last_idx),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        decomp.verified,
+        Some(true),
+        "QBDI 录制的 .rtrace 必须通过 decompile v2 动态等价校验: {:?}",
+        decomp
+    );
+
+    rt.uninstall_hook(hook_id).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_stack_args_neon_and_max_insns_lossless() {
+    use runidbg_zygisk::config::TraceBackend;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 1) 10 个整型参数（后 2 个经栈传递）求和验证
+    let stack_neon_page = JitCodePage::from_asm(
+        r#"
+        ldr x9, [sp, #0]
+        ldr x10, [sp, #8]
+        add x0, x0, x1
+        add x0, x0, x2
+        add x0, x0, x3
+        add x0, x0, x4
+        add x0, x0, x5
+        add x0, x0, x6
+        add x0, x0, x7
+        add x0, x0, x9
+        add x0, x0, x10
+        ret
+        "#,
+    );
+    let captured: Arc<Mutex<Vec<TraceOutputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Full,
+        max_insns: 1000,
+        max_hits: 2,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    })));
+    rt.register_emulated_module(
+        "libqbdi_stack.so",
+        stack_neon_page.base_va(),
+        stack_neon_page.end_va(),
+        vec![(stack_neon_page.base_va(), stack_neon_page.end_va())],
+    );
+    let h1 = rt
+        .install_hook(
+            "sum10",
+            stack_neon_page.base_va(),
+            stack_neon_page.base_va(),
+            Some(2),
+            stack_neon_page.is_jit,
+        )
+        .expect("install sum10");
+    type Sum10Fn = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    let f10: Sum10Fn = unsafe { std::mem::transmute(stack_neon_page.base_va() as usize) };
+    assert_eq!(f10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    rt.uninstall_hook(h1).unwrap();
+
+    // 2) 128-bit NEON Q0/Q1 入参 -> 逃逸原生 NEON 函数 -> Q0 返回值位精确
+    let neon_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        blr x0
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    rt.register_emulated_module(
+        "libqbdi_neon.so",
+        neon_page.base_va(),
+        neon_page.end_va(),
+        vec![(neon_page.base_va(), neon_page.end_va())],
+    );
+    let h_neon = rt
+        .install_hook(
+            "qbdi_neon_bridge",
+            neon_page.base_va(),
+            neon_page.base_va(),
+            Some(4),
+            neon_page.is_jit,
+        )
+        .expect("install qbdi neon hook");
+    #[allow(improper_ctypes_definitions)]
+    type NeonBridgeFn = extern "C" fn(
+        *const c_void,
+        std::arch::aarch64::uint64x2_t,
+        std::arch::aarch64::uint64x2_t,
+    ) -> std::arch::aarch64::uint64x2_t;
+    let nf: NeonBridgeFn = unsafe { std::mem::transmute(neon_page.base_va() as usize) };
+    unsafe {
+        let a_arr = [0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64];
+        let b_arr = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64];
+        let va = std::arch::aarch64::vld1q_u64(a_arr.as_ptr());
+        let vb = std::arch::aarch64::vld1q_u64(b_arr.as_ptr());
+        let out = nf(native_neon_xor_helper as *const c_void, va, vb);
+        let mut out_arr = [0u64; 2];
+        std::arch::aarch64::vst1q_u64(out_arr.as_mut_ptr(), out);
+        assert_eq!(out_arr[0], a_arr[0] ^ b_arr[0], "QBDI NEON Q0 低 64 位位精确");
+        assert_eq!(out_arr[1], a_arr[1] ^ b_arr[1], "QBDI NEON Q0 高 64 位位精确");
+    }
+    rt.uninstall_hook(h_neon).unwrap();
+
+    // 3) max_insns=20 无损停录：停录后函数仍完整算完 1..=50 = 1275
+    rt.reset_for_tests().unwrap();
+    let loop_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        mov x9, #0
+        mov x10, #1
+    loop_top:
+        add x9, x9, x10
+        add x10, x10, #1
+        cmp x10, #51
+        b.lt loop_top
+        mov x0, x9
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    let captured_insns = Arc::new(Mutex::new(0usize));
+    let ci_clone = Arc::clone(&captured_insns);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        max_insns: 20,
+        max_hits: 4,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        *ci_clone.lock().unwrap() = ev.info.idx_insns;
+    })));
+    rt.register_emulated_module(
+        "libqbdi_loop.so",
+        loop_page.base_va(),
+        loop_page.end_va(),
+        vec![(loop_page.base_va(), loop_page.end_va())],
+    );
+    let h2 = rt
+        .install_hook(
+            "qbdi_sum50",
+            loop_page.base_va(),
+            loop_page.base_va(),
+            Some(4),
+            loop_page.is_jit,
+        )
+        .expect("install qbdi_sum50");
+    type NoArgFn = extern "C" fn() -> u64;
+    let f_loop: NoArgFn = unsafe { std::mem::transmute(loop_page.base_va() as usize) };
+    assert_eq!(f_loop(), 1275);
+    assert_eq!(*captured_insns.lock().unwrap(), 20);
+    rt.uninstall_hook(h2).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_multithreading_and_reentrancy() {
+    use runidbg_zygisk::config::TraceBackend;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 4 线程并发命中同一 QBDI Hook（验证 thread_local! QBDI::VM 池零竞争）
+    let code_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        mul x9, x0, x0
+        add x0, x9, x1
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    let count = Arc::new(Mutex::new(0usize));
+    let cnt_clone = Arc::clone(&count);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::RegDelta,
+        max_insns: 10_000,
+        max_hits: 16,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |_| {
+        *cnt_clone.lock().unwrap() += 1;
+    })));
+    rt.register_emulated_module(
+        "libqbdi_mt.so",
+        code_page.base_va(),
+        code_page.end_va(),
+        vec![(code_page.base_va(), code_page.end_va())],
+    );
+    let h = rt
+        .install_hook(
+            "qbdi_mt_fn",
+            code_page.base_va(),
+            code_page.base_va(),
+            Some(16),
+            code_page.is_jit,
+        )
+        .expect("install mt hook");
+
+    let fn_va = code_page.base_va();
+    let handles: Vec<_> = (0u64..4)
+        .map(|tid| {
+            std::thread::spawn(move || {
+                type MtFn = extern "C" fn(u64, u64) -> u64;
+                let f: MtFn = unsafe { std::mem::transmute(fn_va as usize) };
+                for iter in 0u64..4 {
+                    let x = tid * 10 + iter;
+                    let y = iter + 3;
+                    assert_eq!(f(x, y), x * x + y);
+                }
+            })
+        })
+        .collect();
+    for th in handles {
+        th.join().unwrap();
+    }
+    assert_eq!(*count.lock().unwrap(), 16);
+
+    rt.uninstall_hook(h).unwrap();
+    rt.reset_for_tests().unwrap();
+
+    // 2) 嵌套重入（skip_reentrant=false）：通过 native_reenter_callback 递归命中同一 QBDI Hook
+    let rec_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+
+        mov x19, x0
+        cbnz x19, rec_go
+        mov x0, #10
+        b rec_done
+    rec_go:
+        mov x0, x19
+        mov x20, x1
+        mov x1, x2
+        blr x20
+        add x0, x0, x19
+    rec_done:
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+        "#,
+    );
+    let rec_traces = Arc::new(Mutex::new(0usize));
+    let rt_clone = Arc::clone(&rec_traces);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        max_hits: 0,
+        skip_reentrant: false,
+        max_reentry_depth: 8,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |_| {
+        *rt_clone.lock().unwrap() += 1;
+    })));
+    rt.register_emulated_module(
+        "libqbdi_rec.so",
+        rec_page.base_va(),
+        rec_page.end_va(),
+        vec![(rec_page.base_va(), rec_page.end_va())],
+    );
+    let h_rec = rt
+        .install_hook(
+            "qbdi_recursive_fn",
+            rec_page.base_va(),
+            rec_page.base_va(),
+            Some(0),
+            rec_page.is_jit,
+        )
+        .expect("install rec hook");
+    type RecFn = extern "C" fn(u64, *const c_void, u64) -> u64;
+    let f_rec: RecFn = unsafe { std::mem::transmute(rec_page.base_va() as usize) };
+    // rec(3) = 3 + rec(2) = 3 + 2 + rec(1) = 3 + 2 + 1 + rec(0) = 3 + 2 + 1 + 10 = 16
+    assert_eq!(
+        f_rec(3, native_reenter_callback as *const c_void, rec_page.base_va()),
+        16
+    );
+    assert_eq!(*rec_traces.lock().unwrap(), 4, "4 层递归调用应各自租借独立 QBDI VM 并产出 4 份 trace");
+
+    rt.uninstall_hook(h_rec).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_svc_interception_exit_and_error_fallback() {
+    use runidbg_zygisk::config::{ErrorFallbackPolicy, TraceBackend};
+    use runidbg_zygisk::hybrid::SvcResult;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 1) SVC #0 在 stealth=false 下也必须走 svc_handler：
+    //    返回 0x100 并精确推进至 svc+4（执行 add x0, x0, #7 -> 0x107）
+    let svc_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        mov x8, #172
+        svc #0
+        add x0, x0, #7
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    let svc_hits = Arc::new(Mutex::new(0u64));
+    let sh_clone = Arc::clone(&svc_hits);
+    rt.set_svc_handler(Some(Arc::new(move |args| {
+        *sh_clone.lock().unwrap() += 1;
+        assert_eq!(args.nr, 172);
+        Ok(SvcResult {
+            ret_x0: 0x100,
+            hle_event: None,
+            memory_mutated: false,
+            terminate_emulation: false,
+        })
+    })));
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::RegDelta,
+        stealth: false, // 显式关闭 stealth，验证 svc_handler 仍正常生效
+        max_hits: 4,
+        ..Default::default()
+    });
+    rt.register_emulated_module(
+        "libqbdi_svc.so",
+        svc_page.base_va(),
+        svc_page.end_va(),
+        vec![(svc_page.base_va(), svc_page.end_va())],
+    );
+    let h1 = rt
+        .install_hook(
+            "qbdi_svc_fn",
+            svc_page.base_va(),
+            svc_page.base_va(),
+            Some(4),
+            svc_page.is_jit,
+        )
+        .expect("install qbdi svc hook");
+    type NoArgFn = extern "C" fn() -> u64;
+    let f1: NoArgFn = unsafe { std::mem::transmute(svc_page.base_va() as usize) };
+    assert_eq!(f1(), 0x107, "QBDI BREAK_TO_VM 必须推进至 svc+4 而不跳过后续指令");
+    assert_eq!(*svc_hits.lock().unwrap(), 1);
+    rt.uninstall_hook(h1).unwrap();
+
+    // 2) SYS_EXIT 优雅终止 + shadow_return=true：刷出 .rtrace 且绝不重跑原生杀进程
+    rt.reset_for_tests().unwrap();
+    let exit_events = Arc::new(Mutex::new(Vec::<TraceOutputEvent>::new()));
+    let ee_clone = Arc::clone(&exit_events);
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        ee_clone.lock().unwrap().push(ev);
+    })));
+    rt.set_svc_handler(Some(Arc::new(|_| {
+        Ok(SvcResult {
+            ret_x0: 0x42,
+            hle_event: None,
+            memory_mutated: false,
+            terminate_emulation: true,
+        })
+    })));
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        shadow_return: true,
+        stealth: false,
+        max_hits: 2,
+        ..Default::default()
+    });
+    rt.register_emulated_module(
+        "libqbdi_exit.so",
+        svc_page.base_va(),
+        svc_page.end_va(),
+        vec![(svc_page.base_va(), svc_page.end_va())],
+    );
+    let h2 = rt
+        .install_hook(
+            "qbdi_exit_fn",
+            svc_page.base_va(),
+            svc_page.base_va(),
+            Some(2),
+            svc_page.is_jit,
+        )
+        .expect("install qbdi exit hook");
+    assert_eq!(f1(), 0, "TerminatedByExit + shadow_return 应安全返回 0 而不重跑原生");
+    assert_eq!(exit_events.lock().unwrap().len(), 1);
+    rt.uninstall_hook(h2).unwrap();
+
+    // 3) 中途 svc_handler 返回 Err + ErrorFallbackPolicy::Null：刷出 status=ERROR 部分 trace 并返回 0
+    rt.reset_for_tests().unwrap();
+    let err_events = Arc::new(Mutex::new(Vec::<TraceOutputEvent>::new()));
+    let er_clone = Arc::clone(&err_events);
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        er_clone.lock().unwrap().push(ev);
+    })));
+    rt.set_svc_handler(Some(Arc::new(|_| {
+        Err("simulated qbdi svc failure".to_string())
+    })));
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::RegDelta,
+        error_fallback: ErrorFallbackPolicy::Null,
+        stealth: false,
+        max_hits: 2,
+        ..Default::default()
+    });
+    rt.register_emulated_module(
+        "libqbdi_err.so",
+        svc_page.base_va(),
+        svc_page.end_va(),
+        vec![(svc_page.base_va(), svc_page.end_va())],
+    );
+    let h3 = rt
+        .install_hook(
+            "qbdi_err_fn",
+            svc_page.base_va(),
+            svc_page.base_va(),
+            Some(2),
+            svc_page.is_jit,
+        )
+        .expect("install qbdi err hook");
+    type OneArgFn = extern "C" fn(u64) -> u64;
+    let f3: OneArgFn = unsafe { std::mem::transmute(svc_page.base_va() as usize) };
+    assert_eq!(f3(0xDEAD_BEEF), 0, "ErrorFallbackPolicy::Null 严禁将入参 X0 冒充返回值");
+    let errs = err_events.lock().unwrap();
+    assert_eq!(errs.len(), 1);
+    assert!(
+        errs[0]
+            .info
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("status=ERROR"),
+        "中途出错必须落盘带 status=ERROR 的部分 trace: {:?}",
+        errs[0].info.note
+    );
+
+    rt.uninstall_hook(h3).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_pc_relative_prologue_self_recursion_and_cache_invalidation() {
+    use runidbg_zygisk::config::TraceBackend;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 1) 前 16B 序言包含 PC 相对指令（cbz + adrp）且会直接自递归 `bl self_rec`：
+    //    sum_rec(n): if n == 0 { 0 } else { n + sum_rec(n - 1) }
+    //    验证：
+    //    a) good64 展开 cbz/adrp 后，.rtrace 中所有 PC 仍精确位于 [base_va, end_va) 且无合成跳板泄漏；
+    //    b) 默认 skip_reentrant=true 下模块内自递归通过 BREAK_TO_VM 无缝走 fallback_addr，完整录制全部递归帧！
+    let rec_page = JitCodePage::from_asm(
+        r#"
+    self_rec:
+        cbz x0, base_case
+        adrp x9, #0
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        str x0, [sp, #16]
+        sub x0, x0, #1
+        bl self_rec
+        ldr x1, [sp, #16]
+        add x0, x0, x1
+        ldp x29, x30, [sp], #32
+        ret
+    base_case:
+        mov x0, #0
+        ret
+        "#,
+    );
+
+    let captured = Arc::new(Mutex::new(Vec::<TraceOutputEvent>::new()));
+    let cap_clone = Arc::clone(&captured);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Full,
+        skip_reentrant: true, // 默认开启，验证模块内自递归仍完整录进同一份 trace
+        skip_hits: 1,         // 跳过第 1 次命中，录制第 2、3 次，第 4 次超出 max_hits 回退原生
+        max_hits: 2,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    })));
+    rt.register_emulated_module(
+        "libqbdi_reloc_rec.so",
+        rec_page.base_va(),
+        rec_page.end_va(),
+        vec![(rec_page.base_va(), rec_page.end_va())],
+    );
+    let h_rec = rt
+        .install_hook(
+            "self_rec",
+            rec_page.base_va(),
+            rec_page.base_va(),
+            Some(2),
+            rec_page.is_jit,
+        )
+        .expect("install self_rec");
+
+    type OneArgFn = extern "C" fn(u64) -> u64;
+    let f_rec: OneArgFn = unsafe { std::mem::transmute(rec_page.base_va() as usize) };
+    // Hit #1 被 skip_hits=1 跳过（原生执行），不产生 trace
+    assert_eq!(f_rec(4), 10);
+    assert_eq!(captured.lock().unwrap().len(), 0);
+    // Hit #2、#3 走 QBDI 录制
+    assert_eq!(f_rec(4), 10);
+    assert_eq!(f_rec(5), 15);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    // Hit #4 超出 max_hits=2，回退原生不产生新 trace
+    assert_eq!(f_rec(6), 21);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    let ev0 = captured.lock().unwrap()[0].clone();
+    let rtrace_path = std::env::temp_dir().join(format!(
+        "runidbg_qbdi_reloc_{}.rtrace",
+        std::process::id()
+    ));
+    std::fs::write(&rtrace_path, &ev0.rtrace_bytes).unwrap();
+    let reader = TraceReader::open(&rtrace_path, None).expect("open reloc rtrace");
+    let _ = std::fs::remove_file(&rtrace_path);
+
+    // 5 层递归（4->3->2->1->0），每层 10+ 条指令，必须完整录下且每条 PC 均严格落在原函数范围内
+    assert!(
+        reader.len() >= 35,
+        "模块内自递归应完整录制全部递归帧，实测仅 {} 条",
+        reader.len()
+    );
+    assert_eq!({ reader.get(0).unwrap().pc }, rec_page.base_va());
+    assert_eq!({ reader.get(1).unwrap().pc }, rec_page.base_va() + 4);
+    assert_eq!({ reader.get(2).unwrap().pc }, rec_page.base_va() + 8);
+    for idx in 0..reader.len() {
+        let rec_pc = { reader.get(idx).unwrap().pc };
+        assert!(
+            rec_pc >= rec_page.base_va() && rec_pc < rec_page.end_va(),
+            "重定位展开后不允许出现回退跳板 PC: idx={idx} pc=0x{:x}",
+            rec_pc
+        );
+    }
+    rt.uninstall_hook(h_rec).unwrap();
+
+    // 2) `uninstall_hook` 触发 router.epoch 递增 -> 清空 QBDI JIT 缓存，
+    //    验证在同线程复用的 PooledQbdiVm 上：A 调用已 Hook 的 B，卸载 B 后再调 A，
+    //    B 绝不会命中缓存中已失效的旧 InlineHook 跳板（否则会误返回 0）！
+    rt.reset_for_tests().unwrap();
+    let pair_page = JitCodePage::from_asm(
+        r#"
+    caller_a:
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        bl callee_b
+        add x0, x0, #100
+        ldp x29, x30, [sp], #16
+        ret
+        nop
+        nop
+    callee_b:
+        add x0, x0, #7
+        add x0, x0, #3
+        add x0, x0, #2
+        add x0, x0, #1
+        ret
+        "#,
+    );
+    let caller_va = pair_page.base_va();
+    let callee_va = pair_page.base_va() + 8 * 4;
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        max_hits: 0,
+        ..Default::default()
+    });
+    rt.register_emulated_module(
+        "libqbdi_pair.so",
+        pair_page.base_va(),
+        pair_page.end_va(),
+        vec![(pair_page.base_va(), pair_page.end_va())],
+    );
+    let h_a = rt
+        .install_hook("caller_a", caller_va, pair_page.base_va(), Some(0), pair_page.is_jit)
+        .expect("install caller_a");
+    let h_b = rt
+        .install_hook("callee_b", callee_va, pair_page.base_va(), Some(0), pair_page.is_jit)
+        .expect("install callee_b");
+
+    let f_a: OneArgFn = unsafe { std::mem::transmute(caller_va as usize) };
+    assert_eq!(f_a(5), 5 + 13 + 100);
+
+    // 卸载 callee_b：router.epoch 递增，触发同线程 QBDI VM 清空 JIT 缓存并执行恢复后的原生 callee_b
+    rt.uninstall_hook(h_b).unwrap();
+    assert_eq!(
+        f_a(9),
+        9 + 13 + 100,
+        "卸载兄弟 Hook 后 QBDI 必须失效旧 JIT 缓存并正确执行恢复后的目标函数"
+    );
+
+    // shadow_return=true 验证（正常返回结果与原生一致）
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        shadow_return: true,
+        max_hits: 0,
+        ..Default::default()
+    });
+    assert_eq!(f_a(11), 11 + 13 + 100);
+
+    rt.uninstall_hook(h_a).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_per_hook_mixed_backend_override() {
+    use runidbg_zygisk::config::TraceBackend;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 同一模块内两个导出函数：fn_uni 覆写走 Unicorn（适合冷启动 JNI_OnLoad），fn_qbdi 覆写走 QBDI（适合热算法）
+    let page = JitCodePage::from_asm(
+        r#"
+    fn_uni:
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        add x0, x0, #11
+        ldp x29, x30, [sp], #16
+        ret
+        nop
+        nop
+        nop
+    fn_qbdi:
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        add x0, x0, #22
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    let va_uni = page.base_va();
+    let va_qbdi = page.base_va() + 8 * 4;
+
+    let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n_clone = Arc::clone(&notes);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Unicorn, // 全局默认 Unicorn
+        trace_level: TraceLevel::Full,
+        max_hits: 4,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        n_clone
+            .lock()
+            .unwrap()
+            .push(ev.info.note.unwrap_or_default());
+    })));
+    rt.register_emulated_module(
+        "libmixed.so",
+        page.base_va(),
+        page.end_va(),
+        vec![(page.base_va(), page.end_va())],
+    );
+
+    let h_uni = rt
+        .install_hook_with_backend(
+            "fn_uni",
+            va_uni,
+            page.base_va(),
+            Some(4),
+            page.is_jit,
+            Some(TraceBackend::Unicorn),
+        )
+        .expect("install fn_uni");
+    let h_qbdi = rt
+        .install_hook_with_backend(
+            "fn_qbdi",
+            va_qbdi,
+            page.base_va(),
+            Some(4),
+            page.is_jit,
+            Some(TraceBackend::Qbdi),
+        )
+        .expect("install fn_qbdi");
+
+    type OneArgFn = extern "C" fn(u64) -> u64;
+    let f_uni: OneArgFn = unsafe { std::mem::transmute(va_uni as usize) };
+    let f_qbdi: OneArgFn = unsafe { std::mem::transmute(va_qbdi as usize) };
+
+    assert_eq!(f_uni(100), 111);
+    assert_eq!(f_qbdi(100), 122);
+
+    {
+        let got_notes = notes.lock().unwrap();
+        assert_eq!(got_notes.len(), 2);
+        assert!(
+            got_notes[0].contains("backend=unicorn"),
+            "fn_uni 应走 Unicorn: {}",
+            got_notes[0]
+        );
+        assert!(
+            got_notes[1].contains("backend=qbdi"),
+            "fn_qbdi 应走单 Hook 覆写的 QBDI: {}",
+            got_notes[1]
+        );
+    }
+
+    // 反向覆写验证：全局默认 QBDI，fn_uni 覆写 Unicorn，fn_inherit(None) 继承全局 QBDI
+    rt.uninstall_hook(h_uni).unwrap();
+    rt.uninstall_hook(h_qbdi).unwrap();
+    notes.lock().unwrap().clear();
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Fast,
+        max_hits: 4,
+        ..Default::default()
+    });
+    let h_uni2 = rt
+        .install_hook_with_backend(
+            "fn_uni_rev",
+            va_uni,
+            page.base_va(),
+            Some(4),
+            page.is_jit,
+            Some(TraceBackend::Unicorn),
+        )
+        .expect("install fn_uni_rev");
+    let h_inherit = rt
+        .install_hook_with_backend(
+            "fn_qbdi_inherit",
+            va_qbdi,
+            page.base_va(),
+            Some(4),
+            page.is_jit,
+            None,
+        )
+        .expect("install fn_qbdi_inherit");
+    assert_eq!(f_uni(200), 211);
+    assert_eq!(f_qbdi(200), 222);
+    {
+        let rev_notes = notes.lock().unwrap();
+        assert_eq!(rev_notes.len(), 2);
+        assert!(rev_notes[0].contains("backend=unicorn"), "{}", rev_notes[0]);
+        assert!(rev_notes[1].contains("backend=qbdi"), "{}", rev_notes[1]);
+    }
+    rt.uninstall_hook(h_uni2).unwrap();
+    rt.uninstall_hook(h_inherit).unwrap();
+
+    // 验证 max_insns 截断进入 C++ `!tracing_active` 快路径后，后续 `SVC #0` 依然能穿透到 svc_handler 并推进至 svc+4！
+    rt.reset_for_tests().unwrap();
+    let post_cutoff_svc = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        mov x9, #0
+        mov x10, #25
+    spin:
+        add x9, x9, #1
+        cmp x9, x10
+        b.lt spin
+        mov x8, #172
+        svc #0
+        add x0, x0, x9
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    let post_svc_hits = Arc::new(Mutex::new(0u64));
+    let psh_clone = Arc::clone(&post_svc_hits);
+    let post_insns = Arc::new(Mutex::new(0usize));
+    let pi_clone = Arc::clone(&post_insns);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Qbdi,
+        trace_level: TraceLevel::Full,
+        max_insns: 10, // 循环中第 10 条指令即截断进入 C++ 快路径，SVC #0 在第 ~80 条指令处
+        max_hits: 2,
+        stealth: false,
+        ..Default::default()
+    });
+    rt.set_svc_handler(Some(Arc::new(move |args| {
+        *psh_clone.lock().unwrap() += 1;
+        assert_eq!(args.nr, 172);
+        Ok(runidbg_zygisk::hybrid::SvcResult {
+            ret_x0: 0x300,
+            hle_event: None,
+            memory_mutated: false,
+            terminate_emulation: false,
+        })
+    })));
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        *pi_clone.lock().unwrap() = ev.info.idx_insns;
+    })));
+    rt.register_emulated_module(
+        "libpost_cutoff_svc.so",
+        post_cutoff_svc.base_va(),
+        post_cutoff_svc.end_va(),
+        vec![(post_cutoff_svc.base_va(), post_cutoff_svc.end_va())],
+    );
+    let h_post = rt
+        .install_hook(
+            "post_cutoff_svc",
+            post_cutoff_svc.base_va(),
+            post_cutoff_svc.base_va(),
+            Some(2),
+            post_cutoff_svc.is_jit,
+        )
+        .expect("install post_cutoff_svc");
+    type NoArgFn = extern "C" fn() -> u64;
+    let f_post: NoArgFn = unsafe { std::mem::transmute(post_cutoff_svc.base_va() as usize) };
+    // svc 返回 0x300 + x9(=25) = 0x319
+    assert_eq!(f_post(), 0x300 + 25, "max_insns 截断进入 C++ 快路径后 SVC #0 仍须完整拦截");
+    assert_eq!(*post_svc_hits.lock().unwrap(), 1);
+    assert_eq!(*post_insns.lock().unwrap(), 10);
+
+    rt.uninstall_hook(h_post).unwrap();
+    rt.reset_for_tests().unwrap();
+}

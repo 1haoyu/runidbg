@@ -38,7 +38,9 @@ use anyhow::{anyhow, bail, Result};
 
 use self::parse::{parse_expr, parse_imm, parse_reg, split_operands, Expr};
 
-pub use self::reloc::{relocate_instruction, relocate_instructions};
+pub use self::reloc::{
+    relocate_instruction, relocate_instructions, relocate_instructions_with_spans, RelocatedSpan,
+};
 
 // ============================================================================
 // 1. 公共便捷 API 与 Inline Hook 跳板辅助
@@ -847,5 +849,44 @@ mod tests {
         // P1-6: clrex #0 与 isb sy 正确编码
         assert_eq!(assemble_words("clrex #0", 0).unwrap()[0], 0xD503_305F);
         assert_eq!(assemble_words("isb sy", 0).unwrap()[0], 0xD503_3FDF);
+    }
+
+    #[test]
+    fn test_relocate_instructions_with_spans_far_expansion() {
+        // cbz x0, +0x40; adrp x9, #0x4000; ldr x10, #0x80; add x0, x0, #1
+        let words: [u32; 4] = [
+            0xB400_0200, // cbz x0, #0x40
+            0x9000_0029, // adrp x9, #0x4000
+            0x5800_040A, // ldr x10, #0x80
+            0x9100_0400, // add x0, x0, #1
+        ];
+        let mut raw = Vec::with_capacity(16);
+        for w in words {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        let old_pc = 0x0000_0070_0000_0000u64;
+        // 远距 > 4 GiB，迫使 cbz / adrp / ldr literal 全部展开为多条指令
+        let new_pc = 0x0000_0075_0000_0000u64;
+        let (reloc, spans) = relocate_instructions_with_spans(&raw, old_pc, new_pc).unwrap();
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].orig_off, 0);
+        assert_eq!(spans[0].orig_word, words[0]);
+        assert!(spans[0].reloc_end - spans[0].reloc_start > 4);
+        assert!(!spans[0].last_insn_has_real_mem);
+
+        assert_eq!(spans[1].orig_off, 4);
+        assert_eq!(spans[1].reloc_start, spans[0].reloc_end);
+        assert!(spans[1].reloc_end - spans[1].reloc_start > 4);
+        assert!(!spans[1].last_insn_has_real_mem);
+
+        assert_eq!(spans[2].orig_off, 8);
+        assert_eq!(spans[2].reloc_start, spans[1].reloc_end);
+        assert!(spans[2].reloc_end - spans[2].reloc_start > 4);
+        assert!(spans[2].last_insn_has_real_mem, "超距 LDR literal 末条指令应标记含真实访存");
+
+        assert_eq!(spans[3].orig_off, 12);
+        assert_eq!(spans[3].reloc_start, spans[2].reloc_end);
+        assert_eq!(spans[3].reloc_end - spans[3].reloc_start, 4);
+        assert_eq!(spans[3].reloc_end as usize, reloc.len());
     }
 }

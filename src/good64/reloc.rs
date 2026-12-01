@@ -253,11 +253,41 @@ fn extract_intra_block_target(word: u32, cur_old: u64, old_pc: u64, end_old: u64
     }
 }
 
-/// 批量重定位一段连续 ARM64 指令字节流（从 `old_pc` 搬运到 `new_pc`）
+/// 单条原始 ARM64 指令重定位后的字节跨度映射
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelocatedSpan {
+    /// 原始指令在输入字节流中的偏移（字节，4 的倍数）
+    pub orig_off: u16,
+    /// 原始 32-bit 小端指令字
+    pub orig_word: u32,
+    /// 重定位后在输出字节流中的起始偏移（字节，含）
+    pub reloc_start: u16,
+    /// 重定位后在输出字节流中的结束偏移（字节，不含）
+    pub reloc_end: u16,
+    /// 当指令被展开为多条指令（`reloc_end - reloc_start > 4`）时，末条指令是否执行真实内存读（如超距 `LDR literal`）
+    pub last_insn_has_real_mem: bool,
+}
+
+#[inline]
+fn is_ldr_literal_word(word: u32) -> bool {
+    if (word & 0x3B00_0000) != 0x1800_0000 || (word & 0xFF00_0000) == 0xDC00_0000 {
+        return false;
+    }
+    let is_fp = (word & 0x0400_0000) != 0;
+    let opc = (word >> 30) & 3;
+    let rt = word & 0x1F;
+    is_fp || (opc != 3 && rt != 31)
+}
+
+/// 批量重定位一段连续 ARM64 指令字节流（从 `old_pc` 搬运到 `new_pc`），并返回逐指令重定位跨度表
 ///
 /// 支持多遍不动点布局：若块内存在指向 `[old_pc, old_pc + bytes.len())` 内部的分支/ADR，
 /// 会将其目标自动重定向到新地址空间 `new_pc` 下对应指令的新位置。
-pub fn relocate_instructions(bytes: &[u8], old_pc: u64, new_pc: u64) -> Result<Vec<u8>> {
+pub fn relocate_instructions_with_spans(
+    bytes: &[u8],
+    old_pc: u64,
+    new_pc: u64,
+) -> Result<(Vec<u8>, Vec<RelocatedSpan>)> {
     if !bytes.len().is_multiple_of(4) {
         bail!("待重定位指令字节长度 {} 必须为 4 的倍数", bytes.len());
     }
@@ -268,7 +298,7 @@ pub fn relocate_instructions(bytes: &[u8], old_pc: u64, new_pc: u64) -> Result<V
         .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let end_old = old_pc.saturating_add(bytes.len() as u64);
@@ -285,10 +315,12 @@ pub fn relocate_instructions(bytes: &[u8], old_pc: u64, new_pc: u64) -> Result<V
     let mut offsets: Vec<u64> = (0..words.len()).map(|i| (i * 4) as u64).collect();
     let max_passes = if has_intra { 4 } else { 1 };
     let mut final_out = Vec::new();
+    let mut final_spans = Vec::new();
 
     for _ in 0..max_passes {
         let mut out = Vec::with_capacity(bytes.len());
         let mut next_offsets = Vec::with_capacity(words.len());
+        let mut spans = Vec::with_capacity(words.len());
         for (i, &w) in words.iter().enumerate() {
             let cur_old = old_pc.wrapping_add((i * 4) as u64);
             let cur_off = out.len() as u64;
@@ -296,14 +328,34 @@ pub fn relocate_instructions(bytes: &[u8], old_pc: u64, new_pc: u64) -> Result<V
             let cur_new = new_pc.wrapping_add(cur_off);
             let override_target = intra_targets[i].map(|tidx| new_pc.wrapping_add(offsets[tidx]));
             let reloc = relocate_instruction_impl(w, cur_old, cur_new, override_target)?;
+            let reloc_end = cur_off + reloc.len() as u64;
+            let orig_off = u16::try_from(i * 4)
+                .map_err(|_| anyhow::anyhow!("待重定位指令块过大: orig_off={} 超出 u16", i * 4))?;
+            let reloc_start = u16::try_from(cur_off)
+                .map_err(|_| anyhow::anyhow!("重定位后指令块过大: reloc_start={cur_off} 超出 u16"))?;
+            let reloc_end_u16 = u16::try_from(reloc_end)
+                .map_err(|_| anyhow::anyhow!("重定位后指令块过大: reloc_end={reloc_end} 超出 u16"))?;
+            spans.push(RelocatedSpan {
+                orig_off,
+                orig_word: w,
+                reloc_start,
+                reloc_end: reloc_end_u16,
+                last_insn_has_real_mem: reloc.len() > 4 && is_ldr_literal_word(w),
+            });
             out.extend_from_slice(&reloc);
         }
         final_out = out;
+        final_spans = spans;
         if next_offsets == offsets {
             break;
         }
         offsets = next_offsets;
     }
 
-    Ok(final_out)
+    Ok((final_out, final_spans))
+}
+
+/// 批量重定位一段连续 ARM64 指令字节流（从 `old_pc` 搬运到 `new_pc`）
+pub fn relocate_instructions(bytes: &[u8], old_pc: u64, new_pc: u64) -> Result<Vec<u8>> {
+    Ok(relocate_instructions_with_spans(bytes, old_pc, new_pc)?.0)
 }

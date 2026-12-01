@@ -26,7 +26,7 @@ use runidbg_arm64_emu_tracer::tracer::{
 use unicorn_engine::unicorn_const::{uc_error, Arch, HookType, MemType, Mode, Prot};
 use unicorn_engine::{Arm64CpuModel, RegisterARM64, Unicorn};
 
-use crate::config::{ErrorFallbackPolicy, HybridConfig};
+use crate::config::{ErrorFallbackPolicy, HybridConfig, TraceBackend};
 use crate::inline_hook::InlineHookManager;
 use crate::mem_map::{
     invalidate_host_region_cache, os_page_size, query_host_region, query_host_region_uncached,
@@ -43,13 +43,13 @@ const EMU_STACK_SIZE: usize = 256 * 1024;
 /// 每个池化引擎的独立 1:1 Android ShadowCallStack (`X18`) 缓冲大小（16 KiB）
 const EMU_SCS_SIZE: usize = 16 * 1024;
 /// 入口拷贝到模拟栈顶的最大栈参数窗口（256 字节）
-const INCOMING_STACK_ARG_WINDOW: usize = 256;
+pub(crate) const INCOMING_STACK_ARG_WINDOW: usize = 256;
 /// `max_insns == 0` 时的默认内存态 Trace 缓冲容量
 const DEFAULT_UNLIMITED_TRACE_CAPACITY: usize = 500_000;
 /// 连续零进展逃逸上限（防止 `LR` 损坏导致无限逃逸死循环）
 const MAX_ZERO_PROGRESS_ESCAPES: u32 = 64;
 /// 符号缓存最大条目数
-const MAX_SYMBOL_CACHE_ENTRIES: usize = 2048;
+pub(crate) const MAX_SYMBOL_CACHE_ENTRIES: usize = 2048;
 
 const GPR_REGS: [RegisterARM64; 31] = [
     RegisterARM64::X0,
@@ -181,12 +181,20 @@ pub struct SvcResult {
 pub type SvcHandler = Arc<dyn Fn(&SvcArgs) -> Result<SvcResult, String> + Send + Sync>;
 
 /// 已注册 Hook 的运行时元数据
-struct HookEntry {
-    hook_id: u64,
-    name: String,
-    target_pc: u64,
-    module_base: u64,
-    fallback_addr: u64,
+pub(crate) struct HookEntry {
+    pub(crate) hook_id: u64,
+    pub(crate) name: String,
+    pub(crate) target_pc: u64,
+    pub(crate) module_base: u64,
+    pub(crate) fallback_addr: u64,
+    #[allow(dead_code)]
+    pub(crate) fallback_body_end: u64,
+    #[allow(dead_code)]
+    pub(crate) fallback_len: usize,
+    #[allow(dead_code)]
+    pub(crate) reloc_spans: Vec<runidbg_arm64_emu_tracer::good64::RelocatedSpan>,
+    /// 单 Hook 覆盖执行后端（`None` 时继承全局 `HybridConfig::backend`）
+    pub(crate) backend_override: Option<TraceBackend>,
     skip_hits: u64,
     max_hits: u64,
     hit_count: AtomicU64,
@@ -488,10 +496,72 @@ impl PooledEngine {
     }
 }
 
-/// 预装高频 libc 函数真实运行时地址（穿透 Android Bionic `STT_GNU_IFUNC` 隐藏实现如 `__memcpy_aarch64_simd` /
-/// `__memcpy_chk` / `__memset_chk` 与熵源函数，并用 `or_insert` 防止别名覆盖 `memcpy`）
-fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, (Option<String>, u64)>) {
-    let preseeded: [(*const c_void, &str); 10] = [
+/// 预分类后的高频原生 HLE 符号种类（`Copy`，供 QBDI 零分配逃逸热路径直接派发）
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeHleKind {
+    Malloc,
+    Calloc,
+    Realloc,
+    Free,
+    Memcpy,
+    Memmove,
+    Memset,
+    Bzero,
+    Rand,
+    Arc4Random,
+    Arc4RandomBuf,
+    Lrand48,
+    Time,
+    Getrandom,
+    Gettimeofday,
+    ClockGettime,
+}
+
+/// 预分类后的 C++ 静态初始化守卫操作（`Copy`）
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CxaGuardOp {
+    None,
+    Acquire,
+    ReleaseOrAbort,
+}
+
+/// 在符号缓存未命中时一次性完成符号规范化与分类（后续命中零字符串分配、零字符串匹配）
+#[allow(dead_code)]
+pub(crate) fn classify_symbol_name(raw_sym: &str) -> (CxaGuardOp, Option<NativeHleKind>) {
+    let stripped = raw_sym.trim_start_matches('_');
+    let base = stripped.split('$').next().unwrap_or(stripped);
+    let cxa = match base {
+        "cxa_guard_acquire" => CxaGuardOp::Acquire,
+        "cxa_guard_release" | "cxa_guard_abort" => CxaGuardOp::ReleaseOrAbort,
+        _ => CxaGuardOp::None,
+    };
+    let hle = match base {
+        "malloc" => Some(NativeHleKind::Malloc),
+        "calloc" => Some(NativeHleKind::Calloc),
+        "realloc" => Some(NativeHleKind::Realloc),
+        "free" => Some(NativeHleKind::Free),
+        "memcpy" | "memcpy_chk" => Some(NativeHleKind::Memcpy),
+        "platform_memmove" | "memmove" | "memmove_chk" => Some(NativeHleKind::Memmove),
+        "memset" | "memset_chk" | "platform_memset" => Some(NativeHleKind::Memset),
+        "bzero" | "platform_bzero" => Some(NativeHleKind::Bzero),
+        "rand" | "random" => Some(NativeHleKind::Rand),
+        "arc4random" => Some(NativeHleKind::Arc4Random),
+        "arc4random_buf" => Some(NativeHleKind::Arc4RandomBuf),
+        "lrand48" => Some(NativeHleKind::Lrand48),
+        "time" => Some(NativeHleKind::Time),
+        "getrandom" => Some(NativeHleKind::Getrandom),
+        "gettimeofday" => Some(NativeHleKind::Gettimeofday),
+        "clock_gettime" => Some(NativeHleKind::ClockGettime),
+        _ => None,
+    };
+    (cxa, hle)
+}
+
+/// 枚举常见 libc IFUNC / FORTIFY 符号地址与规范名称（供 Unicorn 与 QBDI 共用）
+pub(crate) fn for_each_libc_ifunc_symbol(mut f: impl FnMut(u64, &'static str)) {
+    let preseeded: [(*const c_void, &'static str); 10] = [
         (libc::malloc as *const c_void, "malloc"),
         (libc::calloc as *const c_void, "calloc"),
         (libc::realloc as *const c_void, "realloc"),
@@ -506,13 +576,11 @@ fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, (Option<String>, u64)>) {
     for (ptr, name) in preseeded {
         let va = untag_tbi(ptr as usize as u64);
         if va != 0 {
-            cache
-                .entry(va)
-                .or_insert_with(|| (Some(name.to_string()), 0));
+            f(va, name);
         }
     }
     // 动态查询 Android FORTIFY 与熵源符号（不查 __cxa_guard_*，避免误触 platform libc++.so 或污染 dlerror）
-    let dyn_syms: [(&std::ffi::CStr, &str); 6] = [
+    let dyn_syms: [(&std::ffi::CStr, &'static str); 6] = [
         (c"__memcpy_chk", "memcpy"),
         (c"__memmove_chk", "memmove"),
         (c"__memset_chk", "memset"),
@@ -525,11 +593,21 @@ fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, (Option<String>, u64)>) {
         let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, csym.as_ptr()) };
         if !ptr.is_null() {
             let va = untag_tbi(ptr as usize as u64);
-            cache
-                .entry(va)
-                .or_insert_with(|| (Some(name.to_string()), 0));
+            if va != 0 {
+                f(va, name);
+            }
         }
     }
+}
+
+/// 预装高频 libc 函数真实运行时地址（穿透 Android Bionic `STT_GNU_IFUNC` 隐藏实现如 `__memcpy_aarch64_simd` /
+/// `__memcpy_chk` / `__memset_chk` 与熵源函数，并用 `or_insert` 防止别名覆盖 `memcpy`）
+pub(crate) fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, (Option<String>, u64)>) {
+    for_each_libc_ifunc_symbol(|va, name| {
+        cache
+            .entry(va)
+            .or_insert_with(|| (Some(name.to_string()), 0));
+    });
 }
 
 /// 线程本地引擎池、零分配活跃 Hook 深度与 C++ 静态初始化守卫深度
@@ -562,6 +640,14 @@ fn is_thread_reentrant_or_in_cxa_init() -> bool {
             Err(_) => true,
         })
         .unwrap_or(false)
+}
+
+/// 返回当前线程跨后端（Unicorn + QBDI）的总活跃 Hook 嵌套深度（供两端统一校验 `max_reentry_depth`）
+#[allow(dead_code)]
+pub(crate) fn current_thread_active_hook_depth() -> usize {
+    THREAD_ENGINE_POOL
+        .try_with(|cell| cell.try_borrow().map(|st| st.active_hook_depth).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX)
 }
 
 /// RAII 活跃 Hook 守卫（零堆分配）：确保 panic / 错误返回时必定平衡 `active_hook_depth`
@@ -604,20 +690,20 @@ impl Drop for ActiveHookGuard {
 /// 彻底杜绝下一次调用触发 `__cxa_guard_acquire detected recursive initialization` 崩溃！
 /// 注：若目标库采用 `ANDROID_STL=c++_static` 静态内联 `libc++abi`，`__cxa_guard_acquire` 不走外部逃逸，
 /// 此时需搭配 `skip_hits >= 1` 跳过首调静态初始化。
-struct CxaGuardTracker {
+pub(crate) struct CxaGuardTracker {
     acquired: Vec<(u64, u64)>, // (guard_ptr, abort_fn_pc)
     disarmed: bool,
 }
 
 impl CxaGuardTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             acquired: Vec::new(),
             disarmed: false,
         }
     }
 
-    fn on_acquire(&mut self, guard_ptr: u64, abort_fn_pc: u64) {
+    pub(crate) fn on_acquire(&mut self, guard_ptr: u64, abort_fn_pc: u64) {
         if untag_tbi(guard_ptr) == 0 {
             return;
         }
@@ -629,7 +715,7 @@ impl CxaGuardTracker {
         });
     }
 
-    fn on_finish(&mut self, guard_ptr: u64) {
+    pub(crate) fn on_finish(&mut self, guard_ptr: u64) {
         let canonical = untag_tbi(guard_ptr);
         if let Some(pos) = self
             .acquired
@@ -646,7 +732,7 @@ impl CxaGuardTracker {
     }
 
     /// 模拟正常完成时解除回滚触发器（若函数有意未释放守卫则仅平衡线程计数，不误调 abort）
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.disarmed = true;
         let rem = self.acquired.len();
         if rem > 0 {
@@ -704,7 +790,7 @@ impl Drop for CxaGuardTracker {
 /// 严格在持有 `__cxa_guard_acquire` 的同一个 DSO 内定位 `__cxa_guard_abort`：
 /// - Android/Linux：走纯 Rust 内存态 ELF64 解析（零 `dlopen`/`g_dl_mutex`/linker namespace 冲突，严禁跨 DSO 回退 `RTLD_DEFAULT`）；
 /// - macOS 桌面单测：回退 `dlsym(RTLD_DEFAULT, "__cxa_guard_abort")`。
-fn resolve_cxa_guard_abort_in_dso(fbase: u64) -> u64 {
+pub(crate) fn resolve_cxa_guard_abort_in_dso(fbase: u64) -> u64 {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         if fbase != 0 {
@@ -747,7 +833,7 @@ impl EngineLease {
                 let Ok(mut st) = cell.try_borrow_mut() else {
                     return None;
                 };
-                if st.active_depth >= max_depth {
+                if st.active_depth >= max_depth || st.active_hook_depth > max_depth {
                     return None;
                 }
                 st.active_depth += 1;
@@ -977,24 +1063,27 @@ fn install_intr_hook(uc: &mut Unicorn<'static, EngineState>) -> Result<(), Strin
 
 /// 模拟调用正常返回结果分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EmulateOutcome {
+pub(crate) enum EmulateOutcome {
     /// 函数正常返回至 `EMULATION_RETURN_SENTINEL`
     Completed,
     /// 因拦截 `SYS_EXIT`/`SYS_EXIT_GROUP` 提前优雅终止（严禁触发 `shadow_return` 原生重跑 `exit_group`）
     TerminatedByExit,
+    /// 达到最大重入深度或处于 TLS 析构期：零副作用静默回退至原生函数（不记错误日志）
+    #[allow(dead_code)]
+    SkippedFallback,
 }
 
 /// 模拟调用错误（区分“零副作用可无损回退原生”与“已产生副作用”，并携带完整现场诊断信息）
-struct EmulateError {
-    message: String,
-    can_fallback_natively: bool,
-    pc: u64,
-    lr: u64,
-    sp: u64,
-    emu_x0: u64,
-    insns: u64,
-    escapes: u64,
-    svc_count: u64,
+pub(crate) struct EmulateError {
+    pub(crate) message: String,
+    pub(crate) can_fallback_natively: bool,
+    pub(crate) pc: u64,
+    pub(crate) lr: u64,
+    pub(crate) sp: u64,
+    pub(crate) emu_x0: u64,
+    pub(crate) insns: u64,
+    pub(crate) escapes: u64,
+    pub(crate) svc_count: u64,
 }
 
 /// 全局混合执行运行时
@@ -1279,6 +1368,11 @@ impl HybridRuntime {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn svc_handler(&self) -> Option<SvcHandler> {
+        self.svc_handler.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn router(&self) -> Arc<RwLock<MemoryRouter>> {
         Arc::clone(&self.router)
     }
@@ -1308,6 +1402,19 @@ impl HybridRuntime {
         max_hits: Option<u64>,
         target_is_jit: bool,
     ) -> Result<u64, String> {
+        self.install_hook_with_backend(name, target_pc, module_base, max_hits, target_is_jit, None)
+    }
+
+    /// 安装单个目标函数 Inline Hook，并允许按 Hook 覆写执行后端（例如 `JNI_OnLoad` 走 `Unicorn`、核心算法走 `Qbdi`）
+    pub fn install_hook_with_backend(
+        &self,
+        name: impl Into<String>,
+        target_pc: u64,
+        module_base: u64,
+        max_hits: Option<u64>,
+        target_is_jit: bool,
+        backend_override: Option<TraceBackend>,
+    ) -> Result<u64, String> {
         let hook_id = self.next_hook_id.fetch_add(1, Ordering::Relaxed);
         let cfg_snap = self.config();
         let effective_max_hits = max_hits.unwrap_or(cfg_snap.max_hits as u64);
@@ -1333,6 +1440,10 @@ impl HybridRuntime {
             target_pc: prepared.target_pc,
             module_base,
             fallback_addr: prepared.fallback_addr,
+            fallback_body_end: prepared.fallback_body_end,
+            fallback_len: prepared.fallback_len,
+            reloc_spans: prepared.reloc_spans.clone(),
+            backend_override,
             skip_hits: effective_skip_hits,
             max_hits: effective_max_hits,
             hit_count: AtomicU64::new(0),
@@ -1341,11 +1452,18 @@ impl HybridRuntime {
         if let Ok(mut map) = self.hooks.write() {
             map.insert(hook_id, entry);
         }
+        // 在写入 hooks 表后再递增一次 router.epoch，确保所有缓存活跃 Hook 集合的 QBDI VM 同步纳入新跳板区间
+        if let Ok(mut router) = self.router.write() {
+            router.bump_epoch();
+        }
 
         // Phase 3: 写入实时 16B 跳转（若失败则回滚 hooks 表）
         if let Err(err) = mgr.commit_install(prepared) {
             if let Ok(mut map) = self.hooks.write() {
                 map.remove(&hook_id);
+            }
+            if let Ok(mut router) = self.router.write() {
+                router.bump_epoch();
             }
             return Err(err);
         }
@@ -1368,11 +1486,29 @@ impl HybridRuntime {
             mgr.uninstall(hook_id)
         };
         if res.is_ok() {
+            // 双重纪元屏障：移除前 bump 阻止旧缓存跳转已卸载 hook_id，移除后再次 bump 确保
+            // 任何并发观测到最新 epoch 的 QBDI 线程绝不会在快照中残留已被移除的 Hook！
+            if let Ok(mut router) = self.router.write() {
+                router.bump_epoch();
+            }
             if let Ok(mut map) = self.hooks.write() {
                 map.remove(&hook_id);
             }
+            if let Ok(mut router) = self.router.write() {
+                router.bump_epoch();
+            }
         }
         res
+    }
+
+    /// 快照当前全部已登记 Hook（含卸载进行中尚未移除的项，因 `fallback_addr` 在 `ExecutableArena` 中
+    /// 始终有效，可彻底消除 `uninstall_hook` 并发卸载窗口内的 QBDI 重定向空洞）
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_active_hooks(&self) -> Vec<Arc<HookEntry>> {
+        self.hooks
+            .read()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 卸载全部 Hook 并清空路由状态（供测试隔离清理）
@@ -1497,22 +1633,48 @@ impl HybridRuntime {
         };
 
         let _active_guard = ActiveHookGuard::enter();
-        let lease = match EngineLease::acquire(
-            Arc::clone(&self.router),
-            trace_level,
-            trace_capacity,
-            cfg.max_reentry_depth.max(1),
-        ) {
-            Ok(Some(lease)) => lease,
-            Ok(None) | Err(_) => {
-                // 超过最大重入深度、TLS 析构期或 Unicorn 初始化失败：无损回退原生函数！
-                return entry.fallback_addr;
+        ctx.target_pc = entry.target_pc;
+        let orig_x0 = ctx.x[0];
+
+        // 双后端调度：支持全局配置 + 单 Hook 覆写（例如 JNI_OnLoad 走 Unicorn、热点导出走 QBDI）；
+        // 若配置为 `qbdi` 但未编入 `qbdi` feature，打印一次性错误日志并自动降级为 `unicorn`。
+        let effective_backend = entry.backend_override.unwrap_or(cfg.backend);
+        let use_qbdi = match effective_backend {
+            TraceBackend::Unicorn => false,
+            TraceBackend::Qbdi => {
+                if crate::qbdi::is_qbdi_compiled() {
+                    true
+                } else {
+                    static WARNED_NO_QBDI: AtomicBool = AtomicBool::new(false);
+                    if !WARNED_NO_QBDI.swap(true, Ordering::Relaxed) {
+                        crate::android::log_error(
+                            "config.backend=qbdi requested, but this build does not include the `qbdi` feature; falling back to `unicorn` backend",
+                        );
+                    }
+                    false
+                }
             }
         };
 
-        ctx.target_pc = entry.target_pc;
-        let orig_x0 = ctx.x[0];
-        match self.run_emulated_call(ctx, &entry, hit_index, &cfg, lease) {
+        let run_result = if use_qbdi {
+            crate::qbdi::run_qbdi_call(self, ctx, &entry, hit_index, &cfg, trace_capacity)
+        } else {
+            let lease = match EngineLease::acquire(
+                Arc::clone(&self.router),
+                trace_level,
+                trace_capacity,
+                cfg.max_reentry_depth.max(1),
+            ) {
+                Ok(Some(lease)) => lease,
+                Ok(None) | Err(_) => {
+                    // 超过最大重入深度、TLS 析构期或 Unicorn 初始化失败：无损回退原生函数！
+                    return entry.fallback_addr;
+                }
+            };
+            self.run_emulated_call(ctx, &entry, hit_index, &cfg, lease)
+        };
+
+        match run_result {
             Ok(EmulateOutcome::Completed) => {
                 if cfg.shadow_return {
                     // 调试模式「返回值不写回」：ctx 未被改写，优先在持有 _active_guard 下执行原生回退（防递归重入）
@@ -1534,6 +1696,7 @@ impl HybridRuntime {
                 }
                 0
             }
+            Ok(EmulateOutcome::SkippedFallback) => entry.fallback_addr,
             Err(err) => {
                 let use_native_fallback = err.can_fallback_natively
                     || cfg.error_fallback == ErrorFallbackPolicy::Native;
@@ -1587,17 +1750,39 @@ impl HybridRuntime {
         svc_count: u64,
         error_note: Option<&str>,
     ) {
+        self.flush_tracer_to_sink(
+            &pooled.uc.get_data().tracer,
+            "unicorn",
+            entry,
+            hit_index,
+            escapes,
+            svc_count,
+            error_note,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flush_tracer_to_sink(
+        &self,
+        tracer: &BinaryTracer,
+        backend_name: &str,
+        entry: &HookEntry,
+        hit_index: u64,
+        escapes: u64,
+        svc_count: u64,
+        error_note: Option<&str>,
+    ) {
         let sink = self.trace_sink.read().ok().and_then(|g| g.clone());
         let Some(sink) = sink else {
             return;
         };
         let note = match error_note {
             Some(err_msg) => format!(
-                "hybrid hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}",
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}",
                 entry.name, hit_index, entry.target_pc, escapes, svc_count, err_msg
             ),
             None => format!(
-                "hybrid hook={} hit={} pc=0x{:x} escapes={} svcs={}",
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={}",
                 entry.name, hit_index, entry.target_pc, escapes, svc_count
             ),
         };
@@ -1621,7 +1806,7 @@ impl HybridRuntime {
             note: Some(note.clone()),
             compression_level: 6,
         };
-        let packed = match pooled.uc.get_data().tracer.to_rtrace_bytes(&opts) {
+        let packed = match tracer.to_rtrace_bytes(&opts) {
             Ok(v) => Ok(v),
             Err(first_err) => {
                 // 若因模块列表过大触发 64 KiB 元数据上限，仅保留命中目标模块重试，绝不静默丢弃 Trace
@@ -1640,7 +1825,7 @@ impl HybridRuntime {
                     note: Some(note),
                     compression_level: 6,
                 };
-                pooled.uc.get_data().tracer.to_rtrace_bytes(&minimal)
+                tracer.to_rtrace_bytes(&minimal)
             }
         };
         match packed {
@@ -2253,7 +2438,7 @@ fn execute_native_escape(
 }
 
 /// 检测当前 Android/Linux 进程是否启用了硬件 ARM64 MTE（`PR_GET_TAGGED_ADDR_CTRL` 的 `PR_MTE_TCF_MASK` 非零）
-fn is_process_mte_enabled() -> bool {
+pub(crate) fn is_process_mte_enabled() -> bool {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         static MTE_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2274,7 +2459,7 @@ fn is_process_mte_enabled() -> bool {
 /// 安全从宿主进程内存读取最多 `dst_buf.len()` 字节：
 /// - Android/Linux 优先使用内核非故障 `process_vm_readv(getpid(), ...)`（即便并发 `munmap`/`mprotect` 或 MTE 标签跨界也绝不触发 `SIGSEGV`）；
 /// - 若被 seccomp/EPERM 拒绝或在其他平台，回退至无缓存 VMA 校验读取。
-fn safe_read_host_bytes(ptr_va: u64, dst_buf: &mut [u8]) -> usize {
+pub(crate) fn safe_read_host_bytes(ptr_va: u64, dst_buf: &mut [u8]) -> usize {
     if untag_tbi(ptr_va) == 0 || dst_buf.is_empty() {
         return 0;
     }
@@ -2352,22 +2537,28 @@ fn safe_read_host_u64_prefix(ptr_va: u64, byte_len: usize) -> Option<u64> {
 }
 
 /// 将 `dladdr` 精确解析出的宿主函数名归一化并映射为 `BinaryTracer` 的 `HleOpEvent`
-pub fn classify_native_hle(
-    raw_sym: &str,
+/// 零堆分配版 HLE 构造器：按预分类的 `NativeHleKind` 写入栈上 3 槽数组并返回实际条数（供 QBDI 热路径直用）
+pub(crate) fn emit_native_hle_events(
+    kind: NativeHleKind,
     arg0: u64,
     arg1: u64,
     arg2: u64,
     ret0: u64,
     caller_pc: u64,
-) -> Vec<HleOpEvent> {
-    let stripped = raw_sym.trim_start_matches('_');
-    let base = stripped.split('$').next().unwrap_or(stripped);
-    let mut out = Vec::new();
+    out: &mut [Option<HleOpEvent>; 3],
+) -> usize {
+    let mut n = 0usize;
+    let mut push = |ev: HleOpEvent| {
+        if n < out.len() {
+            out[n] = Some(ev);
+            n += 1;
+        }
+    };
 
-    match base {
-        "malloc" => {
+    match kind {
+        NativeHleKind::Malloc => {
             if ret0 != 0 {
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleMalloc,
                     subop_or_byte: 0,
                     aux_subop: 0,
@@ -2378,10 +2569,10 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "calloc" => {
+        NativeHleKind::Calloc => {
             let total = arg0.saturating_mul(arg1);
             if ret0 != 0 {
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleMalloc,
                     subop_or_byte: 1,
                     aux_subop: 0,
@@ -2391,7 +2582,7 @@ pub fn classify_native_hle(
                     caller_pc,
                 });
                 if total > 0 {
-                    out.push(HleOpEvent {
+                    push(HleOpEvent {
                         kind: ExtKind::HleMemset,
                         subop_or_byte: 0,
                         aux_subop: 2, // calloc_zero
@@ -2403,9 +2594,9 @@ pub fn classify_native_hle(
                 }
             }
         }
-        "realloc" => {
+        NativeHleKind::Realloc => {
             if ret0 != 0 {
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleMalloc,
                     subop_or_byte: 2,
                     aux_subop: 0,
@@ -2415,7 +2606,7 @@ pub fn classify_native_hle(
                     caller_pc,
                 });
                 if arg0 != 0 && arg0 != ret0 && arg1 > 0 {
-                    out.push(HleOpEvent {
+                    push(HleOpEvent {
                         kind: ExtKind::HleMemcpy,
                         subop_or_byte: 2, // realloc_copy
                         aux_subop: 0,
@@ -2424,7 +2615,7 @@ pub fn classify_native_hle(
                         len: arg1,
                         caller_pc,
                     });
-                    out.push(HleOpEvent {
+                    push(HleOpEvent {
                         kind: ExtKind::HleFree,
                         subop_or_byte: 0,
                         aux_subop: 0,
@@ -2436,9 +2627,9 @@ pub fn classify_native_hle(
                 }
             }
         }
-        "free" => {
+        NativeHleKind::Free => {
             if arg0 != 0 {
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleFree,
                     subop_or_byte: 0,
                     aux_subop: 0,
@@ -2449,10 +2640,10 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "memcpy" | "memcpy_chk" | "platform_memmove" | "memmove" | "memmove_chk" => {
+        NativeHleKind::Memcpy | NativeHleKind::Memmove => {
             if arg0 != 0 && arg1 != 0 && arg2 > 0 {
-                let subop = if base.contains("memmove") { 1 } else { 0 };
-                out.push(HleOpEvent {
+                let subop = if kind == NativeHleKind::Memmove { 1 } else { 0 };
+                push(HleOpEvent {
                     kind: ExtKind::HleMemcpy,
                     subop_or_byte: subop,
                     aux_subop: 0,
@@ -2463,9 +2654,9 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "memset" | "memset_chk" | "platform_memset" => {
+        NativeHleKind::Memset => {
             if arg0 != 0 && arg2 > 0 {
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleMemset,
                     subop_or_byte: (arg1 & 0xFF) as u8,
                     aux_subop: 0,
@@ -2476,9 +2667,9 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "bzero" | "platform_bzero" => {
+        NativeHleKind::Bzero => {
             if arg0 != 0 && arg1 > 0 {
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleMemset,
                     subop_or_byte: 0,
                     aux_subop: 1,
@@ -2489,8 +2680,8 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "rand" | "random" => {
-            out.push(HleOpEvent {
+        NativeHleKind::Rand => {
+            push(HleOpEvent {
                 kind: ExtKind::HleSource,
                 subop_or_byte: 0,
                 aux_subop: 0,
@@ -2500,8 +2691,8 @@ pub fn classify_native_hle(
                 caller_pc,
             });
         }
-        "arc4random" => {
-            out.push(HleOpEvent {
+        NativeHleKind::Arc4Random => {
+            push(HleOpEvent {
                 kind: ExtKind::HleSource,
                 subop_or_byte: 1,
                 aux_subop: 0,
@@ -2511,10 +2702,10 @@ pub fn classify_native_hle(
                 caller_pc,
             });
         }
-        "arc4random_buf" => {
+        NativeHleKind::Arc4RandomBuf => {
             if arg0 != 0 && arg1 > 0 {
                 let first8 = safe_read_host_u64_prefix(arg0, arg1 as usize).unwrap_or(0);
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleSource,
                     subop_or_byte: 4, // 按内存熵源（同 getrandom）记录前 8 字节，供离线重建与反编译
                     aux_subop: 0,
@@ -2525,8 +2716,8 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "lrand48" => {
-            out.push(HleOpEvent {
+        NativeHleKind::Lrand48 => {
+            push(HleOpEvent {
                 kind: ExtKind::HleSource,
                 subop_or_byte: 2,
                 aux_subop: 0,
@@ -2536,8 +2727,8 @@ pub fn classify_native_hle(
                 caller_pc,
             });
         }
-        "time" => {
-            out.push(HleOpEvent {
+        NativeHleKind::Time => {
+            push(HleOpEvent {
                 kind: ExtKind::HleSource,
                 subop_or_byte: 3,
                 aux_subop: 0,
@@ -2547,12 +2738,12 @@ pub fn classify_native_hle(
                 caller_pc,
             });
         }
-        "getrandom" => {
-            let n = ret0 as isize;
-            if arg0 != 0 && n > 0 {
-                let len = n as u64;
+        NativeHleKind::Getrandom => {
+            let rlen = ret0 as isize;
+            if arg0 != 0 && rlen > 0 {
+                let len = rlen as u64;
                 let first8 = safe_read_host_u64_prefix(arg0, len as usize).unwrap_or(0);
-                out.push(HleOpEvent {
+                push(HleOpEvent {
                     kind: ExtKind::HleSource,
                     subop_or_byte: 4,
                     aux_subop: 0,
@@ -2563,11 +2754,11 @@ pub fn classify_native_hle(
                 });
             }
         }
-        "gettimeofday" => {
+        NativeHleKind::Gettimeofday => {
             // AAPCS64 返回 int (W0)，仅检查低 32 位是否为 0，且先校验指针可读性
             if arg0 != 0 && (ret0 as i32) == 0 {
                 if let Some(tv_sec) = safe_read_host_u64_prefix(arg0, 8) {
-                    out.push(HleOpEvent {
+                    push(HleOpEvent {
                         kind: ExtKind::HleSource,
                         subop_or_byte: 5,
                         aux_subop: 0,
@@ -2579,23 +2770,40 @@ pub fn classify_native_hle(
                 }
             }
         }
-        "clock_gettime" if arg1 != 0 && (ret0 as i32) == 0 => {
-            if let Some(tv_sec) = safe_read_host_u64_prefix(arg1, 8) {
-                out.push(HleOpEvent {
-                    kind: ExtKind::HleSource,
-                    subop_or_byte: 6,
-                    aux_subop: 0,
-                    dst: arg1,
-                    src: tv_sec,
-                    len: 16,
-                    caller_pc,
-                });
+        NativeHleKind::ClockGettime => {
+            if arg1 != 0 && (ret0 as i32) == 0 {
+                if let Some(tv_sec) = safe_read_host_u64_prefix(arg1, 8) {
+                    push(HleOpEvent {
+                        kind: ExtKind::HleSource,
+                        subop_or_byte: 6,
+                        aux_subop: 0,
+                        dst: arg1,
+                        src: tv_sec,
+                        len: 16,
+                        caller_pc,
+                    });
+                }
             }
         }
-        _ => {}
     }
 
-    out
+    n
+}
+
+pub fn classify_native_hle(
+    raw_sym: &str,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    ret0: u64,
+    caller_pc: u64,
+) -> Vec<HleOpEvent> {
+    let (_, Some(kind)) = classify_symbol_name(raw_sym) else {
+        return Vec::new();
+    };
+    let mut buf = [None, None, None];
+    let n = emit_native_hle_events(kind, arg0, arg1, arg2, ret0, caller_pc, &mut buf);
+    buf[..n].iter().flatten().copied().collect()
 }
 
 /// 获取当前线程 OS TID

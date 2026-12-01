@@ -1,6 +1,6 @@
 [package]
 name = "runidbg-zygisk"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 authors = ["Ivory"]
 license = "MIT"
@@ -10,9 +10,17 @@ description = "In-process hybrid ARM64 Unicorn emulator & native-grade .rtrace t
 name = "runidbg_zygisk"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# 可选启用 QBDI AArch64 LLVM MCJIT 作为第二真机 Trace 后端（需提供预编译 QBDI_DIR）
+qbdi = ["dep:cc"]
+
 [dependencies]
 # 仅引入主库 --no-default-features 极简核心（good64 + BinaryTracer + .rtrace，零 QuickJS/axum/dynarmic）
 runidbg-arm64-emu-tracer = { path = "../..", default-features = false }
 # Android 端仅编译 aarch64 单架构，裁剪 ~70% 包体体积
 unicorn-engine = { version = "2.1", default-features = false, features = ["arch_aarch64"] }
 libc = "0.2"
+
+[build-dependencies]
+cc = { version = "1.2", optional = true }

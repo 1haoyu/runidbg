@@ -878,21 +878,22 @@ pub mod runtime {
         let mut newly_armed = 0usize;
 
         for spec in &cfg.hooks {
+            let backend_override = spec.backend_override();
             let (lib_pat, hook_label, resolved_mod_and_pc): (&str, String, Option<(&LoadedModuleInfo, u64)>) =
                 match spec {
-                    HookTargetSpec::JniOnLoad { lib } => {
+                    HookTargetSpec::JniOnLoad { lib, .. } => {
                         let found = modules.iter().find(|m| m.matches_lib(lib)).and_then(|m| {
                             lookup_elf64_symbol_in_memory(m, "JNI_OnLoad", &vmas).map(|pc| (m, pc))
                         });
                         (lib.as_str(), format!("{lib}!JNI_OnLoad"), found)
                     }
-                    HookTargetSpec::Symbol { lib, symbol } => {
+                    HookTargetSpec::Symbol { lib, symbol, .. } => {
                         let found = modules.iter().find(|m| m.matches_lib(lib)).and_then(|m| {
                             lookup_elf64_symbol_in_memory(m, symbol, &vmas).map(|pc| (m, pc))
                         });
                         (lib.as_str(), format!("{lib}!{symbol}"), found)
                     }
-                    HookTargetSpec::Offset { lib, offset } => {
+                    HookTargetSpec::Offset { lib, offset, .. } => {
                         let found = modules
                             .iter()
                             .find(|m| m.matches_lib(lib))
@@ -919,7 +920,14 @@ pub mod runtime {
                 continue;
             }
 
-            match rt.install_hook(&hook_label, target_pc, m.base, None, false) {
+            match rt.install_hook_with_backend(
+                &hook_label,
+                target_pc,
+                m.base,
+                None,
+                false,
+                backend_override,
+            ) {
                 Ok(hid) => {
                     newly_armed += 1;
                     log_info(&format!(
@@ -1213,22 +1221,42 @@ pub mod runtime {
                 let Some((mod_name, base)) = found_mod else {
                     continue;
                 };
-                // 严格同时校验模块名与符号名，避免 `libtarget.so!*` 误挂其他依赖库方法
-                let wanted = cfg.hooks.iter().any(|h| match h {
-                    HookTargetSpec::Symbol { lib, symbol } => {
+                // 严格同时校验模块名与符号名，避免 `libtarget.so!*` 误挂其他依赖库方法；
+                // 按特异性打分择优（精确符号 > "*"，精确库名 > "*"，显式 backend > 继承），避免通配符遮蔽具体规则！
+                let mut matched_hook: Option<(&HookTargetSpec, u8)> = None;
+                for h in &cfg.hooks {
+                    if let HookTargetSpec::Symbol {
+                        lib,
+                        symbol,
+                        backend,
+                    } = h
+                    {
                         let lib_ok = lib == "*" || lib == &mod_name || mod_name.ends_with(lib);
                         let sym_ok = symbol == "*" || symbol == mname;
-                        lib_ok && sym_ok
+                        if lib_ok && sym_ok {
+                            let score = (u8::from(symbol != "*") << 2)
+                                | (u8::from(lib != "*") << 1)
+                                | u8::from(backend.is_some());
+                            if matched_hook.is_none_or(|(_, best)| score > best) {
+                                matched_hook = Some((h, score));
+                            }
+                        }
                     }
-                    _ => false,
-                });
-                if wanted {
+                }
+                if let Some((matched, _)) = matched_hook {
                     let claimed = armed_lock
                         .lock()
                         .map(|mut g| g.insert(fn_va))
                         .unwrap_or(false);
                     if claimed {
-                        match rt.install_hook(format!("jni:{mname}"), fn_va, base, None, false) {
+                        match rt.install_hook_with_backend(
+                            format!("jni:{mname}"),
+                            fn_va,
+                            base,
+                            None,
+                            false,
+                            matched.backend_override(),
+                        ) {
                             Ok(hid) => log_info(&format!(
                                 "armed dynamic JNI hook #{hid}: {mod_name}!{mname} @ 0x{fn_va:016x}"
                             )),

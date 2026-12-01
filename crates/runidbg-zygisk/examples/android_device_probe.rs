@@ -14,11 +14,19 @@ fn main() {
     use runidbg_arm64_emu_tracer::tracer::TraceLevel;
     use runidbg_zygisk::android::linker::runtime::enumerate_loaded_modules;
     use runidbg_zygisk::android::svc::build_android_svc_handler;
-    use runidbg_zygisk::config::HybridConfig;
+    use runidbg_zygisk::config::{HybridConfig, TraceBackend};
     use runidbg_zygisk::hybrid::{HybridRuntime, TraceOutputEvent};
     use runidbg_zygisk::inline_hook::flush_icache;
 
-    println!("=== runidbg-zygisk Android 15 ARM64 Device Probe ===");
+    let backend_env = std::env::var("RUNIDBG_BACKEND").unwrap_or_else(|_| "unicorn".to_string());
+    let (backend, backend_tag) = match backend_env.to_ascii_lowercase().as_str() {
+        "qbdi" => (TraceBackend::Qbdi, "qbdi"),
+        _ => (TraceBackend::Unicorn, "unicorn"),
+    };
+    println!(
+        "=== runidbg-zygisk Android 15 ARM64 Device Probe (backend={backend_tag}, qbdi_compiled={}) ===",
+        runidbg_zygisk::qbdi::is_qbdi_compiled()
+    );
 
     // 1. 验证 dl_iterate_phdr + 纯 Rust ELF64 解析
     let mods = enumerate_loaded_modules();
@@ -124,6 +132,7 @@ fn main() {
     let captured: Arc<Mutex<Vec<TraceOutputEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_clone = Arc::clone(&captured);
     rt.set_config(HybridConfig {
+        backend,
         trace_level: TraceLevel::Full,
         max_insns: 100_000,
         max_hits: 4,
@@ -183,21 +192,27 @@ fn main() {
 
     let out_dir = std::path::Path::new("/data/local/tmp/runidbg");
     let _ = std::fs::create_dir_all(out_dir);
-    let out_path = out_dir.join("probe_device.rtrace");
+    let out_path = out_dir.join(format!("probe_device_{backend_tag}.rtrace"));
     std::fs::write(&out_path, &ev.rtrace_bytes).expect("write probe_device.rtrace");
-    println!("[4/4] Saved real device trace -> {}", out_path.display());
+    println!(
+        "[4/4] Saved real device trace (note={:?}) -> {}",
+        ev.info.note,
+        out_path.display()
+    );
 
     rt.uninstall_hook(hid).unwrap();
 
-    // 5. 真机实测 Hook Android 15 原生 `/system/lib64/libz.so!crc32`（以 `paciasp` 开头，测试 PAC/BTI + 纯 Rust ELF64 符号解析 + 回退跳板！）
+    // 5. 真机实测 Hook Android 15 原生 `/system/lib64/libz.so!crc32`（以 `paciasp` 开头，测试 PAC/BTI + 独立 SCS + 纯 Rust ELF64 符号解析 + 回退跳板！）
     let libz_handle = unsafe { libc::dlopen(c"/system/lib64/libz.so".as_ptr(), libc::RTLD_NOW) };
     assert!(!libz_handle.is_null(), "dlopen /system/lib64/libz.so failed");
     rt.set_config(HybridConfig {
+        backend,
         target_libs: vec!["/system/lib64/libz.so".to_string()],
         auto_include_app_deps: false,
         hooks: vec![runidbg_zygisk::config::HookTargetSpec::Symbol {
             lib: "/system/lib64/libz.so".to_string(),
             symbol: "crc32".to_string(),
+            backend: None,
         }],
         trace_level: TraceLevel::Full,
         max_insns: 50_000,
@@ -229,10 +244,11 @@ fn main() {
     assert_eq!(c2, c3);
     let lz_evs = libz_traces.lock().unwrap();
     assert_eq!(lz_evs.len(), 2, "max_hits=2 应恰好产出 2 份 libz.so!crc32 .rtrace");
-    let libz_out = out_dir.join("libz_crc32_device.rtrace");
+    let libz_out = out_dir.join(format!("libz_crc32_device_{backend_tag}.rtrace"));
     std::fs::write(&libz_out, &lz_evs[0].rtrace_bytes).expect("write libz_crc32_device.rtrace");
     println!(
-        "[5/5] Saved real libz.so!crc32 trace: insns={} ext={} bytes={} -> {}",
+        "[5/5] Saved real libz.so!crc32 trace (note={:?}): insns={} ext={} bytes={} -> {}",
+        lz_evs[0].info.note,
         lz_evs[0].info.idx_insns,
         lz_evs[0].info.ext_events,
         lz_evs[0].rtrace_bytes.len(),

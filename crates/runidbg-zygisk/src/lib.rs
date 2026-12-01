@@ -12,4 +12,5 @@ pub mod config;
 pub mod hybrid;
 pub mod inline_hook;
 pub mod mem_map;
+pub mod qbdi;
 pub mod trampoline;

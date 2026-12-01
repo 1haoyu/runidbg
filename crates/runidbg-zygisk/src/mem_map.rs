@@ -432,6 +432,12 @@ impl MemoryRouter {
         self.epoch
     }
 
+    /// 显式递增路由纪元（供 `uninstall_hook` 等修改目标代码页后通知后端失效缓存）
+    #[inline]
+    pub fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// 注册或更新一个纳入模拟执行域的模块（自动剥离地址上的 TBI 标签）
     pub fn register_emulated_module(
         &mut self,

@@ -154,16 +154,19 @@ jobs:
         with:
           key: runidbg-zygisk-arm64
 
-      - name: Build & package Zygisk module Zip
+      - name: Build & package Zygisk module Zip (standard + QBDI dual-backend)
         shell: bash
         run: |
           set -euo pipefail
-          RAW_VER="${GITHUB_REF_NAME:-v0.5.1}"
+          RAW_VER="${GITHUB_REF_NAME:-v0.5.2}"
           VERSION="${RAW_VER//\//-}"
           OUT_ZIP="dist/runidbg-zygisk-${VERSION}.zip"
+          OUT_QBDI_ZIP="dist/runidbg-zygisk-qbdi-${VERSION}.zip"
           chmod +x scripts/build-zygisk.sh
           MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh "${OUT_ZIP}"
+          MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh --with-qbdi "${OUT_QBDI_ZIP}"
           (cd dist && sha256sum "runidbg-zygisk-${VERSION}.zip" > "runidbg-zygisk-${VERSION}.zip.sha256")
+          (cd dist && sha256sum "runidbg-zygisk-qbdi-${VERSION}.zip" > "runidbg-zygisk-qbdi-${VERSION}.zip.sha256")
 
       - name: Upload Zygisk module artifact
         uses: actions/upload-artifact@v4

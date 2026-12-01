@@ -7,7 +7,7 @@
 `Rust + unidbg + ... = runidbg`
 
 <p>
-  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.1-FF6B2C?style=flat-square" alt="Release v0.5.1" /></a>
+  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.2-FF6B2C?style=flat-square" alt="Release v0.5.2" /></a>
   <img src="https://img.shields.io/badge/Rust-2021-E6522C?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/Target-Android%20ARM64-34D399?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
   <img src="https://img.shields.io/badge/Tests-177%2F177%20passing-10B981?style=flat-square" alt="Tests 177/177" />
@@ -83,7 +83,7 @@ runidbg-cli mcp       --cwd .                                                   
 
 ---
 
-## `runidbg-zygisk`: On-Device 1:1 Zero-Copy Hybrid Tracing (v0.5.1)
+## `runidbg-zygisk`: On-Device 1:1 Zero-Copy Hybrid Tracing (v0.5.2 · Unicorn + Optional QBDI)
 
 When a target `.so` is guarded by deep Android environment checks (Binder, Keystore/TEE, device fingerprinting, or intricate JNI callbacks) that are costly to stub offline, `runidbg-zygisk` brings the `runidbg` engine directly inside the live Android app process: **only the target `.so` and its app-private `DT_NEEDED` dependencies (including Split APKs) execute inside Unicorn 2.1 over a 1:1 zero-copy view of real process memory, while `libc`/`libart`/`JNIEnv` calls and `SVC #0` syscalls transparently escape to the real Android runtime and kernel**.
 
@@ -108,7 +108,7 @@ flowchart LR
 
 ### 3-Step On-Device Quick Start
 
-1. **Flash the module**: Download `runidbg-zygisk-v0.5.1.zip` from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (or build from source with `./scripts/build-zygisk.sh`), flash in Magisk / KernelSU / APatch, and reboot.
+1. **Flash the module**: Download `runidbg-zygisk-v0.5.2.zip` (1.3 MB, standard Unicorn) or `runidbg-zygisk-qbdi-v0.5.2.zip` (2.7 MB, Unicorn + QBDI dual-backend with global or per-hook `"backend": "unicorn" | "qbdi"` override) from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (or build from source with `./scripts/build-zygisk.sh [--with-qbdi]`), flash in Magisk / KernelSU / APatch, and reboot.
 2. **Edit `/data/adb/runidbg/config.json`** (root-only, fetched via Companion; leave `package_name` empty to keep the module dormant; set `start_paused: true` to wait for a manual `start` toggle):
    ```json
    {

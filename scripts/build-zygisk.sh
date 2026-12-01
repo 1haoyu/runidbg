@@ -2,12 +2,66 @@
 set -euo pipefail
 
 # 一键交叉编译 Android ARM64 `librunidbg_zygisk.so` 并打包为标准 Magisk / KernelSU / APatch Zygisk 模块 Zip
+# 用法:
+#   ./scripts/build-zygisk.sh [OUT_ZIP]
+#   ./scripts/build-zygisk.sh --with-qbdi [OUT_ZIP]
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+STAGE_DIR=""
+QBDI_UNPACK_TMP=""
+QBDI_STAGE_TMP=""
+QBDI_TMP_TAR=""
+cleanup() {
+  if [ -n "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR"; fi
+  if [ -n "$QBDI_UNPACK_TMP" ]; then rm -rf "$QBDI_UNPACK_TMP"; fi
+  if [ -n "$QBDI_STAGE_TMP" ]; then rm -rf "$QBDI_STAGE_TMP"; fi
+  if [ -n "$QBDI_TMP_TAR" ]; then rm -f "$QBDI_TMP_TAR"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+WITH_QBDI="${WITH_QBDI:-0}"
+RAW_OUT_ZIP=""
+for arg in "$@"; do
+  case "$arg" in
+    --with-qbdi)
+      WITH_QBDI=1
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--with-qbdi] [out.zip]"
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown option: $arg" >&2
+      echo "Usage: $0 [--with-qbdi] [out.zip]" >&2
+      exit 1
+      ;;
+    *)
+      if [ -z "$RAW_OUT_ZIP" ]; then
+        RAW_OUT_ZIP="$arg"
+      else
+        echo "ERROR: unexpected argument: $arg" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+# 仅在启用 --with-qbdi 且调用方显式指定了 QBDI_DIR 时校验并解析为绝对路径，避免残留环境变量干扰标准构建
+if [ "$WITH_QBDI" = "1" ] && [ -n "${QBDI_DIR:-}" ]; then
+  if [ ! -d "$QBDI_DIR" ]; then
+    echo "ERROR: QBDI_DIR does not exist: $QBDI_DIR" >&2
+    exit 1
+  fi
+  QBDI_DIR="$(cd "$QBDI_DIR" && pwd)"
+  export QBDI_DIR
+fi
 
 # 从 module.prop 读取默认版本号，避免发版后滞后回退
 PROP_FILE="$ROOT_DIR/crates/runidbg-zygisk/module/module.prop"
-DEFAULT_VER="$(grep -E '^version=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo v0.5.1)"
-DEFAULT_CODE="$(grep -E '^versionCode=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo 501)"
+DEFAULT_VER="$(grep -E '^version=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo v0.5.2)"
+DEFAULT_CODE="$(grep -E '^versionCode=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo 502)"
 
 MODULE_VERSION="${MODULE_VERSION:-$DEFAULT_VER}"
 if [ -n "${MODULE_VERSION_CODE:-}" ]; then
@@ -19,7 +73,13 @@ else
 fi
 
 # 先将输出路径解析为绝对路径，避免 cd "$STAGE_DIR" 后相对路径失效！
-RAW_OUT_ZIP="${1:-$ROOT_DIR/dist/runidbg-zygisk-${MODULE_VERSION}.zip}"
+if [ -z "$RAW_OUT_ZIP" ]; then
+  if [ "$WITH_QBDI" = "1" ]; then
+    RAW_OUT_ZIP="$ROOT_DIR/dist/runidbg-zygisk-qbdi-${MODULE_VERSION}.zip"
+  else
+    RAW_OUT_ZIP="$ROOT_DIR/dist/runidbg-zygisk-${MODULE_VERSION}.zip"
+  fi
+fi
 mkdir -p "$(dirname "$RAW_OUT_ZIP")"
 OUT_ZIP="$(cd "$(dirname "$RAW_OUT_ZIP")" && pwd)/$(basename "$RAW_OUT_ZIP")"
 
@@ -102,12 +162,77 @@ export AR_aarch64_linux_android="$LLVM_AR"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG_CC"
 export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$TOOLCHAIN_WRAPPER"
 export CFLAGS_aarch64_linux_android="-fPIC"
+export CXXFLAGS_aarch64_linux_android="-fPIC"
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$TOOLCHAIN_SYSROOT -target aarch64-linux-android${API_LEVEL}"
+
+CARGO_EXTRA_ARGS=()
+if [ "$WITH_QBDI" = "1" ]; then
+  QBDI_VERSION="${QBDI_VERSION:-0.12.1}"
+  DEFAULT_QBDI_DIR="$ROOT_DIR/target/qbdi/aarch64-linux-android-${QBDI_VERSION}"
+  LEGACY_QBDI_DIR="$ROOT_DIR/target/qbdi/aarch64-linux-android"
+  if [ -z "${QBDI_DIR:-}" ]; then
+    # 优先复用版本化缓存目录；若默认版本 0.12.1 存在未带版本号的本地预编译目录也自动复用
+    if [ ! -f "$DEFAULT_QBDI_DIR/lib/libQBDI.a" ] || [ ! -f "$DEFAULT_QBDI_DIR/include/QBDI.h" ]; then
+      if [ "$QBDI_VERSION" = "0.12.1" ] \
+        && [ -f "$LEGACY_QBDI_DIR/lib/libQBDI.a" ] \
+        && [ -f "$LEGACY_QBDI_DIR/include/QBDI.h" ]; then
+        DEFAULT_QBDI_DIR="$LEGACY_QBDI_DIR"
+      fi
+    fi
+    if [ ! -f "$DEFAULT_QBDI_DIR/lib/libQBDI.a" ] || [ ! -f "$DEFAULT_QBDI_DIR/include/QBDI.h" ]; then
+      echo "==> Downloading prebuilt QBDI v${QBDI_VERSION} (android-AARCH64)..."
+      mkdir -p "$ROOT_DIR/target/qbdi/downloads"
+      QBDI_TAR="$ROOT_DIR/target/qbdi/downloads/QBDI-${QBDI_VERSION}-android-AARCH64.tar.gz"
+      QBDI_TMP_TAR="${QBDI_TAR}.tmp.$$"
+      QBDI_URL="https://github.com/QBDI/QBDI/releases/download/v${QBDI_VERSION}/QBDI-${QBDI_VERSION}-android-AARCH64.tar.gz"
+      EXPECTED_SHA256="${QBDI_SHA256:-}"
+      if [ -z "$EXPECTED_SHA256" ] && [ "$QBDI_VERSION" = "0.12.1" ]; then
+        EXPECTED_SHA256="c72ee67c5939cff32f047b32012b6cbd879324c3272fa788a1b1d686b10a8e8d"
+      fi
+      if [ -z "$EXPECTED_SHA256" ] && [ "${QBDI_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+        echo "ERROR: QBDI_VERSION=${QBDI_VERSION} has no pinned SHA256; set QBDI_SHA256 (or QBDI_ALLOW_UNVERIFIED=1)" >&2
+        exit 1
+      fi
+      curl -fsSL -o "$QBDI_TMP_TAR" "$QBDI_URL"
+      if [ -n "$EXPECTED_SHA256" ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${EXPECTED_SHA256}  ${QBDI_TMP_TAR}" | sha256sum -c -
+        else
+          echo "${EXPECTED_SHA256}  ${QBDI_TMP_TAR}" | shasum -a 256 -c -
+        fi
+      fi
+      mv -f "$QBDI_TMP_TAR" "$QBDI_TAR"
+      QBDI_TMP_TAR=""
+      QBDI_UNPACK_TMP="$(mktemp -d)"
+      tar -xzf "$QBDI_TAR" -C "$QBDI_UNPACK_TMP"
+      QBDI_HDR="$(find "$QBDI_UNPACK_TMP" -type f -name 'QBDI.h' | head -n 1 || true)"
+      QBDI_LIB="$(find "$QBDI_UNPACK_TMP" -type f -name 'libQBDI.a' | head -n 1 || true)"
+      if [ -z "$QBDI_HDR" ] || [ -z "$QBDI_LIB" ]; then
+        echo "ERROR: unpacked QBDI archive missing QBDI.h or libQBDI.a" >&2
+        exit 1
+      fi
+      QBDI_STAGE_TMP="${DEFAULT_QBDI_DIR}.staging.$$"
+      rm -rf "$QBDI_STAGE_TMP"
+      mkdir -p "$QBDI_STAGE_TMP"
+      cp -R "$(dirname "$QBDI_HDR")" "$QBDI_STAGE_TMP/include"
+      cp -R "$(dirname "$QBDI_LIB")" "$QBDI_STAGE_TMP/lib"
+      rm -rf "$DEFAULT_QBDI_DIR"
+      mv "$QBDI_STAGE_TMP" "$DEFAULT_QBDI_DIR"
+      QBDI_STAGE_TMP=""
+      rm -rf "$QBDI_UNPACK_TMP"
+      QBDI_UNPACK_TMP=""
+    fi
+    export QBDI_DIR="$DEFAULT_QBDI_DIR"
+  fi
+  echo "==> Enabling QBDI backend from: $QBDI_DIR"
+  CARGO_EXTRA_ARGS+=(--features qbdi)
+fi
 
 cargo build \
   -p runidbg-zygisk \
   --target aarch64-linux-android \
-  --release
+  --release \
+  ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"}
 
 SO_PATH="$ROOT_DIR/target/aarch64-linux-android/release/librunidbg_zygisk.so"
 if [ ! -f "$SO_PATH" ]; then
@@ -116,7 +241,6 @@ if [ ! -f "$SO_PATH" ]; then
 fi
 
 STAGE_DIR="$(mktemp -d)"
-trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/META-INF/com/google/android"
 cp "$SO_PATH" "$STAGE_DIR/zygisk/arm64-v8a.so"

@@ -3,8 +3,8 @@
 SKIPUNZIP=0
 
 ui_print "***********************************************"
-ui_print "  runidbg Zygisk Hybrid Tracer (v0.5.1)"
-ui_print "  1:1 Zero-Copy ARM64 Unicorn In-Process Trace"
+ui_print "  runidbg Zygisk Hybrid Tracer (v0.5.2)"
+ui_print "  1:1 Zero-Copy ARM64 Unicorn/QBDI In-Process Trace"
 ui_print "***********************************************"
 
 ARCH_ABI="$(getprop ro.product.cpu.abi)"

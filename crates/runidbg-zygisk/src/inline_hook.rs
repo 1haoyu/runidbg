@@ -14,8 +14,11 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
-use runidbg_arm64_emu_tracer::good64::{encode_abs_jump, relocate_instructions};
+use runidbg_arm64_emu_tracer::good64::{
+    encode_abs_jump, relocate_instructions, relocate_instructions_with_spans, RelocatedSpan,
+};
 
+use crate::android::svc::{register_stealth_hidden_range, unregister_stealth_hidden_range};
 use crate::mem_map::{
     align_down_4k, os_page_size, query_host_region_uncached, untag_tbi, UC_PAGE_SIZE,
 };
@@ -195,9 +198,9 @@ pub fn macos_jit_write_protect(enable_protect: bool) {
 #[inline]
 pub fn macos_jit_write_protect(_enable_protect: bool) {}
 
-/// 可执行跳板内存池（按 OS 页按需 `mmap` 分配，析构时统一释放）
+/// 可执行跳板内存池（按 OS 页按需 `mmap` 分配，自动注册 Stealth 隐藏，析构时先 `munmap` 再注销）
 struct ExecutableArena {
-    chunks: Vec<(*mut u8, usize)>,
+    chunks: Vec<(*mut u8, usize, u64)>,
     cur_base: *mut u8,
     cur_len: usize,
     cur_off: usize,
@@ -243,7 +246,9 @@ impl ExecutableArena {
             ));
         }
         let base = ptr as *mut u8;
-        self.chunks.push((base, len));
+        let base_va = base as usize as u64;
+        let stealth_token = register_stealth_hidden_range(base_va, base_va.saturating_add(len as u64));
+        self.chunks.push((base, len, stealth_token));
         self.cur_base = base;
         self.cur_len = len;
         self.cur_off = 0;
@@ -293,11 +298,12 @@ impl ExecutableArena {
 
 impl Drop for ExecutableArena {
     fn drop(&mut self) {
-        for &(ptr, len) in &self.chunks {
+        for &(ptr, len, stealth_token) in &self.chunks {
             // SAFETY: 释放由 mmap 分配的匿名页
             unsafe {
                 libc::munmap(ptr as *mut c_void, len);
             }
+            unregister_stealth_hidden_range(stealth_token);
         }
     }
 }
@@ -344,6 +350,12 @@ pub struct PreparedHook {
     pub target_pc: u64,
     pub stub_addr: u64,
     pub fallback_addr: u64,
+    /// 重定位原指令区末尾地址（即 `tail_pc`，不含末尾 BTI-safe 回跳指令）
+    pub fallback_body_end: u64,
+    /// 完整回退跳板总字节长度（含前缀 `bti jc`、重定位序言与尾跳）
+    pub fallback_len: usize,
+    /// 逐条原始序言指令在 `[fallback_addr + 4, fallback_body_end)` 中的精确重定位跨度表
+    pub reloc_spans: Vec<RelocatedSpan>,
     pub shadow_pages: Vec<(u64, Arc<[u8; 4096]>)>,
     record: InstalledHook,
 }
@@ -462,8 +474,9 @@ impl InlineHookManager {
         let mut fallback_code = Vec::with_capacity(128);
         fallback_code.extend_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
         let reloc_base = fallback_addr + 4;
-        let relocated = relocate_instructions(&orig_all[..reloc_len], canonical_pc, reloc_base)
-            .map_err(|e| format!("good64 重定位目标指令失败 (0x{canonical_pc:016x}): {e}"))?;
+        let (relocated, reloc_spans) =
+            relocate_instructions_with_spans(&orig_all[..reloc_len], canonical_pc, reloc_base)
+                .map_err(|e| format!("good64 重定位目标指令失败 (0x{canonical_pc:016x}): {e}"))?;
         fallback_code.extend_from_slice(&relocated);
         let tail_pc = fallback_addr + fallback_code.len() as u64;
         fallback_code.extend_from_slice(&encode_bti_safe_abs_jump(tail_pc, new_end));
@@ -507,6 +520,9 @@ impl InlineHookManager {
             target_pc: canonical_pc,
             stub_addr,
             fallback_addr,
+            fallback_body_end: tail_pc,
+            fallback_len: fallback_code.len(),
+            reloc_spans,
             shadow_pages,
             record,
         })
@@ -650,6 +666,9 @@ impl InlineHookManager {
         let out_pc = prep.target_pc;
         let out_stub = prep.stub_addr;
         let out_fb = prep.fallback_addr;
+        let out_fb_body_end = prep.fallback_body_end;
+        let out_fb_len = prep.fallback_len;
+        let out_reloc_spans = prep.reloc_spans.clone();
         let rec_clone = prep.record.clone();
         self.commit_install(prep)?;
         Ok(PreparedHook {
@@ -657,6 +676,9 @@ impl InlineHookManager {
             target_pc: out_pc,
             stub_addr: out_stub,
             fallback_addr: out_fb,
+            fallback_body_end: out_fb_body_end,
+            fallback_len: out_fb_len,
+            reloc_spans: out_reloc_spans,
             shadow_pages,
             record: rec_clone,
         })

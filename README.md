@@ -7,7 +7,7 @@
 `Rust + unidbg + ... = runidbg`
 
 <p>
-  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.1-FF6B2C?style=flat-square" alt="Release v0.5.1" /></a>
+  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.2-FF6B2C?style=flat-square" alt="Release v0.5.2" /></a>
   <img src="https://img.shields.io/badge/Rust-2021-E6522C?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/Target-Android%20ARM64-34D399?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
   <img src="https://img.shields.io/badge/Tests-177%2F177%20passing-10B981?style=flat-square" alt="Tests 177/177" />
@@ -83,7 +83,7 @@ runidbg-cli mcp       --cwd .                                                   
 
 ---
 
-## `runidbg-zygisk`：真机进程内 1:1 零拷贝混合 Trace (v0.5.1)
+## `runidbg-zygisk`：真机进程内 1:1 零拷贝混合 Trace (v0.5.2 · Unicorn + 可选 QBDI 双后端)
 
 面对强环境校验（Binder / Keystore / TEE / 设备指纹 / 深度 JNI 回调）难以离线补环境的 `.so`，`runidbg-zygisk` 将 `runidbg` 引擎直接带入真实 Android 进程：**目标 `.so` 及其同应用私有依赖在 Unicorn 2.1 中以 1:1 零拷贝方式精确录制指令与访存，而所有系统库（`libc` / `libart` / `JNIEnv`）与内核 `SVC #0` 透明逃逸至真机原生运行时**，彻底告别无休止补环境。
 
@@ -108,7 +108,7 @@ flowchart LR
 
 ### 真机 3 步快速上手
 
-1. **安装模块**：从 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 下载 `runidbg-zygisk-v0.5.1.zip`（或安装 NDK 后运行 `./scripts/build-zygisk.sh` 自构建），在 Magisk / KernelSU / APatch 中刷入并重启。
+1. **安装模块**：从 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 下载标准版 `runidbg-zygisk-v0.5.2.zip`（1.3 MB）或双后端 QBDI 版 `runidbg-zygisk-qbdi-v0.5.2.zip`（2.7 MB，支持全局或单 Hook 级别按 `"backend": "unicorn" | "qbdi"` 切换；或安装 NDK 后运行 `./scripts/build-zygisk.sh [--with-qbdi]` 自构建），在 Magisk / KernelSU / APatch 中刷入并重启。
 2. **编写目标配置**（`/data/adb/runidbg/config.json`，仅 Root Companion 可读；`package_name` 为空时模块自动休眠；支持 `skip_hits` 跳过首调 C++ 静态初始化、`skip_reentrant: true` 防止同线程重入触发 `__cxa_guard_acquire` abort，以及 `start_paused: true` 启动后按键/命令随时开启或暂停录制）：
    ```json
    {

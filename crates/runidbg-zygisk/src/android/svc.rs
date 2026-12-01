@@ -10,10 +10,11 @@
 //!    工作线程 TID、`/proc/self/smaps` 有状态整块剔除、全原生 `svc #0` 读写（零 libc `errno` 污染 + 非 UTF-8 容错）、
 //!    `MFD_NOEXEC_SEAL` 兼容与经 `/proc/self/fd/<mfd>` 重开为真正 `O_RDONLY` FD！
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::hybrid::{SvcArgs, SvcHandler, SvcResult};
-use crate::mem_map::parse_proc_maps_line;
+use crate::mem_map::{parse_proc_maps_line, untag_tbi, ProcMapEntry};
 
 /// Linux ARM64 关键系统调用号（asm-generic/unistd.h）
 pub const SYS_OPENAT: u64 = 56;
@@ -60,9 +61,125 @@ const STEALTH_MAPS_DENY_PATTERNS: &[&str] = &[
     "kernelsu",
     "/data/adb/",
     "frida",
+    "libqbdi",
     "memfd:runidbg",
     "memfd:jit-cache",
 ];
+
+/// 动态 Stealth 隐藏地址区间（供 QBDI 虚拟栈、独立 SCS、ExecutableArena 等匿名 VMA 按唯一 Token 精确注册隐藏）
+static STEALTH_HIDDEN_RANGES: OnceLock<RwLock<Vec<(u64, u64, u64)>>> = OnceLock::new();
+static STEALTH_TOKEN_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// 由 Android `cdylib` `-Wl,--wrap=mmap/munmap` 自动追踪的匿名映射（捕获 `libQBDI.a` ExecBlock 等内部 JIT 页）
+static STEALTH_WRAPPED_MMAPS: OnceLock<RwLock<Vec<(u64, u64)>>> = OnceLock::new();
+
+fn stealth_hidden_ranges() -> &'static RwLock<Vec<(u64, u64, u64)>> {
+    STEALTH_HIDDEN_RANGES.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn stealth_wrapped_mmaps() -> &'static RwLock<Vec<(u64, u64)>> {
+    STEALTH_WRAPPED_MMAPS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// 注册需要从 `/proc/self/maps` 与 `/proc/self/smaps` 中剔除的匿名地址区间 `[start, end)`，
+/// 返回唯一注销句柄 `token`（无效区间返回 `0`），彻底避免同地址复用时误删活跃注册。
+pub fn register_stealth_hidden_range(start: u64, end: u64) -> u64 {
+    let s = untag_tbi(start);
+    let e = untag_tbi(end);
+    if s >= e {
+        return 0;
+    }
+    let token = STEALTH_TOKEN_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut guard = stealth_hidden_ranges()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.push((token, s, e));
+    token
+}
+
+/// 按唯一 `token` 注销此前登记的隐藏地址区间（应在 `munmap` 完成后调用以消除 TOCTOU 暴露窗口）
+pub fn unregister_stealth_hidden_range(token: u64) {
+    if token == 0 {
+        return;
+    }
+    let mut guard = stealth_hidden_ranges()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(pos) = guard.iter().position(|&(t, _, _)| t == token) {
+        guard.swap_remove(pos);
+    }
+}
+
+/// 记录由 `--wrap=mmap` 拦截到的本模块内部匿名映射区间（如 QBDI `ExecBlock` JIT 页），
+/// 按 OS 页粒度（4KB / 16KB）向上对齐，与内核 VMA 范围精确一致。
+#[cfg(all(feature = "qbdi", target_os = "android"))]
+pub(crate) extern "C" fn stealth_track_anon_mmap(addr: u64, len: usize) {
+    let page = crate::mem_map::os_page_size().max(4096) as u64;
+    let s = untag_tbi(addr) & !(page - 1);
+    let rounded_len = (len as u64).div_ceil(page).saturating_mul(page);
+    let e = s.saturating_add(rounded_len);
+    if s == 0 || s >= e {
+        return;
+    }
+    let mut guard = stealth_wrapped_mmaps()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.push((s, e));
+}
+
+/// 移除由 `--wrap=munmap` 释放的匿名映射区间（按 OS 页粒度对齐，支持精确移除与部分 `munmap` 裁剪）
+#[cfg(all(feature = "qbdi", target_os = "android"))]
+pub(crate) extern "C" fn stealth_track_anon_munmap(addr: u64, len: usize) {
+    let page = crate::mem_map::os_page_size().max(4096) as u64;
+    let s = untag_tbi(addr) & !(page - 1);
+    let rounded_len = (len as u64).div_ceil(page).saturating_mul(page);
+    let e = s.saturating_add(rounded_len);
+    if s == 0 || s >= e {
+        return;
+    }
+    let mut guard = stealth_wrapped_mmaps()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut idx = 0usize;
+    while idx < guard.len() {
+        let (rs, re) = guard[idx];
+        if re <= s || rs >= e {
+            idx += 1;
+            continue;
+        }
+        if rs >= s && re <= e {
+            guard.swap_remove(idx);
+        } else if rs < s && re > e {
+            guard[idx] = (rs, s);
+            guard.push((e, re));
+            idx += 1;
+        } else if rs < s {
+            guard[idx] = (rs, s);
+            idx += 1;
+        } else {
+            guard[idx] = (e, re);
+            idx += 1;
+        }
+    }
+}
+
+/// 一次性快照全部动态 Stealth 隐藏区间（避免逐行加锁与 `try_read()` 竞态 fail-open）
+fn snapshot_stealth_hidden_ranges() -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    {
+        let guard = stealth_hidden_ranges()
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        out.extend(guard.iter().map(|&(_, s, e)| (s, e)));
+    }
+    {
+        let guard = stealth_wrapped_mmaps()
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        out.extend_from_slice(&guard);
+    }
+    out
+}
 
 /// 词法规范化 POSIX 绝对路径（折叠 `//`、`.`、`..`，不做 trim 以防成为检测 Oracle）
 pub fn normalize_posix_path(raw: &str) -> String {
@@ -129,18 +246,42 @@ pub fn classify_sensitive_proc_path(
 }
 
 #[inline]
-fn is_suspicious_maps_line(line: &str) -> bool {
+fn is_suspicious_maps_line(
+    line: &str,
+    parsed: Option<&ProcMapEntry>,
+    hidden_ranges: &[(u64, u64)],
+) -> bool {
     let lower = line.to_ascii_lowercase();
-    STEALTH_MAPS_DENY_PATTERNS
+    if STEALTH_MAPS_DENY_PATTERNS
         .iter()
         .any(|pat| lower.contains(pat))
+    {
+        return true;
+    }
+    if !hidden_ranges.is_empty() {
+        if let Some(reg) = parsed {
+            if hidden_ranges
+                .iter()
+                .any(|&(s, e)| reg.start < e && s < reg.end)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 过滤 `/proc/self/maps` 中的注入框架痕迹（纯 Rust，可跨平台单元测试）
 pub fn filter_proc_maps_content(raw: &str) -> String {
+    let hidden = snapshot_stealth_hidden_ranges();
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
-        if !is_suspicious_maps_line(line) {
+        let parsed = if hidden.is_empty() {
+            None
+        } else {
+            parse_proc_maps_line(line)
+        };
+        if !is_suspicious_maps_line(line, parsed.as_ref(), &hidden) {
             out.push_str(line);
             out.push('\n');
         }
@@ -151,11 +292,12 @@ pub fn filter_proc_maps_content(raw: &str) -> String {
 /// 有状态块级过滤 `/proc/self/smaps`：当某个 VMA 头部命中黑名单时，连同其后续所有属性行
 /// （`Size:`/`Rss:`/`Pss:`/`VmFlags:` 等）整块剔除，直到下一个 VMA 头部为止！
 pub fn filter_proc_smaps_content(raw: &str) -> String {
+    let hidden = snapshot_stealth_hidden_ranges();
     let mut out = String::with_capacity(raw.len());
     let mut skipping_block = false;
     for line in raw.lines() {
-        if parse_proc_maps_line(line).is_some() {
-            skipping_block = is_suspicious_maps_line(line);
+        if let Some(parsed) = parse_proc_maps_line(line) {
+            skipping_block = is_suspicious_maps_line(line, Some(&parsed), &hidden);
         }
         if !skipping_block {
             out.push_str(line);
@@ -679,5 +821,60 @@ Size:                 64 kB
         let clean_status = filter_proc_status_content(sample_status);
         assert!(clean_status.contains("TracerPid:\t0\n"));
         assert!(!clean_status.contains("5678"));
+    }
+
+    #[test]
+    fn test_stealth_maps_filters_qbdi_pattern_and_dynamic_ranges() {
+        struct TokenGuard(u64);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                unregister_stealth_hidden_range(self.0);
+            }
+        }
+
+        let vstack_start = 0x7b00_0000u64;
+        let vstack_end = 0x7b04_0000u64;
+        // 重复注册同一区间：两次注册分别获得独立 token，释放其一时另一份必须仍生效
+        let tok1 = register_stealth_hidden_range(vstack_start, vstack_end);
+        let tok2 = register_stealth_hidden_range(vstack_start, vstack_end);
+        assert_ne!(tok1, 0);
+        assert_ne!(tok2, 0);
+        assert_ne!(tok1, tok2);
+        let g1 = TokenGuard(tok1);
+        let g2 = TokenGuard(tok2);
+
+        let sample = "\
+7a100000-7a140000 r-xp 00000000 fe:09 11 /data/app/com.demo/lib/arm64/libtarget.so
+Size:                256 kB
+7a500000-7a600000 r-xp 00000000 fe:09 12 /data/local/tmp/libQBDI.so
+Size:               1024 kB
+7b000000-7b040000 rw-p 00000000 00:00 0
+Size:                512 kB
+7c000000-7c010000 rw-p 00000000 00:00 0 [anon:libc_malloc]
+Size:                 64 kB
+";
+        let clean_maps = filter_proc_maps_content(sample);
+        assert!(clean_maps.contains("libtarget.so"));
+        assert!(clean_maps.contains("[anon:libc_malloc]"));
+        assert!(!clean_maps.contains("libQBDI.so"));
+        assert!(!clean_maps.contains("7b000000-7b040000"));
+
+        let clean_smaps = filter_proc_smaps_content(sample);
+        assert!(clean_smaps.contains("libtarget.so"));
+        assert!(clean_smaps.contains("[anon:libc_malloc]"));
+        assert!(!clean_smaps.contains("libQBDI.so"));
+        assert!(!clean_smaps.contains("7b000000-7b040000"));
+        assert!(!clean_smaps.contains("1024 kB"));
+        assert!(!clean_smaps.contains("512 kB"), "动态隐藏区间的 smaps 属性块必须整块剔除");
+
+        // 释放第一个 token 后，第二个 token 仍保持隐藏
+        drop(g1);
+        let after_first = filter_proc_maps_content(sample);
+        assert!(!after_first.contains("7b000000-7b040000"));
+
+        // 两个 token 全部释放后恢复可见
+        drop(g2);
+        let after_both = filter_proc_maps_content(sample);
+        assert!(after_both.contains("7b000000-7b040000"));
     }
 }

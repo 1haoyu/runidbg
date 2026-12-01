@@ -1,5 +1,7 @@
 {
   "package_name": "",
+  "backend": "unicorn",
+  "qbdi_stack_size": 1048576,
   "target_libs": [
     "libtarget.so"
   ],
