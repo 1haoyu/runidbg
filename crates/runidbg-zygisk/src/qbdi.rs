@@ -36,16 +36,20 @@ use crate::android::svc::{
     register_stealth_hidden_range, unregister_stealth_hidden_range, SYS_MPROTECT, SYS_MUNMAP,
 };
 use crate::config::HybridConfig;
+#[cfg(feature = "qbdi")]
+use crate::hybrid::TraceFlushStatus;
 use crate::hybrid::{EmulateError, EmulateOutcome, HookEntry, HybridRuntime};
 #[cfg(feature = "qbdi")]
 use crate::hybrid::{
     classify_symbol_name, current_thread_active_hook_depth, emit_native_hle_events,
-    for_each_libc_ifunc_symbol, is_process_mte_enabled, resolve_cxa_guard_abort_in_dso,
-    safe_read_host_bytes, CxaGuardOp, CxaGuardTracker, NativeHleKind, SvcArgs, SvcHandler,
-    EMULATION_RETURN_SENTINEL, INCOMING_STACK_ARG_WINDOW, MAX_SYMBOL_CACHE_ENTRIES,
+    emulation_return_sentinel, for_each_libc_ifunc_symbol, is_process_mte_enabled,
+    resolve_cxa_guard_abort_in_dso, safe_read_host_bytes, CxaGuardOp, CxaGuardTracker,
+    NativeHleKind, SvcArgs, SvcHandler, INCOMING_STACK_ARG_WINDOW, MAX_SYMBOL_CACHE_ENTRIES,
 };
 #[cfg(feature = "qbdi")]
 use crate::mem_map::{query_host_region, untag_tbi, MemoryRouter};
+#[cfg(feature = "qbdi")]
+use crate::trampoline::{runidbg_with_return_sentinel, ReturnSentinelAnchor};
 use crate::trampoline::SavedNativeContext;
 
 /// 当前二进制是否已编入 QBDI 后端支持（`--features qbdi`）
@@ -336,6 +340,9 @@ struct PooledQbdiVm {
     fast_sym_table: [(u64, CachedNativeSym); FAST_SYM_SLOTS],
     symbol_cache: HashMap<u64, CachedNativeSym>,
     cxa_abort_cache: HashMap<u64, u64>,
+    /// 若本 VM 在 `vm->run()` 期间被目标 `siglongjmp` 非局部脱离，立即置 `true`，
+    /// 保证 `QbdiLease::drop`（即使在提前返回或 `trace_sink` panic 展开路径下）直接销毁而不归还池中。
+    poisoned: bool,
 }
 
 #[cfg(feature = "qbdi")]
@@ -452,6 +459,7 @@ impl PooledQbdiVm {
             fast_sym_table: [(0, CachedNativeSym::EMPTY); FAST_SYM_SLOTS],
             symbol_cache,
             cxa_abort_cache: HashMap::new(),
+            poisoned: false,
         })
     }
 
@@ -702,11 +710,12 @@ impl QbdiLease {
 impl Drop for QbdiLease {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.take() {
+            let poisoned = vm.poisoned;
             let unreturned = QBDI_THREAD_POOL
                 .try_with(|cell| {
                     if let Ok(mut st) = cell.try_borrow_mut() {
                         st.active_depth = st.active_depth.saturating_sub(1);
-                        if st.vms.len() < 4 {
+                        if !poisoned && st.vms.len() < 4 {
                             st.vms.push(vm);
                             return None;
                         }
@@ -1138,7 +1147,7 @@ extern "C" fn qbdi_on_exec_transfer(
                     let e = s.saturating_add(h.fallback_len as u64);
                     lr >= s && lr < e
                 });
-            if !lr_in_fallback && lr != EMULATION_RETURN_SENTINEL && lr >= 4 {
+            if !lr_in_fallback && lr != emulation_return_sentinel() && lr >= 4 {
                 lr_raw.wrapping_sub(4)
             } else if state.last_recorded_pc != 0 {
                 state.last_recorded_pc
@@ -1237,10 +1246,11 @@ pub(crate) fn run_qbdi_call(
         nzcv: ctx.nzcv,
         q: ctx.q,
     };
+    let return_sentinel = emulation_return_sentinel();
     if pooled.scs_usable_base != 0 {
         io_ctx.x[18] = pooled.scs_usable_base;
     }
-    io_ctx.x[30] = EMULATION_RETURN_SENTINEL;
+    io_ctx.x[30] = return_sentinel;
 
     // 4. 稳态热调用：所有活跃 Hook 跳板区间、双 64-bit Bloom 与扁平跳转表已由 sync_instrumented_state 缓存，零区间变更！
     let vm_raw = pooled.raw;
@@ -1291,19 +1301,57 @@ pub(crate) fn run_qbdi_call(
         has_svc_handler,
     };
 
-    // SAFETY: vm_raw、io_ctx、cbs 均在本次同步调用生命周期内有效
-    let ok = unsafe {
-        ffi::runidbg_qbdi_vm_run(
-            vm_raw,
-            entry.fallback_addr,
-            EMULATION_RETURN_SENTINEL,
-            &mut io_ctx,
-            &cbs,
+    struct QbdiRunThunk {
+        vm_raw: *mut ffi::RunidbgQbdiVm,
+        start_pc: u64,
+        stop_pc: u64,
+        io_ctx: *mut ffi::RunidbgQbdiContext,
+        cbs: *const ffi::RunidbgQbdiCallbacks,
+        ok: u8,
+    }
+    extern "C" fn qbdi_run_body(raw: *mut c_void) {
+        // SAFETY: raw 指向调用方栈帧上独占的 QbdiRunThunk
+        let t = unsafe { &mut *(raw as *mut QbdiRunThunk) };
+        t.ok = unsafe {
+            ffi::runidbg_qbdi_vm_run(t.vm_raw, t.start_pc, t.stop_pc, t.io_ctx, t.cbs)
+        };
+    }
+    let mut thunk = QbdiRunThunk {
+        vm_raw,
+        start_pc: entry.fallback_addr,
+        stop_pc: return_sentinel,
+        io_ctx: &mut io_ctx,
+        cbs: &cbs,
+        ok: 0,
+    };
+    let mut anchor = ReturnSentinelAnchor::with_emu_stack(
+        call_state.stack_usable_start,
+        call_state.stack_usable_top,
+    );
+    // SAFETY: 若目标通过信号处理器 siglongjmp 脱离 QBDI 并在真机完成原函数返回至哨兵，
+    // runidbg_with_return_sentinel 返回 1 并无损恢复宿主调用栈与 X18！
+    let jumped = unsafe {
+        runidbg_with_return_sentinel(
+            &mut anchor,
+            qbdi_run_body,
+            &mut thunk as *mut QbdiRunThunk as *mut c_void,
         )
     };
+    let nonlocal_native_return = jumped != 0;
+    let ok = if nonlocal_native_return {
+        // 立即标记底层 VM 已污染，确保即使后续任何提前返回或 trace_sink panic 也不会把受损 VM 归还池中
+        call_state.pooled.poisoned = true;
+        io_ctx.x[..9].copy_from_slice(&anchor.ret_x);
+        io_ctx.q[..8].copy_from_slice(&anchor.ret_q);
+        io_ctx.nzcv = anchor.ret_nzcv;
+        1u8
+    } else {
+        thunk.ok
+    };
 
-    // 仅当恰好剩余 1 条挂起外部调用时才视作合法尾调用并刷出 HLE
+    // 仅当正常返回且恰好剩余 1 条挂起外部调用时才视作合法尾调用并刷出 HLE
     if ok != 0
+        && !nonlocal_native_return
         && !call_state.terminated_by_exit
         && call_state.fatal_error.is_none()
         && call_state.pending_transfers.len() == 1
@@ -1329,7 +1377,7 @@ pub(crate) fn run_qbdi_call(
                 hit_index,
                 escapes,
                 svc_count,
-                Some(&err_msg),
+                TraceFlushStatus::Error(&err_msg),
             );
         }
         return Err(EmulateError {
@@ -1358,7 +1406,7 @@ pub(crate) fn run_qbdi_call(
                 hit_index,
                 escapes,
                 svc_count,
-                Some(&msg),
+                TraceFlushStatus::Error(&msg),
             );
         }
         return Err(EmulateError {
@@ -1387,6 +1435,11 @@ pub(crate) fn run_qbdi_call(
     }
 
     // 6. 打包压缩为标准 `.rtrace` 并投递至输出回调
+    let flush_status = if nonlocal_native_return {
+        TraceFlushStatus::NonlocalNativeReturn
+    } else {
+        TraceFlushStatus::Ok
+    };
     rt.flush_tracer_to_sink(
         &call_state.pooled.tracer,
         "qbdi",
@@ -1394,7 +1447,7 @@ pub(crate) fn run_qbdi_call(
         hit_index,
         escapes,
         svc_count,
-        None,
+        flush_status,
     );
 
     if terminated_by_exit {

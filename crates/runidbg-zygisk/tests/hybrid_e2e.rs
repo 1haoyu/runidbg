@@ -2143,3 +2143,223 @@ fn test_qbdi_per_hook_mixed_backend_override() {
     rt.uninstall_hook(h_post).unwrap();
     rt.reset_for_tests().unwrap();
 }
+
+/// 公共回归用例：复现 TikTok `liboecsec_ov.so!JNI_OnLoad` 的非局部跳转反调试模式：
+/// 目标函数在模拟栈上执行内联 `sigsetjmp`，随后经由原生逃逸 (`BLR`) 或 `SVC #0` 触发原生 `siglongjmp`，
+/// 直接脱离模拟器回到虚拟栈原生跑完剩余指令并 `RET` 命中可执行返回哨兵。
+/// 验证：
+/// 1. `BLR` 原生逃逸路径和 `SVC #0` 路径均无崩溃，返回值与 callee-saved 寄存器完全位精确；
+/// 2. 逃逸前已录制的指令照常刷出，且 `note` 标注 `"status=NONLOCAL_NATIVE_RETURN"`；
+/// 3. 锚点栈与 VM 池（QBDI poisoned lease 丢弃重建）状态完全干净，紧接着的常规调用继续正常录制并返回精确结果。
+fn run_nonlocal_native_return_case(backend: runidbg_zygisk::config::TraceBackend) {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 原生辅助函数（不注册为模拟模块），模拟 libc/内联 `siglongjmp(jmpbuf, val)`：
+    // jmpbuf[0]=sp, [1]=x29, [2]=resume_pc, [3]=x19, [4]=x20
+    let native_longjmp_page = JitCodePage::from_asm(
+        r#"
+        ldp x9, x29, [x0, #0]
+        mov sp, x9
+        ldr x10, [x0, #16]
+        ldp x19, x20, [x0, #24]
+        mov x0, x1
+        br x10
+        "#,
+    );
+    let longjmp_va = native_longjmp_page.base_va();
+
+    // 被 Hook 的模拟目标函数：
+    // u64 target(u64 mode, u64 addend, u64 *jmpbuf, u64 longjmp_va)
+    // mode == 0: 常规返回 0x10000 + addend
+    // mode == 1: 内联 setjmp -> BLR 原生逃逸 longjmp(jmpbuf, 0x10006) -> 原生返回 0x10006 + addend
+    // mode == 2: 内联 setjmp -> SVC #0(131) -> svc_handler 调用 native longjmp(jmpbuf, 0x20006) -> 原生返回 0x20006 + addend
+    let target_page = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+        mov x19, x1
+        mov x20, x0
+        cbz x20, normal_path
+
+        // 内联 setjmp：保存当前虚拟栈 sp/x29/resume_here/x19/x20 到 jmpbuf (x2)
+        mov x9, sp
+        stp x9, x29, [x2, #0]
+        adr x10, resume_here
+        str x10, [x2, #16]
+        stp x19, x20, [x2, #24]
+
+        cmp x20, #1
+        b.eq via_native_escape
+
+        // mode == 2: 模拟 liboecsec_ov.so 的 SVC #0 tgkill(64) -> 信号处理器内联 siglongjmp
+        mov x0, x2
+        mov x1, x3
+        mov x8, #131
+        svc #0
+        movz x0, #0xdead
+        b epilogue
+
+    via_native_escape:
+        // mode == 1: 经由原生逃逸直接触发 longjmp
+        mov x0, x2
+        movz x1, #6
+        movk x1, #1, lsl #16
+        blr x3
+        movz x0, #0xbeef
+        b epilogue
+
+    normal_path:
+        movz x0, #1, lsl #16
+        add x0, x0, x19
+        b epilogue
+
+    resume_here:
+        // 由原生 longjmp 直接跳入，在虚拟栈上由真机 CPU 执行并返回至可执行哨兵；
+        // 故意破坏宿主 callee-saved 寄存器 x21..x28 与 d8..d15，验证 ReturnSentinelAnchor 完整恢复！
+        movz x21, #0x1111
+        movz x22, #0x2222
+        movz x23, #0x3333
+        movz x24, #0x4444
+        movz x25, #0x5555
+        movz x26, #0x6666
+        movz x27, #0x7777
+        movz x28, #0x8888
+        fmov d8, x21
+        fmov d9, x22
+        fmov d10, x23
+        fmov d11, x24
+        fmov d12, x25
+        fmov d13, x26
+        fmov d14, x27
+        fmov d15, x28
+        add x0, x0, x19
+
+    epilogue:
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+        "#,
+    );
+
+    let captured = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+    let cap_clone = Arc::clone(&captured);
+
+    rt.set_config(HybridConfig {
+        backend,
+        trace_level: TraceLevel::Full,
+        max_insns: 100_000,
+        max_hits: 8,
+        stealth: false,
+        ..Default::default()
+    });
+    rt.set_svc_handler(Some(Arc::new(move |args| {
+        assert_eq!(args.nr, 131);
+        type LongjmpFn = extern "C" fn(u64, u64) -> !;
+        let lj: LongjmpFn = unsafe { std::mem::transmute(args.x[1] as usize) };
+        lj(args.x[0], 0x20006);
+    })));
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone
+            .lock()
+            .unwrap()
+            .push((ev.info.idx_insns, ev.info.note.unwrap_or_default()));
+    })));
+    rt.register_emulated_module(
+        "libnonlocal_test.so",
+        target_page.base_va(),
+        target_page.end_va(),
+        vec![(target_page.base_va(), target_page.end_va())],
+    );
+    let hook_id = rt
+        .install_hook(
+            "nonlocal_fn",
+            target_page.base_va(),
+            target_page.base_va(),
+            Some(8),
+            target_page.is_jit,
+        )
+        .expect("install nonlocal hook");
+
+    type NonlocalFn = extern "C" fn(u64, u64, *mut u64, u64) -> u64;
+    let f: NonlocalFn = unsafe { std::mem::transmute(target_page.base_va() as usize) };
+    let mut jmpbuf = [0u64; 8];
+
+    // 1) SVC #0 -> 原生 siglongjmp 逃逸（精确复现 liboecsec_ov.so!JNI_OnLoad）
+    let r_svc = f(2, 0x33, jmpbuf.as_mut_ptr(), longjmp_va);
+    assert_eq!(
+        r_svc,
+        0x20006 + 0x33,
+        "SVC #0 非局部原生返回应保留返回值与 callee-saved 寄存器 ({backend:?})"
+    );
+
+    // 2) 原生逃逸 BLR -> 原生 longjmp 逃逸
+    let r_esc = f(1, 0x44, jmpbuf.as_mut_ptr(), longjmp_va);
+    assert_eq!(
+        r_esc,
+        0x10006 + 0x44,
+        "原生逃逸 BLR 非局部返回应保留返回值与 callee-saved 寄存器 ({backend:?})"
+    );
+
+    // 3) 紧接着执行常规调用：验证锚点栈已弹空且 VM 池（含 QBDI poisoned lease 重建）完全健康
+    let r_norm = f(0, 0x55, jmpbuf.as_mut_ptr(), longjmp_va);
+    assert_eq!(
+        r_norm,
+        0x10000 + 0x55,
+        "非局部原生返回后的后续常规调用必须继续正常工作 ({backend:?})"
+    );
+
+    {
+        let evs = captured.lock().unwrap();
+        assert_eq!(evs.len(), 3, "3 次调用都必须产出完整 trace ({backend:?})");
+        assert!(evs[0].0 >= 10, "SVC 逃逸前指令数应完整刷出: {}", evs[0].0);
+        assert!(
+            evs[0].1.contains("status=NONLOCAL_NATIVE_RETURN")
+                && !evs[0].1.contains("status=ERROR"),
+            "SVC 非局部返回应标注 status=NONLOCAL_NATIVE_RETURN 且不得误标 status=ERROR: {}",
+            evs[0].1
+        );
+        assert!(evs[1].0 >= 10, "BLR 逃逸前指令数应完整刷出: {}", evs[1].0);
+        assert!(
+            evs[1].1.contains("status=NONLOCAL_NATIVE_RETURN")
+                && !evs[1].1.contains("status=ERROR"),
+            "BLR 非局部返回应标注 status=NONLOCAL_NATIVE_RETURN 且不得误标 status=ERROR: {}",
+            evs[1].1
+        );
+        assert!(evs[2].0 >= 8, "后续常规调用指令数应正常: {}", evs[2].0);
+        assert!(
+            !evs[2].1.contains("NONLOCAL_NATIVE_RETURN") && !evs[2].1.contains("status=ERROR"),
+            "后续常规调用不应误标 NONLOCAL_NATIVE_RETURN 或 status=ERROR: {}",
+            evs[2].1
+        );
+    }
+
+    // 4) 验证即使 trace_sink 在非局部返回刷盘时 panic（由调度器 catch_unwind 接住），
+    //    受损的 QBDI VM 也会在第一时间标记 poisoned 并销毁，后续常规调用依然完全健康！
+    rt.set_trace_sink(Some(Arc::new(|_ev| {
+        panic!("simulated trace_sink panic during nonlocal_native_return flush");
+    })));
+    let _ = f(2, 0x66, jmpbuf.as_mut_ptr(), longjmp_va);
+    rt.set_trace_sink(None);
+    assert_eq!(
+        f(0, 0x77, jmpbuf.as_mut_ptr(), longjmp_va),
+        0x10000 + 0x77,
+        "trace_sink panic 后的后续常规调用必须继续正常工作（poisoned VM 已销毁）({backend:?})"
+    );
+
+    rt.uninstall_hook(hook_id).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[test]
+fn test_hybrid_nonlocal_native_return_via_svc_and_escape() {
+    run_nonlocal_native_return_case(runidbg_zygisk::config::TraceBackend::Unicorn);
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_nonlocal_native_return_via_svc_and_escape() {
+    run_nonlocal_native_return_case(runidbg_zygisk::config::TraceBackend::Qbdi);
+}

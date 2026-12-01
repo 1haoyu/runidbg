@@ -32,10 +32,17 @@ use crate::mem_map::{
     invalidate_host_region_cache, os_page_size, query_host_region, query_host_region_uncached,
     untag_tbi, MemoryRouter, PageMapDecision, UC_PAGE_SIZE,
 };
-use crate::trampoline::{runidbg_native_escape_call, NativeCallFrame, SavedNativeContext};
+use crate::trampoline::{
+    emulation_return_sentinel_addr, runidbg_native_escape_call, runidbg_with_return_sentinel,
+    NativeCallFrame, ReturnSentinelAnchor, SavedNativeContext,
+};
 
-/// 模拟函数返回哨兵地址（非规范映射区的固定标记地址，函数 `RET` 至此即视为模拟完成）
-pub const EMULATION_RETURN_SENTINEL: u64 = 0x0000_0000_DEAD_0000;
+/// 获取可执行模拟返回哨兵地址（正常模拟在到达前停机；若目标通过信号处理器 `siglongjmp`
+/// 等非局部控制流切至真机执行并最终 `RET` 至此，由着陆桩捕获返回值并无损恢复宿主调用栈！）
+#[inline]
+pub fn emulation_return_sentinel() -> u64 {
+    emulation_return_sentinel_addr()
+}
 /// `CPACR_EL1` FPEN[21:20] = 0b11，启用 ARM64 FP/NEON/SIMD 指令
 const CPACR_EL1_FPEN_ALL: u64 = 0x3 << 20;
 /// 每个池化引擎的独立 1:1 模拟栈大小（256 KiB）
@@ -119,6 +126,14 @@ const Q_REGS: [RegisterARM64; 32] = [
     RegisterARM64::Q30,
     RegisterARM64::Q31,
 ];
+
+/// `.rtrace` 落盘元数据状态分类（区分正常完成、非局部原生返回与真实执行错误）
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TraceFlushStatus<'a> {
+    Ok,
+    NonlocalNativeReturn,
+    Error(&'a str),
+}
 
 /// 单次模拟调用产出的 `.rtrace` 事件
 #[derive(Debug, Clone)]
@@ -419,14 +434,21 @@ impl PooledEngine {
             st.mapped_pages.remove(&p);
             st.shadow_refs.remove(&p);
         }
+        let prev_epoch = self.uc.get_data().router_epoch;
         let cur_epoch = self
             .uc
             .get_data()
             .router
             .read()
             .map(|r| r.epoch())
-            .unwrap_or(self.uc.get_data().router_epoch);
+            .unwrap_or(prev_epoch);
         self.uc.get_data_mut().router_epoch = cur_epoch;
+        if cur_epoch != prev_epoch {
+            // Router 版本变更（dlopen/dlclose/新 Hook）时顺带清缓存，避免后续 sync_router_epoch 漏清陈旧符号/基址
+            self.symbol_cache.clear();
+            self.cxa_abort_cache.clear();
+            seed_libc_ifunc_symbols(&mut self.symbol_cache);
+        }
     }
 
     /// 若全局 `MemoryRouter` 版本变化（例如原生逃逸期间发生 `dlopen` 或安装新 Hook），
@@ -926,7 +948,7 @@ fn install_memory_hooks(uc: &mut Unicorn<'static, EngineState>) -> Result<(), St
                 MemType::WRITE_UNMAPPED | MemType::WRITE_PROT
             );
 
-            if is_fetch && untag_tbi(addr) == EMULATION_RETURN_SENTINEL {
+            if is_fetch && untag_tbi(addr) == emulation_return_sentinel() {
                 let _ = uc.emu_stop();
                 return false;
             }
@@ -1748,7 +1770,7 @@ impl HybridRuntime {
         hit_index: u64,
         escapes: u64,
         svc_count: u64,
-        error_note: Option<&str>,
+        status: TraceFlushStatus<'_>,
     ) {
         self.flush_tracer_to_sink(
             &pooled.uc.get_data().tracer,
@@ -1757,7 +1779,7 @@ impl HybridRuntime {
             hit_index,
             escapes,
             svc_count,
-            error_note,
+            status,
         );
     }
 
@@ -1770,20 +1792,24 @@ impl HybridRuntime {
         hit_index: u64,
         escapes: u64,
         svc_count: u64,
-        error_note: Option<&str>,
+        status: TraceFlushStatus<'_>,
     ) {
         let sink = self.trace_sink.read().ok().and_then(|g| g.clone());
         let Some(sink) = sink else {
             return;
         };
-        let note = match error_note {
-            Some(err_msg) => format!(
-                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}",
-                entry.name, hit_index, entry.target_pc, escapes, svc_count, err_msg
-            ),
-            None => format!(
+        let note = match status {
+            TraceFlushStatus::Ok => format!(
                 "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={}",
                 entry.name, hit_index, entry.target_pc, escapes, svc_count
+            ),
+            TraceFlushStatus::NonlocalNativeReturn => format!(
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=NONLOCAL_NATIVE_RETURN",
+                entry.name, hit_index, entry.target_pc, escapes, svc_count
+            ),
+            TraceFlushStatus::Error(err_msg) => format!(
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}",
+                entry.name, hit_index, entry.target_pc, escapes, svc_count, err_msg
             ),
         };
         let modules: Vec<runidbg_arm64_emu_tracer::tracer::TraceModuleInfo> = self
@@ -1916,10 +1942,11 @@ impl HybridRuntime {
         // 3. 将 SavedNativeContext 装填到 Unicorn 寄存器
         // 关键隔离：在 Android/Linux 上将 X18 指向独立 1:1 ShadowCallStack 缓冲，
         // 防止模拟函数内的 `str x30, [x18], #8` 覆盖当前线程真实的 SCS 返回栈！
+        let return_sentinel = emulation_return_sentinel();
         let emu_scs_base = pooled.scs.base_addr();
         for (i, &reg) in GPR_REGS.iter().enumerate() {
             let val = if i == 30 {
-                EMULATION_RETURN_SENTINEL
+                return_sentinel
             } else if i == 18 && cfg!(any(target_os = "android", target_os = "linux")) {
                 emu_scs_base
             } else {
@@ -1971,6 +1998,7 @@ impl HybridRuntime {
         let mut last_recorded_insns: u64 = 0;
         let mut cxa_guards = CxaGuardTracker::new();
         let mut exited_normally = false;
+        let mut nonlocal_return: Option<ReturnSentinelAnchor> = None;
 
         let abort_with_err = |pooled: &PooledEngine,
                               cxa_guards: CxaGuardTracker,
@@ -1990,7 +2018,7 @@ impl HybridRuntime {
                     hit_index,
                     escapes,
                     svc_count,
-                    Some(&message),
+                    TraceFlushStatus::Error(&message),
                 );
             }
             EmulateError {
@@ -2054,10 +2082,10 @@ impl HybridRuntime {
             pooled.uc.get_data_mut().pending_escape = None;
             let emu_res = pooled
                 .uc
-                .emu_start(cur_pc, EMULATION_RETURN_SENTINEL, 0, step_budget);
+                .emu_start(cur_pc, return_sentinel, 0, step_budget);
 
             let pc_after = pooled.uc.reg_read(RegisterARM64::PC).unwrap_or(0);
-            if untag_tbi(pc_after) == EMULATION_RETURN_SENTINEL {
+            if untag_tbi(pc_after) == return_sentinel {
                 exited_normally = true;
                 break;
             }
@@ -2098,23 +2126,29 @@ impl HybridRuntime {
                     EscapeRequest::ExternalCall { target_pc } => {
                         escapes += 1;
                         let lr = pooled.uc.reg_read(RegisterARM64::X30).unwrap_or(0);
-                        if let Err(msg) =
-                            execute_native_escape(pooled, target_pc, lr, &mut cxa_guards)
-                        {
-                            return Err(abort_with_err(
-                                pooled,
-                                cxa_guards,
-                                target_pc,
-                                escapes,
-                                svc_count,
-                                false,
-                                msg,
-                            ));
+                        match execute_native_escape(pooled, target_pc, lr, &mut cxa_guards) {
+                            Ok(Some(anchor)) => {
+                                nonlocal_return = Some(anchor);
+                                exited_normally = true;
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(msg) => {
+                                return Err(abort_with_err(
+                                    pooled,
+                                    cxa_guards,
+                                    target_pc,
+                                    escapes,
+                                    svc_count,
+                                    false,
+                                    msg,
+                                ));
+                            }
                         }
                         // 原生调用期间可能触发 dlopen / 新 Hook 安装，立即同步 Router 版本
                         pooled.sync_router_epoch();
 
-                        if untag_tbi(lr) == EMULATION_RETURN_SENTINEL {
+                        if untag_tbi(lr) == return_sentinel {
                             exited_normally = true;
                             break;
                         }
@@ -2135,7 +2169,40 @@ impl HybridRuntime {
                         };
                         let handler = self.svc_handler.read().ok().and_then(|g| g.clone());
                         if let Some(h) = handler {
-                            let res = match h(&args) {
+                            struct SvcInvoke<'a> {
+                                handler: &'a SvcHandler,
+                                args: &'a SvcArgs,
+                                out: Option<Result<SvcResult, String>>,
+                            }
+                            extern "C" fn svc_invoke_body(raw: *mut c_void) {
+                                // SAFETY: raw 指向当前帧上独占的 SvcInvoke
+                                let ctx = unsafe { &mut *(raw as *mut SvcInvoke<'_>) };
+                                ctx.out = Some((ctx.handler)(ctx.args));
+                            }
+                            let mut invoke = SvcInvoke {
+                                handler: &h,
+                                args: &args,
+                                out: None,
+                            };
+                            let mut anchor = ReturnSentinelAnchor::with_emu_stack(
+                                pooled.stack.base_addr(),
+                                pooled.stack.top_addr(),
+                            );
+                            // SAFETY: 若 SVC（如 tgkill(64)）触发目标信号处理器 siglongjmp 脱离 Unicorn
+                            // 并在真机完成函数后 RET 至返回哨兵，runidbg_with_return_sentinel 返回 1 并无损恢复宿主栈！
+                            let jumped = unsafe {
+                                runidbg_with_return_sentinel(
+                                    &mut anchor,
+                                    svc_invoke_body,
+                                    &mut invoke as *mut SvcInvoke<'_> as *mut c_void,
+                                )
+                            };
+                            if jumped != 0 {
+                                nonlocal_return = Some(anchor);
+                                exited_normally = true;
+                                break;
+                            }
+                            let res = match invoke.out.expect("svc_invoke_body must populate out") {
                                 Ok(r) => r,
                                 Err(msg) => {
                                     return Err(abort_with_err(
@@ -2223,27 +2290,44 @@ impl HybridRuntime {
 
         // 5. 将最终返回值回写到 SavedNativeContext（shadow_return 调试模式下保持原入口 ctx 不变，交由原生重跑返回）
         if !cfg.shadow_return {
-            for i in 0..9 {
-                if let Ok(val) = pooled.uc.reg_read(GPR_REGS[i]) {
-                    ctx.x[i] = val;
+            if let Some(anchor) = nonlocal_return {
+                ctx.x[..9].copy_from_slice(&anchor.ret_x);
+                ctx.q[..8].copy_from_slice(&anchor.ret_q);
+                ctx.nzcv = anchor.ret_nzcv;
+            } else {
+                for i in 0..9 {
+                    if let Ok(val) = pooled.uc.reg_read(GPR_REGS[i]) {
+                        ctx.x[i] = val;
+                    }
                 }
-            }
-            for i in 0..8 {
-                if let Ok(bytes) = pooled.uc.reg_read_long(Q_REGS[i]) {
-                    let mut raw = [0u8; 16];
-                    let n = bytes.len().min(16);
-                    raw[..n].copy_from_slice(&bytes[..n]);
-                    ctx.q[i][0] = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                    ctx.q[i][1] = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                for i in 0..8 {
+                    if let Ok(bytes) = pooled.uc.reg_read_long(Q_REGS[i]) {
+                        let mut raw = [0u8; 16];
+                        let n = bytes.len().min(16);
+                        raw[..n].copy_from_slice(&bytes[..n]);
+                        ctx.q[i][0] = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                        ctx.q[i][1] = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    }
                 }
-            }
-            if let Ok(nzcv) = pooled.uc.reg_read(RegisterARM64::NZCV) {
-                ctx.nzcv = nzcv;
+                if let Ok(nzcv) = pooled.uc.reg_read(RegisterARM64::NZCV) {
+                    ctx.nzcv = nzcv;
+                }
             }
         }
 
+        // 非局部原生返回期间目标代码可能执行了 mmap/munmap/dlopen/dlclose，主动刷新 VMA 缓存与 Router 版本
+        if nonlocal_return.is_some() {
+            invalidate_host_region_cache();
+            pooled.sync_router_epoch();
+        }
+
         // 6. 直接从内存打包压缩为 `.rtrace` 并投递至输出回调
-        self.flush_trace_to_sink(pooled, entry, hit_index, escapes, svc_count, None);
+        let flush_status = if nonlocal_return.is_some() {
+            TraceFlushStatus::NonlocalNativeReturn
+        } else {
+            TraceFlushStatus::Ok
+        };
+        self.flush_trace_to_sink(pooled, entry, hit_index, escapes, svc_count, flush_status);
 
         Ok(if exited_normally {
             EmulateOutcome::Completed
@@ -2295,13 +2379,14 @@ fn execute_native_fallback_call(ctx: &mut SavedNativeContext, fallback_addr: u64
     ctx.nzcv = frame.nzcv;
 }
 
-/// 在真实宿主 CPU 上执行单次外部原生函数调用，并自动通过 `dladdr` 注入 HLE Trace 事件与 C++ 静态守卫追踪
+/// 在真实宿主 CPU 上执行单次外部原生函数调用，并自动通过 `dladdr` 注入 HLE Trace 事件与 C++ 静态守卫追踪。
+/// 若原生调用触发 `siglongjmp` / 非局部展开脱离模拟并在真机完成原函数返回至哨兵，则返回 `Ok(Some(anchor))`。
 fn execute_native_escape(
     pooled: &mut PooledEngine,
     target_pc: u64,
     lr: u64,
     cxa_guards: &mut CxaGuardTracker,
-) -> Result<(), String> {
+) -> Result<Option<ReturnSentinelAnchor>, String> {
     let mut frame = NativeCallFrame {
         target_pc: untag_tbi(target_pc),
         ..Default::default()
@@ -2361,9 +2446,26 @@ fn execute_native_escape(
     let arg1 = frame.x[1];
     let arg2 = frame.x[2];
 
-    // SAFETY: target_pc 指向宿主进程内有效函数入口，在独立外层循环栈上安全执行
-    unsafe {
-        runidbg_native_escape_call(&mut frame as *mut NativeCallFrame);
+    extern "C" fn escape_call_body(raw: *mut c_void) {
+        // SAFETY: raw 指向调用方栈帧上独占的 NativeCallFrame
+        unsafe {
+            runidbg_native_escape_call(raw as *mut NativeCallFrame);
+        }
+    }
+    let mut anchor = ReturnSentinelAnchor::with_emu_stack(
+        pooled.stack.base_addr(),
+        pooled.stack.top_addr(),
+    );
+    // SAFETY: target_pc 指向宿主进程内有效函数入口，受 ReturnSentinelAnchor 保护以防 siglongjmp 非局部脱离
+    let jumped = unsafe {
+        runidbg_with_return_sentinel(
+            &mut anchor,
+            escape_call_body,
+            &mut frame as *mut NativeCallFrame as *mut c_void,
+        )
+    };
+    if jumped != 0 {
+        return Ok(Some(anchor));
     }
 
     for i in 0..9 {
@@ -2393,7 +2495,7 @@ fn execute_native_escape(
             }
             _ => {}
         }
-        let caller_pc = if untag_tbi(lr) == EMULATION_RETURN_SENTINEL {
+        let caller_pc = if untag_tbi(lr) == emulation_return_sentinel() {
             pooled
                 .uc
                 .get_data()
@@ -2434,7 +2536,7 @@ fn execute_native_escape(
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// 检测当前 Android/Linux 进程是否启用了硬件 ARM64 MTE（`PR_GET_TAGGED_ADDR_CTRL` 的 `PR_MTE_TCF_MASK` 非零）
