@@ -5,13 +5,15 @@
 //!    `&gpr->x0`（32×u64），`EXEC_TRANSFER` 仅传 `(x0, x1, x2, lr)`，且在 C++ 侧前置短路
 //!    `shim_mem_cb`（跳过 `getInstMemoryAccess()` vector 分配）与 `max_insns` 截断后的非 SVC 指令；
 //! 2. **零堆分配高频逃逸热路径**：`symbol_cache` 在未命中时一次性预分类为 `Copy` 结构
-//!    `CachedNativeSym`（`CxaGuardOp` + `NativeHleKind`）并配 1-entry MRU 槽，HLE 构造走栈上 3 槽数组；
+//!    `CachedNativeSym`（`CxaGuardOp` + `NativeHleKind`）并配 16 槽直接映射快速表，HLE 构造走栈上 3 槽数组；
 //!    `Full` 模式下针对 QBDI 私有虚拟栈的 `LDP`/`STP` 直接内存拷贝，消除 80%+ `process_vm_readv` 系统调用；
-//! 3. **稳态零区间抖动 + 包围盒剪枝**：活跃 Hook 的 `fallback_addr` 跳板区间随 `router_epoch` 一并同步进
-//!    `QBDI::VM` 缓存与 `(fb_min..fb_max, target_min..target_max)` 包围盒，热调用零 `addRange`/`removeRange`、
-//!    普通指令 1–2 次整数比较即可跳过全部 Hook 线性扫描；
-//! 4. **Android 12–15 完备隔离与 `.rtrace` 同构**：首尾双警戒页虚拟栈 + 独立匿名 `mmap` ShadowCallStack (`X18`)、
-//!    `RelocatedSpan` 精确序言 PC/指令字映射、模块内已 Hook 目标无缝重定向、`SVC #0` 统一处理与 `CxaGuardTracker`。
+//! 3. **稳态零区间抖动 + 双 64-bit Bloom 剪枝**：活跃 Hook 的 `fallback_addr` 跳板区间随 `router_epoch` 一并同步进
+//!    `QBDI::VM` 缓存，配合 `fb_min..fb_max` 包围盒、128-bit `target_bloom` 位图与扁平 `(target_pc, fallback_addr)` 跳转表，
+//!    多分散 Hook 下普通指令 4 条位运算即可拦截 >93% 无关 PC 且避免 `Arc` 解引用；
+//! 4. **Android 12–15 硬件能力自适应与 `.rtrace` 同构**：经 `getauxval(AT_HWCAP/AT_HWCAP2)` 动态门控
+//!    `OPT_BYPASS_PAUTH` / `OPT_ENABLE_BTI`（避免无硬件 PAC 的 ARMv8.2 机型被 `XPACI` 触发 `SIGILL`），
+//!    并配首尾双警戒页虚拟栈 + 独立匿名 `mmap` ShadowCallStack (`X18`)、`RelocatedSpan` 精确序言映射、
+//!    模块内已 Hook 目标无缝重定向、`SVC #0` 统一处理与 `CxaGuardTracker`。
 
 #[cfg(feature = "qbdi")]
 use std::cell::RefCell;
@@ -50,6 +52,93 @@ use crate::trampoline::SavedNativeContext;
 #[inline]
 pub const fn is_qbdi_compiled() -> bool {
     cfg!(feature = "qbdi")
+}
+
+/// Linux/Android ARM64 `AT_HWCAP`：`HWCAP_PACA` (ARMv8.3 Pointer Authentication 地址签名)
+#[cfg(any(
+    test,
+    all(
+        feature = "qbdi",
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )
+))]
+const HWCAP_PACA: u64 = 1u64 << 30;
+/// Linux/Android ARM64 `AT_HWCAP2`：`HWCAP2_BTI` (ARMv8.5 Branch Target Identification)
+#[cfg(any(
+    test,
+    all(
+        feature = "qbdi",
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )
+))]
+const HWCAP2_BTI: u64 = 1u64 << 17;
+/// 16 槽直接映射高频逃逸符号缓存大小（必须为 2 的幂）
+#[cfg(any(feature = "qbdi", test))]
+const FAST_SYM_SLOTS: usize = 16;
+
+/// 根据 ARM64 硬件能力位掩码计算 `(enable_bti, bypass_pauth)`：
+/// - `bypass_pauth` 仅在硬件支持 `HWCAP_PACA` 时启用：在 ARMv8.0–8.2（如 Pixel 7 / Tensor G2）上
+///   `paciasp`/`autiasp` 是安全 HINT NOP，但 QBDI `OPT_BYPASS_PAUTH` 会将其重写为非 HINT 的 `XPACI`，
+///   导致无硬件 PAC 的 CPU 触发 `SIGILL (ILL_ILLOPC)`！
+/// - `enable_bti` 仅在硬件支持 `HWCAP2_BTI` 时启用。
+#[cfg(any(
+    test,
+    all(
+        feature = "qbdi",
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )
+))]
+#[inline]
+const fn qbdi_hwcap_flags(hwcap: u64, hwcap2: u64) -> (bool, bool) {
+    let enable_bti = (hwcap2 & HWCAP2_BTI) != 0;
+    let bypass_pauth = (hwcap & HWCAP_PACA) != 0;
+    (enable_bti, bypass_pauth)
+}
+
+/// 运行时查询并缓存当前进程 CPU 的 BTI / PAC 硬件能力（与 `qbdi_hwcap_flags` 解耦便于跨平台单测）
+#[cfg(feature = "qbdi")]
+fn detect_qbdi_hwcap_flags() -> (bool, bool) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        static HWCAP_FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+        *HWCAP_FLAGS.get_or_init(|| {
+            // SAFETY: getauxval 仅读取只读内核 auxv 向量，无副作用且线程安全
+            let hwcap = u64::from(unsafe { libc::getauxval(libc::AT_HWCAP) });
+            let hwcap2 = u64::from(unsafe { libc::getauxval(libc::AT_HWCAP2) });
+            qbdi_hwcap_flags(hwcap, hwcap2)
+        })
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        (false, false)
+    }
+}
+
+/// 计算 `target_pc`（canonical，已去 TBI）对应的双 64-bit（128-bit）Bloom 位掩码。
+/// 与 `csrc/qbdi_shim.cpp` 中 `shim_preinst_cb` 的位运算公式保持严格逐位一致！
+#[cfg(any(feature = "qbdi", test))]
+#[inline]
+const fn target_bloom_bits(canonical: u64) -> (u64, u64) {
+    let b0 = 1u64 << ((canonical >> 2) & 63);
+    let b1 = 1u64 << (((canonical >> 8) ^ (canonical >> 14)) & 63);
+    (b0, b1)
+}
+
+/// 计算 16 槽直接映射高频符号缓存索引：
+/// 对 16 字节对齐函数入口在 256B 窗口内构成满射（利用全部 16 槽），同时保留 4B/8B 对齐差异并混入高位页地址。
+#[cfg(any(feature = "qbdi", test))]
+#[inline]
+const fn fast_sym_slot(canonical: u64) -> usize {
+    (((canonical >> 2) ^ (canonical >> 4) ^ (canonical >> 10)) as usize) & (FAST_SYM_SLOTS - 1)
 }
 
 // ============================================================================
@@ -123,8 +212,8 @@ mod ffi {
         pub user_data: *mut c_void,
         pub fb_min: u64,
         pub fb_max: u64,
-        pub target_min: u64,
-        pub target_max: u64,
+        pub target_bloom0: u64,
+        pub target_bloom1: u64,
         pub has_svc_handler: u8,
     }
 
@@ -236,24 +325,26 @@ struct PooledQbdiVm {
     trace_capacity: usize,
     tracer: BinaryTracer,
     router_epoch: u64,
-    /// 与 `router_epoch` 同步的活跃 Hook 快照及包围盒（稳态热调用零分配、零 `addRange`/`removeRange`）
+    /// 与 `router_epoch` 同步的活跃 Hook 快照、回退跳板包围盒、双 64-bit Bloom 位图与扁平跳转表
     cached_active_hooks: Vec<Arc<HookEntry>>,
+    cached_target_redirects: Vec<(u64, u64)>,
     fb_min: u64,
     fb_max: u64,
-    target_min: u64,
-    target_max: u64,
-    /// 1-entry MRU 槽 + 预分类符号表（高频逃逸 0 堆分配、0 字符串解析）
-    last_sym: (u64, CachedNativeSym),
+    target_bloom0: u64,
+    target_bloom1: u64,
+    /// 16 槽直接映射快速缓存 + 预分类符号表（高频交替逃逸 0 哈希、0 堆分配、0 字符串解析）
+    fast_sym_table: [(u64, CachedNativeSym); FAST_SYM_SLOTS],
     symbol_cache: HashMap<u64, CachedNativeSym>,
     cxa_abort_cache: HashMap<u64, u64>,
 }
 
 #[cfg(feature = "qbdi")]
-fn compute_hook_bboxes(hooks: &[Arc<HookEntry>]) -> (u64, u64, u64, u64) {
+fn compute_hook_filters(hooks: &[Arc<HookEntry>]) -> (u64, u64, u64, u64, Vec<(u64, u64)>) {
     let mut fb_min = u64::MAX;
     let mut fb_max = 0u64;
-    let mut target_min = u64::MAX;
-    let mut target_max = 0u64;
+    let mut target_bloom0 = 0u64;
+    let mut target_bloom1 = 0u64;
+    let mut target_redirects = Vec::with_capacity(hooks.len());
     for h in hooks {
         let s = h.fallback_addr;
         let e = s.saturating_add(h.fallback_len as u64);
@@ -261,19 +352,18 @@ fn compute_hook_bboxes(hooks: &[Arc<HookEntry>]) -> (u64, u64, u64, u64) {
             fb_min = fb_min.min(s);
             fb_max = fb_max.max(e);
         }
-        let t = h.target_pc;
+        let t = untag_tbi(h.target_pc);
         if t != 0 {
-            target_min = target_min.min(t);
-            target_max = target_max.max(t.saturating_add(4));
+            let (b0, b1) = target_bloom_bits(t);
+            target_bloom0 |= b0;
+            target_bloom1 |= b1;
+            target_redirects.push((t, h.fallback_addr));
         }
     }
     if fb_min == u64::MAX {
         fb_min = 0;
     }
-    if target_min == u64::MAX {
-        target_min = 0;
-    }
-    (fb_min, fb_max, target_min, target_max)
+    (fb_min, fb_max, target_bloom0, target_bloom1, target_redirects)
 }
 
 #[cfg(feature = "qbdi")]
@@ -299,8 +389,9 @@ impl PooledQbdiVm {
 
         let record_mem = u8::from(level == TraceLevel::Full);
         let hook_transfers = 1u8;
-        let enable_bti = u8::from(cfg!(target_os = "android"));
-        let bypass_pauth = u8::from(cfg!(target_os = "android"));
+        let (hw_bti, hw_paca) = detect_qbdi_hwcap_flags();
+        let enable_bti = u8::from(hw_bti);
+        let bypass_pauth = u8::from(hw_paca);
         let scs_size = if cfg!(any(target_os = "android", target_os = "linux")) {
             QBDI_SCS_SIZE
         } else {
@@ -353,11 +444,12 @@ impl PooledQbdiVm {
             tracer: BinaryTracer::new_in_memory_with_level(capacity, level),
             router_epoch: u64::MAX,
             cached_active_hooks: Vec::new(),
+            cached_target_redirects: Vec::new(),
             fb_min: 0,
             fb_max: 0,
-            target_min: 0,
-            target_max: 0,
-            last_sym: (0, CachedNativeSym::EMPTY),
+            target_bloom0: 0,
+            target_bloom1: 0,
+            fast_sym_table: [(0, CachedNativeSym::EMPTY); FAST_SYM_SLOTS],
             symbol_cache,
             cxa_abort_cache: HashMap::new(),
         })
@@ -431,16 +523,18 @@ impl PooledQbdiVm {
             ffi::runidbg_qbdi_vm_set_ranges(self.raw, starts.as_ptr(), ends.as_ptr(), starts.len());
         }
 
-        let (fb_min, fb_max, target_min, target_max) = compute_hook_bboxes(&active_hooks);
+        let (fb_min, fb_max, target_bloom0, target_bloom1, target_redirects) =
+            compute_hook_filters(&active_hooks);
         self.cached_active_hooks = active_hooks;
+        self.cached_target_redirects = target_redirects;
         self.fb_min = fb_min;
         self.fb_max = fb_max;
-        self.target_min = target_min;
-        self.target_max = target_max;
+        self.target_bloom0 = target_bloom0;
+        self.target_bloom1 = target_bloom1;
 
         self.symbol_cache.clear();
         seed_classified_libc_symbols(&mut self.symbol_cache);
-        self.last_sym = (0, CachedNativeSym::EMPTY);
+        self.fast_sym_table = [(0, CachedNativeSym::EMPTY); FAST_SYM_SLOTS];
         self.cxa_abort_cache.clear();
 
         // 3. 仅当快照期间未发生并发 epoch 变更且未合成推入已卸载 Hook 时才锁定 self.router_epoch；
@@ -459,12 +553,14 @@ impl PooledQbdiVm {
         if canonical == 0 {
             return CachedNativeSym::EMPTY;
         }
-        // 1-entry MRU 快路径：高频重复逃逸单次整数比较即命中，零哈希、零堆分配
-        if self.last_sym.0 == canonical {
-            return self.last_sym.1;
+        // 16 槽直接映射快路径：覆盖高频交替调用（malloc/free、lock/unlock 等），O(1) 零哈希、零堆分配
+        let slot = fast_sym_slot(canonical);
+        let cached_slot = self.fast_sym_table[slot];
+        if cached_slot.0 == canonical {
+            return cached_slot.1;
         }
         if let Some(&cached) = self.symbol_cache.get(&canonical) {
-            self.last_sym = (canonical, cached);
+            self.fast_sym_table[slot] = (canonical, cached);
             return cached;
         }
         // Cache miss：仅首次执行 dladdr + 字符串预分类
@@ -493,9 +589,10 @@ impl PooledQbdiVm {
         if self.symbol_cache.len() >= MAX_SYMBOL_CACHE_ENTRIES {
             self.symbol_cache.clear();
             seed_classified_libc_symbols(&mut self.symbol_cache);
+            self.fast_sym_table = [(0, CachedNativeSym::EMPTY); FAST_SYM_SLOTS];
         }
         self.symbol_cache.insert(canonical, entry);
-        self.last_sym = (canonical, entry);
+        self.fast_sym_table[slot] = (canonical, entry);
         entry
     }
 
@@ -631,8 +728,8 @@ struct ActiveCallState<'a> {
     stack_usable_top: u64,
     fb_min: u64,
     fb_max: u64,
-    target_min: u64,
-    target_max: u64,
+    target_bloom0: u64,
+    target_bloom1: u64,
     trace_level: TraceLevel,
     trace_limit: u64,
     svc_handler: Option<SvcHandler>,
@@ -821,20 +918,23 @@ extern "C" fn qbdi_on_preinst(
         }
     }
 
-    // 2. 包围盒快速剪枝：模块内直接调用任意已 Hook `target_pc`（自递归或兄弟 Hook）原地切至 `fallback_addr`
+    // 2. 双 64-bit Bloom 快速剪枝 + 扁平跳转表：模块内直接调用任意已 Hook `target_pc`（自递归或兄弟 Hook）
+    //    原地切至 `fallback_addr`；即使 20 个分散全 SO 的 Hook 也能用 4 条位运算拦截 >93% 无关指令，
+    //    且偶发误报时仅扫描紧凑 `[(u64, u64)]`，零 `Arc<HookEntry>` 指针追踪。
     if !in_fallback {
         let canonical_pc = untag_tbi(pc);
-        if canonical_pc >= state.target_min && canonical_pc < state.target_max {
-            if let Some(hook) = state
+        let (b0, b1) = target_bloom_bits(canonical_pc);
+        if (state.target_bloom0 & b0) != 0 && (state.target_bloom1 & b1) != 0 {
+            if let Some(&(_, fallback_addr)) = state
                 .pooled
-                .cached_active_hooks
+                .cached_target_redirects
                 .iter()
-                .find(|h| h.target_pc == canonical_pc)
+                .find(|&&(t, _)| t == canonical_pc)
             {
                 // SAFETY: inout_pc 由 shim 传入有效栈指针
                 unsafe {
                     if !inout_pc.is_null() {
-                        *inout_pc = hook.fallback_addr;
+                        *inout_pc = fallback_addr;
                     }
                 }
                 return QBDI_ACTION_BREAK_TO_VM | QBDI_FLAG_SKIP_MEM;
@@ -1142,14 +1242,14 @@ pub(crate) fn run_qbdi_call(
     }
     io_ctx.x[30] = EMULATION_RETURN_SENTINEL;
 
-    // 4. 稳态热调用：所有活跃 Hook 跳板区间与包围盒已由 sync_instrumented_state 缓存，零区间变更！
+    // 4. 稳态热调用：所有活跃 Hook 跳板区间、双 64-bit Bloom 与扁平跳转表已由 sync_instrumented_state 缓存，零区间变更！
     let vm_raw = pooled.raw;
     let stack_usable_start = pooled.stack_usable_start;
     let stack_usable_top = pooled.stack_usable_top;
     let fb_min = pooled.fb_min;
     let fb_max = pooled.fb_max;
-    let target_min = pooled.target_min;
-    let target_max = pooled.target_max;
+    let target_bloom0 = pooled.target_bloom0;
+    let target_bloom1 = pooled.target_bloom1;
 
     let svc_handler = rt.svc_handler();
     let has_svc_handler = u8::from(svc_handler.is_some());
@@ -1160,8 +1260,8 @@ pub(crate) fn run_qbdi_call(
         stack_usable_top,
         fb_min,
         fb_max,
-        target_min,
-        target_max,
+        target_bloom0,
+        target_bloom1,
         trace_level: cfg.trace_level,
         trace_limit: cfg.max_insns as u64,
         svc_handler,
@@ -1186,8 +1286,8 @@ pub(crate) fn run_qbdi_call(
         user_data: &mut call_state as *mut ActiveCallState<'_> as *mut c_void,
         fb_min,
         fb_max,
-        target_min,
-        target_max,
+        target_bloom0,
+        target_bloom1,
         has_svc_handler,
     };
 
@@ -1328,4 +1428,118 @@ pub(crate) fn run_qbdi_call(
         escapes: 0,
         svc_count: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        fast_sym_slot, qbdi_hwcap_flags, target_bloom_bits, FAST_SYM_SLOTS, HWCAP2_BTI, HWCAP_PACA,
+    };
+
+    #[test]
+    fn test_qbdi_hwcap_flags_gating() {
+        // ARMv8.2 无硬件 PAC / BTI（如 Pixel 7 Tensor G2）：绝不可开启 bypass_pauth，否则 XPACI 触发 SIGILL
+        assert_eq!(qbdi_hwcap_flags(0, 0), (false, false));
+        // 其它无关特性位不应误开 PAC / BTI
+        assert_eq!(
+            qbdi_hwcap_flags(!HWCAP_PACA, !HWCAP2_BTI),
+            (false, false)
+        );
+        // ARMv8.3 仅硬件 PAC
+        assert_eq!(qbdi_hwcap_flags(HWCAP_PACA, 0), (false, true));
+        // 仅硬件 BTI（防御性组合）
+        assert_eq!(qbdi_hwcap_flags(0, HWCAP2_BTI), (true, false));
+        // ARMv8.5+ 同时具备 PAC + BTI
+        assert_eq!(qbdi_hwcap_flags(HWCAP_PACA, HWCAP2_BTI), (true, true));
+    }
+
+    #[test]
+    fn test_target_bloom_multi_hook_rejection() {
+        // 模拟 18 个横跨 165 KiB 的分散 Hook（覆盖 libcas.so 典型场景）
+        let base = 0x0000_0070_0000_0000u64;
+        let hooks: [u64; 18] = [
+            base + 0x62c68,
+            base + 0x64120,
+            base + 0x66844,
+            base + 0x68f10,
+            base + 0x6b200,
+            base + 0x6da88,
+            base + 0x70140,
+            base + 0x739c4,
+            base + 0x76e00,
+            base + 0x79b80,
+            base + 0x7c410,
+            base + 0x7f88c,
+            base + 0x81920,
+            base + 0x83f04,
+            base + 0x85a40,
+            base + 0x876c8,
+            base + 0x89310,
+            base + 0x8b40c,
+        ];
+
+        let mut bloom0 = 0u64;
+        let mut bloom1 = 0u64;
+        for &t in &hooks {
+            let (b0, b1) = target_bloom_bits(t);
+            bloom0 |= b0;
+            bloom1 |= b1;
+        }
+
+        // 0% 漏报：所有已 Hook 入口必须 100% 命中双 Bloom
+        for &t in &hooks {
+            let (b0, b1) = target_bloom_bits(t);
+            assert!((bloom0 & b0) != 0 && (bloom1 & b1) != 0);
+        }
+
+        // 扫描包围盒内部 4096 条普通指令（跳过入口本身），双 64-bit Bloom 应拦截 >85%（理论 ~93%）
+        let mut tested = 0usize;
+        let mut rejected = 0usize;
+        for i in 1..=4096u64 {
+            let pc = base + 0x79b80 + i * 4;
+            if hooks.contains(&pc) {
+                continue;
+            }
+            tested += 1;
+            let (b0, b1) = target_bloom_bits(pc);
+            if (bloom0 & b0) == 0 || (bloom1 & b1) == 0 {
+                rejected += 1;
+            }
+        }
+        assert!(
+            rejected * 100 / tested >= 85,
+            "18-hook 场景双 64-bit Bloom 拒绝率过低: {rejected}/{tested}"
+        );
+
+        // 每个地址的 b0/b1 均为单比特掩码（故空 Bloom 必拒绝）
+        for &t in &hooks {
+            let (b0, b1) = target_bloom_bits(t);
+            assert_eq!(b0.count_ones(), 1);
+            assert_eq!(b1.count_ones(), 1);
+        }
+    }
+
+    #[test]
+    fn test_fast_sym_slot_distribution() {
+        // 16 个连续 16 字节对齐函数入口必须填满全部 16 槽（无冲突）
+        let base = 0x0000_007a_4120_0000u64;
+        let mut seen = [false; FAST_SYM_SLOTS];
+        for i in 0..FAST_SYM_SLOTS as u64 {
+            let slot = fast_sym_slot(base + i * 16);
+            assert!(slot < FAST_SYM_SLOTS);
+            assert!(
+                !seen[slot],
+                "16B 对齐地址 {i} 发生槽冲突: slot={slot}"
+            );
+            seen[slot] = true;
+        }
+
+        // 4 个连续 4 字节对齐地址也映射到 4 个不同槽位
+        let mut seen4 = [false; FAST_SYM_SLOTS];
+        for i in 0..4u64 {
+            let slot = fast_sym_slot(base + 0x1000 + i * 4);
+            assert!(!seen4[slot], "4B 对齐地址 {i} 发生槽冲突: slot={slot}");
+            seen4[slot] = true;
+        }
+    }
 }

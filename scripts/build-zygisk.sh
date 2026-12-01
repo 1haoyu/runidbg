@@ -60,8 +60,8 @@ fi
 
 # 从 module.prop 读取默认版本号，避免发版后滞后回退
 PROP_FILE="$ROOT_DIR/crates/runidbg-zygisk/module/module.prop"
-DEFAULT_VER="$(grep -E '^version=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo v0.5.2)"
-DEFAULT_CODE="$(grep -E '^versionCode=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo 502)"
+DEFAULT_VER="$(grep -E '^version=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo v0.5.3)"
+DEFAULT_CODE="$(grep -E '^versionCode=' "$PROP_FILE" | head -n1 | cut -d= -f2 || echo 503)"
 
 MODULE_VERSION="${MODULE_VERSION:-$DEFAULT_VER}"
 if [ -n "${MODULE_VERSION_CODE:-}" ]; then

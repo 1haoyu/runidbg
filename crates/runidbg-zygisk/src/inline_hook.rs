@@ -33,11 +33,66 @@ pub const fn is_bti_instruction(word: u32) -> bool {
     (word & 0xFFFF_FF3F) == 0xD503_241F
 }
 
+/// 检测指令字是否为可作为函数调用入口的 BTI 着陆指令（`bti c` = `0xD503_245F` 或 `bti jc` = `0xD503_24DF`）；
+/// 函数内部跳转表着陆点 `bti j` (`0xD503_249F`) 与裸 `bti` (`0xD503_241F`) 不应被误判为下一个函数入口。
+#[inline]
+pub const fn is_call_bti_entry(word: u32) -> bool {
+    word == 0xD503_245F || word == 0xD503_24DF
+}
+
 /// 检测指令字是否为隐式 BTI c 着陆指令 `paciasp` (`0xD503_233F`) 或 `pacibsp` (`0xD503_237F`)
 /// （Android 15 `-mbranch-protection=standard` 下 Clang 会省略 `bti c` 直接以 `paciasp` 开头）
 #[inline]
 pub const fn is_pac_sp_instruction(word: u32) -> bool {
     word == 0xD503_233F || word == 0xD503_237F
+}
+
+/// 检测指令字是否为无条件控制流终结指令（`RET`/`RETA*`/`B`/`BR`/`BRA*`），用于识别短函数体边界，
+/// 避免 16B/20B Inline Hook 补丁越界覆写相邻函数（如 12B `mov; mov; b target` 尾调用跳板）！
+#[inline]
+pub const fn is_uncond_terminator(word: u32) -> bool {
+    (word & 0xFFFF_FC1F) == 0xD65F_0000 // ret [xn]
+        || word == 0xD65F_0BFF // retaa
+        || word == 0xD65F_0FFF // retab
+        || (word & 0xFC00_0000) == 0x1400_0000 // b imm26
+        || (word & 0xFFFF_FC1F) == 0xD61F_0000 // br xn
+        || (word & 0xFFFF_F81F) == 0xD61F_081F // braaz / brabz
+        || (word & 0xFFFF_F800) == 0xD71F_0800 // braa / brab
+}
+
+/// 编码 4 字节近距无条件跳转 `B imm26`（覆盖 ±128 MiB 范围）；超出范围或未 4B 对齐返回 `None`
+#[inline]
+pub fn encode_near_b(from_pc: u64, target_pc: u64) -> Option<[u8; 4]> {
+    if (from_pc & 3) != 0 || (target_pc & 3) != 0 {
+        return None;
+    }
+    let delta = (target_pc as i128) - (from_pc as i128);
+    if (-0x0800_0000..=0x07FF_FFFC).contains(&delta) {
+        let imm26 = ((delta >> 2) as u32) & 0x03FF_FFFF;
+        Some((0x1400_0000u32 | imm26).to_le_bytes())
+    } else {
+        None
+    }
+}
+
+/// 分析函数入口前 `words` 指令字，返回不越界覆写相邻函数的最大安全可补丁字节数（4 的倍数）。
+/// 特殊放行标准 ARMv8.5-A `bti *; paciasp/pacibsp` 双指令序言（`idx == 1`），且仅将函数调用着陆点
+/// `bti c` / `bti jc` / `paciasp` / `pacibsp` 视为后续新函数边界（不误截断函数内 `bti j` 跳转表目标）。
+#[inline]
+pub fn detect_short_func_limit(words: &[u32]) -> usize {
+    for (idx, &w) in words.iter().enumerate() {
+        if idx > 0 {
+            let is_bti_then_pac_prologue =
+                idx == 1 && is_bti_instruction(words[0]) && is_pac_sp_instruction(w);
+            if !is_bti_then_pac_prologue && (is_call_bti_entry(w) || is_pac_sp_instruction(w)) {
+                return idx * 4;
+            }
+        }
+        if is_uncond_terminator(w) {
+            return (idx + 1) * 4;
+        }
+    }
+    words.len() * 4
 }
 
 /// 原子替换 RELRO / `.got` / JNI vtable 中的单个 8 字节函数指针（无需修改任何 `.text` 代码页，
@@ -201,6 +256,8 @@ pub fn macos_jit_write_protect(_enable_protect: bool) {}
 /// 可执行跳板内存池（按 OS 页按需 `mmap` 分配，自动注册 Stealth 隐藏，析构时先 `munmap` 再注销）
 struct ExecutableArena {
     chunks: Vec<(*mut u8, usize, u64)>,
+    /// 为短函数体保留的近距（±128 MiB）跳板岛页：`(base, len, cur_off, stealth_token)`
+    near_chunks: Vec<(*mut u8, usize, usize, u64)>,
     cur_base: *mut u8,
     cur_len: usize,
     cur_off: usize,
@@ -213,10 +270,232 @@ impl ExecutableArena {
     fn new() -> Self {
         Self {
             chunks: Vec::new(),
+            near_chunks: Vec::new(),
             cur_base: ptr::null_mut(),
             cur_len: 0,
             cur_off: 0,
         }
+    }
+
+    /// 在 `anchor_pc` 的 ±128 MiB 范围内分配并写入跳板字节（供短函数体使用 4B `B imm26` 补丁，
+    /// 彻底避免 16B 补丁越界覆写相邻函数！）
+    fn emit_near(&mut self, anchor_pc: u64, bytes: &[u8]) -> Result<u64, String> {
+        // 1. 优先复用已有近距跳板岛页（同一 `.so` 的多个短函数共享同一 4KB/16KB 页）
+        for chunk in &mut self.near_chunks {
+            let aligned = (chunk.2 + 15) & !15;
+            if aligned + bytes.len() <= chunk.1 {
+                let candidate = (chunk.0 as usize as u64).wrapping_add(aligned as u64);
+                if encode_near_b(anchor_pc, candidate).is_some() {
+                    // SAFETY: aligned + bytes.len() <= chunk.1 且当前线程独占写入
+                    unsafe {
+                        let dst = chunk.0.add(aligned);
+                        macos_jit_write_protect(false);
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                        macos_jit_write_protect(true);
+                        flush_icache(dst, bytes.len());
+                    }
+                    chunk.2 = aligned + bytes.len();
+                    return Ok(candidate);
+                }
+            }
+        }
+
+        // 2. 在 anchor_pc ±127 MiB 内定位空闲 VA 间隙并映射一页 RWX 跳板岛
+        let page = os_page_size().max(4096);
+        let len = bytes.len().max(page).div_ceil(page) * page;
+        let page_u64 = page as u64;
+        let len_u64 = len as u64;
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            use crate::mem_map::{parse_proc_maps_line, read_proc_self_maps_raw};
+            // Linux 4.17+ / Android 10+ 原生支持 MAP_FIXED_NOREPLACE (0x100000)：绝不覆写任何已有 VMA
+            const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
+
+            let lo = anchor_pc.saturating_sub(0x07F0_0000).max(0x10_0000);
+            let hi = anchor_pc.saturating_add(0x07F0_0000);
+            let mut candidates: Vec<u64> = Vec::with_capacity(64);
+            let push_gap_candidates = |gap_start: u64, gap_end: u64, out: &mut Vec<u64>| {
+                if gap_end.saturating_sub(gap_start) < len_u64 {
+                    return;
+                }
+                let max_start = (gap_end - len_u64) & !(page_u64 - 1);
+                if max_start < gap_start {
+                    return;
+                }
+                // 在每个空隙内按步进取多个候选页（避开 MAP_GROWSDOWN 栈警戒空隙或并发 EEXIST 竞争）
+                let steps: [u64; 5] = [0, page_u64, page_u64.saturating_mul(4), 1024 * 1024, 4 * 1024 * 1024];
+                for step in steps {
+                    let pick = if anchor_pc >= gap_end {
+                        max_start.saturating_sub(step)
+                    } else if anchor_pc <= gap_start {
+                        gap_start.saturating_add(step)
+                    } else {
+                        let mid = (anchor_pc & !(page_u64 - 1)).saturating_add(step);
+                        mid.clamp(gap_start, max_start)
+                    };
+                    if pick >= gap_start
+                        && pick <= max_start
+                        && encode_near_b(anchor_pc, pick).is_some()
+                        && !out.contains(&pick)
+                    {
+                        out.push(pick);
+                    }
+                }
+            };
+
+            if let Ok(maps) = read_proc_self_maps_raw() {
+                let mut cursor = lo.saturating_add(page_u64 - 1) & !(page_u64 - 1);
+                for line in maps.lines() {
+                    let Some(entry) = parse_proc_maps_line(line) else {
+                        continue;
+                    };
+                    if entry.end <= cursor {
+                        continue;
+                    }
+                    if entry.start >= hi {
+                        break;
+                    }
+                    if entry.start > cursor {
+                        push_gap_candidates(cursor, entry.start.min(hi), &mut candidates);
+                    }
+                    cursor = (entry.end.saturating_add(page_u64 - 1) & !(page_u64 - 1)).max(cursor);
+                    if cursor >= hi {
+                        break;
+                    }
+                }
+                if cursor < hi {
+                    push_gap_candidates(cursor, hi, &mut candidates);
+                }
+            }
+
+            candidates.sort_unstable_by_key(|&addr| addr.abs_diff(anchor_pc));
+            for hint in candidates {
+                // SAFETY: MAP_FIXED_NOREPLACE 在目标区间被并发占用时返回 EEXIST，绝不覆写已有映射
+                let mut mapped = unsafe {
+                    libc::mmap(
+                        hint as *mut c_void,
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                        libc::MAP_PRIVATE | libc::MAP_ANON | MAP_FIXED_NOREPLACE,
+                        -1,
+                        0,
+                    )
+                };
+                if mapped == libc::MAP_FAILED
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+                {
+                    // 兼容极老内核（< 4.17）：退回非 MAP_FIXED hint
+                    mapped = unsafe {
+                        libc::mmap(
+                            hint as *mut c_void,
+                            len,
+                            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                            libc::MAP_PRIVATE | libc::MAP_ANON,
+                            -1,
+                            0,
+                        )
+                    };
+                }
+                if mapped == libc::MAP_FAILED || mapped.is_null() {
+                    continue;
+                }
+                let mapped_va = mapped as usize as u64;
+                if encode_near_b(anchor_pc, mapped_va).is_some() {
+                    let stealth_token = register_stealth_hidden_range(
+                        mapped_va,
+                        mapped_va.saturating_add(len_u64),
+                    );
+                    let base_ptr = mapped as *mut u8;
+                    // SAFETY: mapped 有效且 len >= bytes.len()
+                    unsafe {
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), base_ptr, bytes.len());
+                        flush_icache(base_ptr, bytes.len());
+                    }
+                    self.near_chunks
+                        .push((base_ptr, len, bytes.len(), stealth_token));
+                    return Ok(mapped_va);
+                }
+                // SAFETY: mapped 来自上方刚成功的 mmap
+                unsafe {
+                    libc::munmap(mapped, len);
+                }
+            }
+        }
+
+        // 若为非 Linux/Android（如 macOS），或 Linux/Android 上 `/proc/self/maps` 临时读取失败（如 EMFILE），
+        // 统一退回非 MAP_FIXED advisory hint 探测（绝不覆写已有映射）
+        {
+            #[cfg(target_os = "macos")]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
+            #[cfg(not(target_os = "macos"))]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+
+            let base_aligned = anchor_pc & !(page_u64 - 1);
+            let mut offsets: Vec<i64> = Vec::with_capacity(280);
+            for k in 1..=16i64 {
+                let d = k * 64 * 1024;
+                offsets.push(d);
+                offsets.push(-d);
+            }
+            for mb in 2..=120i64 {
+                let d = mb * 1024 * 1024;
+                offsets.push(d);
+                offsets.push(-d);
+            }
+
+            for delta in offsets {
+                let hint_i128 = (base_aligned as i128) + (delta as i128);
+                if hint_i128 < 0x10_0000 || hint_i128 > (u64::MAX as i128) {
+                    continue;
+                }
+                let hint = (hint_i128 as u64) & !(page_u64 - 1);
+                #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                if query_host_region_uncached(hint).is_some() {
+                    continue;
+                }
+                // SAFETY: 非 MAP_FIXED advisory hint，绝不覆盖任何已有映射
+                let mapped = unsafe {
+                    libc::mmap(
+                        hint as *mut c_void,
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                        flags,
+                        -1,
+                        0,
+                    )
+                };
+                if mapped == libc::MAP_FAILED || mapped.is_null() {
+                    continue;
+                }
+                let mapped_va = mapped as usize as u64;
+                if encode_near_b(anchor_pc, mapped_va).is_some() {
+                    let stealth_token = register_stealth_hidden_range(
+                        mapped_va,
+                        mapped_va.saturating_add(len_u64),
+                    );
+                    let base_ptr = mapped as *mut u8;
+                    // SAFETY: mapped 有效且 len >= bytes.len()
+                    unsafe {
+                        macos_jit_write_protect(false);
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), base_ptr, bytes.len());
+                        macos_jit_write_protect(true);
+                        flush_icache(base_ptr, bytes.len());
+                    }
+                    self.near_chunks
+                        .push((base_ptr, len, bytes.len(), stealth_token));
+                    return Ok(mapped_va);
+                }
+                // SAFETY: mapped 来自上方刚成功的 mmap
+                unsafe {
+                    libc::munmap(mapped, len);
+                }
+            }
+        }
+
+        Err(format!(
+            "在 0x{anchor_pc:016x} ±128 MiB 范围内未找到可用近距跳板空隙"
+        ))
     }
 
     fn alloc_chunk(&mut self, min_size: usize) -> Result<(), String> {
@@ -300,6 +579,13 @@ impl Drop for ExecutableArena {
     fn drop(&mut self) {
         for &(ptr, len, stealth_token) in &self.chunks {
             // SAFETY: 释放由 mmap 分配的匿名页
+            unsafe {
+                libc::munmap(ptr as *mut c_void, len);
+            }
+            unregister_stealth_hidden_range(stealth_token);
+        }
+        for &(ptr, len, _, stealth_token) in &self.near_chunks {
+            // SAFETY: 释放由 mmap 分配的近距跳板岛页
             unsafe {
                 libc::munmap(ptr as *mut c_void, len);
             }
@@ -396,19 +682,47 @@ impl InlineHookManager {
             return Err(format!("hook_id={hook_id} 已存在"));
         }
 
-        // 先校验入口 4 字节可读再读取首条指令（避免非法地址 SIGSEGV）
-        ensure_range_readable(canonical_pc, 4)?;
-        // SAFETY: 已确认 [canonical_pc, canonical_pc + 4) 可读
-        let word0 = unsafe { ptr::read_unaligned(canonical_pc as *const u32) };
+        // 单次 VMA 查询读取入口最多 5 条指令（避免逐词重复扫 `/proc/self/maps`）
+        let (probe_words, readable_words) = probe_readable_words(canonical_pc, 5)?;
+        let word0 = probe_words[0];
         let has_bti = is_bti_instruction(word0);
         let has_pac = is_pac_sp_instruction(word0);
-        // - 普通函数：patch_offset=0, patch_len=16, reloc_len=16
-        // - 显式 bti*：保留 +0 的 bti，在 +4 写 16B 跳转（patch_offset=4, patch_len=16, reloc_len=20）
-        // - 隐式 BTI `paciasp`/`pacibsp`：将 +0 写为 `bti jc` 并在 +4 写 16B 跳转（patch_offset=0, patch_len=20, reloc_len=20），
-        //   既满足 ARMv8.5-A PROT_BTI 着陆要求，又不提前签名 X30，由 fallback/Unicorn 完整执行原始 paciasp！
+        // - 普通长函数：patch_offset=0, patch_len=16, reloc_len=16
+        // - 显式 bti*：保留 +0 的 bti，在 +4 写跳转（长函数 patch_len=16 / 短函数 4B 近距 B）
+        // - 隐式 BTI `paciasp`/`pacibsp`：+0 写 `bti jc` 并在 +4 写跳转（长函数 patch_len=20 / 短函数 8B `bti jc + B`），
+        //   既满足 ARMv8.5-A PROT_BTI 着陆要求，又不提前签名 X30，由 fallback/模拟引擎完整执行原始 paciasp！
         let patch_offset: usize = if has_bti { 4 } else { 0 };
-        let patch_len: usize = if has_pac { 20 } else { 16 };
+        let full_patch_len: usize = if has_pac { 20 } else { 16 };
+        let full_reloc_len: usize = patch_offset + full_patch_len;
+
+        // 短函数体防误伤扫描：检测前 full_reloc_len 字节内是否存在无条件终结（RET/B/BR）或下一函数入口（BTI c/jc / PACIASP），
+        // 例如 libcas.so!_i / _z 仅为 12B `mov; mov; b target`，绝不可用 16B 补丁越界覆写相邻函数！
+        let scan_words = readable_words.min(full_reloc_len / 4);
+        let func_avail_len = detect_short_func_limit(&probe_words[..scan_words]);
+        let use_short_near = func_avail_len < full_reloc_len;
+        let patch_len: usize = if use_short_near {
+            if has_pac {
+                8
+            } else {
+                4
+            }
+        } else {
+            full_patch_len
+        };
         let reloc_len: usize = patch_offset + patch_len;
+        if func_avail_len < reloc_len {
+            return Err(format!(
+                "目标函数 0x{canonical_pc:016x} 可安全补丁体长仅 {func_avail_len}B，小于最小补丁 {reloc_len}B，拒绝覆写相邻函数"
+            ));
+        }
+        // 关键：对短函数（如 12B PLT/GOT `adrp x16; ldr x16, [x16, #off]; br x16`）仅在实时 `.text` 打 4B/8B 补丁，
+        // 但回退跳板完整重定位整个 `func_avail_len`（≤20B）短函数体，避免远距尾跳 `ldr x16, #8; ret x16` 破坏 live X16！
+        let fallback_reloc_len: usize = if use_short_near {
+            func_avail_len.clamp(reloc_len, 20)
+        } else {
+            reloc_len
+        };
+        let fallback_tail_target = canonical_pc + fallback_reloc_len as u64;
 
         // 检查是否与任何已安装 Hook 存在地址区间重叠
         let new_start = canonical_pc;
@@ -458,11 +772,15 @@ impl InlineHookManager {
             shadow_pages.push((page, Arc::new(snapshot)));
         }
 
-        // 拷贝原始指令（用于回退重定位与卸载恢复）
+        // 拷贝原始指令（用于回退重定位与卸载恢复；fallback_reloc_len 字节已由 probe_readable_words 校验可读）
         let mut orig_all = [0u8; 20];
-        // SAFETY: [canonical_pc, canonical_pc + reloc_len) 位于已校验可读的 page0..page_last 内
+        // SAFETY: [canonical_pc, canonical_pc + fallback_reloc_len) 均位于已校验可读区间内
         unsafe {
-            ptr::copy_nonoverlapping(canonical_pc as *const u8, orig_all.as_mut_ptr(), reloc_len);
+            ptr::copy_nonoverlapping(
+                canonical_pc as *const u8,
+                orig_all.as_mut_ptr(),
+                fallback_reloc_len,
+            );
         }
         let mut orig_patch_bytes = [0u8; 20];
         orig_patch_bytes[..patch_len]
@@ -474,12 +792,15 @@ impl InlineHookManager {
         let mut fallback_code = Vec::with_capacity(128);
         fallback_code.extend_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
         let reloc_base = fallback_addr + 4;
-        let (relocated, reloc_spans) =
-            relocate_instructions_with_spans(&orig_all[..reloc_len], canonical_pc, reloc_base)
-                .map_err(|e| format!("good64 重定位目标指令失败 (0x{canonical_pc:016x}): {e}"))?;
+        let (relocated, reloc_spans) = relocate_instructions_with_spans(
+            &orig_all[..fallback_reloc_len],
+            canonical_pc,
+            reloc_base,
+        )
+        .map_err(|e| format!("good64 重定位目标指令失败 (0x{canonical_pc:016x}): {e}"))?;
         fallback_code.extend_from_slice(&relocated);
         let tail_pc = fallback_addr + fallback_code.len() as u64;
-        fallback_code.extend_from_slice(&encode_bti_safe_abs_jump(tail_pc, new_end));
+        fallback_code.extend_from_slice(&encode_bti_safe_abs_jump(tail_pc, fallback_tail_target));
         if fallback_code.len() > 256 {
             return Err(format!(
                 "回退跳板超出 256B 预留空间: {}B",
@@ -488,21 +809,37 @@ impl InlineHookManager {
         }
         self.arena.write_reserved(fallback_ptr, &fallback_code);
 
-        // 构造 32B Per-hook Stub
+        // 构造 32B Per-hook Stub；短函数体通过近距跳板岛（±128 MiB）写入仅 4B `B imm26` 补丁，零越界覆写！
         let common = common_trampoline_addr();
         if common == 0 {
             return Err("当前架构不支持 ARM64 通用 Hook 跳板".to_string());
         }
         let stub_bytes = encode_hook_stub(hook_id, common);
-        let stub_addr = self.arena.emit(&stub_bytes)?;
-        let jmp16 = encode_abs_jump(stub_addr);
         let mut jmp_patch_bytes = [0u8; 20];
-        if has_pac {
-            jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
-            jmp_patch_bytes[4..20].copy_from_slice(&jmp16);
+        let stub_addr = if use_short_near {
+            let jmp_pc = canonical_pc + if has_bti || has_pac { 4 } else { 0 };
+            let near_stub = self.arena.emit_near(jmp_pc, &stub_bytes)?;
+            let near_b = encode_near_b(jmp_pc, near_stub).ok_or_else(|| {
+                format!("短函数近距跳板超出 ±128 MiB 范围: jmp=0x{jmp_pc:016x} stub=0x{near_stub:016x}")
+            })?;
+            if has_pac {
+                jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
+                jmp_patch_bytes[4..8].copy_from_slice(&near_b);
+            } else {
+                jmp_patch_bytes[0..4].copy_from_slice(&near_b);
+            }
+            near_stub
         } else {
-            jmp_patch_bytes[0..16].copy_from_slice(&jmp16);
-        }
+            let far_stub = self.arena.emit(&stub_bytes)?;
+            let jmp16 = encode_abs_jump(far_stub);
+            if has_pac {
+                jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
+                jmp_patch_bytes[4..20].copy_from_slice(&jmp16);
+            } else {
+                jmp_patch_bytes[0..16].copy_from_slice(&jmp16);
+            }
+            far_stub
+        };
 
         let record = InstalledHook {
             target_pc: canonical_pc,
@@ -561,16 +898,41 @@ impl InlineHookManager {
             return Err(format!("hook_id={hook_id} 已存在"));
         }
 
-        ensure_range_readable(canonical_pc, 4)?;
-        // SAFETY: 已确认可读
-        let word0 = unsafe { ptr::read_unaligned(canonical_pc as *const u32) };
+        let (probe_words, readable_words) = probe_readable_words(canonical_pc, 5)?;
+        let word0 = probe_words[0];
         let has_bti = is_bti_instruction(word0);
         let has_pac = is_pac_sp_instruction(word0);
         let patch_offset: usize = if has_bti { 4 } else { 0 };
-        let patch_len: usize = if has_pac { 20 } else { 16 };
+        let full_patch_len: usize = if has_pac { 20 } else { 16 };
+        let full_reloc_len: usize = patch_offset + full_patch_len;
+
+        // 与 prepare_install 共享短函数体检测（涵盖 ret/retaa/retab/b/br/braa/brab 及 bti c/jc/paciasp 边界）
+        let scan_words = readable_words.min(full_reloc_len / 4);
+        let func_avail_len = detect_short_func_limit(&probe_words[..scan_words]);
+        let use_short_near = func_avail_len < full_reloc_len;
+        let patch_len: usize = if use_short_near {
+            if has_pac {
+                8
+            } else {
+                4
+            }
+        } else {
+            full_patch_len
+        };
         let reloc_len: usize = patch_offset + patch_len;
+        if func_avail_len < reloc_len {
+            return Err(format!(
+                "目标函数 0x{canonical_pc:016x} 可安全补丁体长仅 {func_avail_len}B，小于最小补丁 {reloc_len}B，拒绝覆写相邻函数"
+            ));
+        }
+        let fallback_reloc_len: usize = if use_short_near {
+            func_avail_len.clamp(reloc_len, 20)
+        } else {
+            reloc_len
+        };
         let new_start = canonical_pc;
         let new_end = canonical_pc + reloc_len as u64;
+        let fallback_tail_target = canonical_pc + fallback_reloc_len as u64;
 
         for (&other_id, other) in &self.hooks {
             let (os, oe) = other.range();
@@ -580,26 +942,15 @@ impl InlineHookManager {
                 ));
             }
         }
-        ensure_range_readable(canonical_pc, reloc_len)?;
 
         let mut orig_all = [0u8; 20];
-        // SAFETY: 已校验整段可读
+        // SAFETY: probe_readable_words 已校验 [canonical_pc, canonical_pc + fallback_reloc_len) 整段可读
         unsafe {
-            ptr::copy_nonoverlapping(canonical_pc as *const u8, orig_all.as_mut_ptr(), reloc_len);
-        }
-        // 短函数体防误伤检查：若前 reloc_len - 4 字节内已出现无条件终结指令（RET / B / BR），
-        // 说明函数体短于补丁长度（如 8-12B 的 libdl.so Stub），严禁覆写相邻函数！
-        for idx in 0..(reloc_len / 4).saturating_sub(1) {
-            let w = u32::from_le_bytes(orig_all[idx * 4..idx * 4 + 4].try_into().unwrap());
-            let is_uncond_term = w == 0xD65F_03C0 // ret
-                || (w & 0xFC00_0000) == 0x1400_0000 // b imm26
-                || (w & 0xFFFF_FC1F) == 0xD61F_0000; // br xn
-            if is_uncond_term {
-                return Err(format!(
-                    "目标函数 0x{canonical_pc:016x} 在 +{}B 处即结束，短于 {reloc_len}B 补丁，拒绝覆写相邻函数",
-                    idx * 4
-                ));
-            }
+            ptr::copy_nonoverlapping(
+                canonical_pc as *const u8,
+                orig_all.as_mut_ptr(),
+                fallback_reloc_len,
+            );
         }
 
         let mut orig_patch_bytes = [0u8; 20];
@@ -610,11 +961,15 @@ impl InlineHookManager {
         let fallback_addr = fallback_ptr as usize as u64;
         let mut fallback_code = Vec::with_capacity(128);
         fallback_code.extend_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
-        let relocated = relocate_instructions(&orig_all[..reloc_len], canonical_pc, fallback_addr + 4)
-            .map_err(|e| format!("good64 重定位 native detour 指令失败: {e}"))?;
+        let relocated = relocate_instructions(
+            &orig_all[..fallback_reloc_len],
+            canonical_pc,
+            fallback_addr + 4,
+        )
+        .map_err(|e| format!("good64 重定位 native detour 指令失败: {e}"))?;
         fallback_code.extend_from_slice(&relocated);
         let tail_pc = fallback_addr + fallback_code.len() as u64;
-        fallback_code.extend_from_slice(&encode_bti_safe_abs_jump(tail_pc, new_end));
+        fallback_code.extend_from_slice(&encode_bti_safe_abs_jump(tail_pc, fallback_tail_target));
         if fallback_code.len() > 256 {
             return Err("native detour 原函数跳板超出 256B 预留空间".to_string());
         }
@@ -623,15 +978,31 @@ impl InlineHookManager {
         let mut repl_stub = Vec::with_capacity(20);
         repl_stub.extend_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc
         repl_stub.extend_from_slice(&encode_abs_jump(canonical_repl));
-        let stub_addr = self.arena.emit(&repl_stub)?;
-        let jmp16 = encode_abs_jump(stub_addr);
         let mut jmp_patch_bytes = [0u8; 20];
-        if has_pac {
-            jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes());
-            jmp_patch_bytes[4..20].copy_from_slice(&jmp16);
+        let stub_addr = if use_short_near {
+            let jmp_pc = canonical_pc + if has_bti || has_pac { 4 } else { 0 };
+            let near_stub = self.arena.emit_near(jmp_pc, &repl_stub)?;
+            let near_b = encode_near_b(jmp_pc, near_stub).ok_or_else(|| {
+                format!("native detour 短函数近距跳板超出 ±128 MiB 范围: jmp=0x{jmp_pc:016x} stub=0x{near_stub:016x}")
+            })?;
+            if has_pac {
+                jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes());
+                jmp_patch_bytes[4..8].copy_from_slice(&near_b);
+            } else {
+                jmp_patch_bytes[0..4].copy_from_slice(&near_b);
+            }
+            near_stub
         } else {
-            jmp_patch_bytes[0..16].copy_from_slice(&jmp16);
-        }
+            let far_stub = self.arena.emit(&repl_stub)?;
+            let jmp16 = encode_abs_jump(far_stub);
+            if has_pac {
+                jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes());
+                jmp_patch_bytes[4..20].copy_from_slice(&jmp16);
+            } else {
+                jmp_patch_bytes[0..16].copy_from_slice(&jmp16);
+            }
+            far_stub
+        };
 
         let record = InstalledHook {
             target_pc: canonical_pc,
@@ -736,6 +1107,38 @@ impl InlineHookManager {
     }
 }
 
+/// 单次 VMA 探测并读取目标入口最多 `max_words`（≤5）条 4B 指令，减少重复扫描 `/proc/self/maps`；
+/// 入口首条指令不可读时返回 `Err`，后续指令遇 VMA 边界则安全截断返回已读条数。
+fn probe_readable_words(canonical_pc: u64, max_words: usize) -> Result<([u32; 5], usize), String> {
+    let want = max_words.min(5);
+    let mut words = [0u32; 5];
+    let mut reg = query_host_region_uncached(canonical_pc)
+        .ok_or_else(|| format!("地址 0x{canonical_pc:016x} 未映射到宿主进程"))?;
+    if !reg.readable {
+        return Err(format!("地址 0x{canonical_pc:016x} 所在页不可读"));
+    }
+    let mut count = 0usize;
+    for (i, slot) in words.iter_mut().take(want).enumerate() {
+        let va = canonical_pc.saturating_add((i * 4) as u64);
+        let end = va.saturating_add(4);
+        if end > reg.end {
+            match query_host_region_uncached(va) {
+                Some(next) if next.readable && end <= next.end => reg = next,
+                _ => {
+                    if i == 0 {
+                        return Err(format!("地址 0x{va:016x} 跨出可读映射边界"));
+                    }
+                    break;
+                }
+            }
+        }
+        // SAFETY: 已校验 [va, va + 4) 位于宿主可读映射内
+        *slot = unsafe { ptr::read_unaligned(va as *const u32) };
+        count = i + 1;
+    }
+    Ok((words, count))
+}
+
 /// 校验 `[start, start + len)` 整段地址在宿主实时映射中均存在且可读
 fn ensure_range_readable(start: u64, len: usize) -> Result<(), String> {
     if len == 0 {
@@ -759,19 +1162,34 @@ fn ensure_range_readable(start: u64, len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// 安全写入目标代码页（按真实 OS 页大小 `mprotect`，保留原始可写属性并在失败时回滚）
+/// 安全写入目标代码页（按真实 OS 页大小 `mprotect`，保留原始可写属性并在失败时回滚；
+/// 对 4 字节对齐单指令补丁使用 `AtomicU32::store(Release)` 显式保证 ARM64 单拷贝原子性）
+fn write_patch_bytes_unchecked(patch_va: u64, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    if bytes.len() == 4 && (patch_va & 3) == 0 {
+        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        // SAFETY: patch_va 已 4 字节对齐且当前页已具可写权限
+        unsafe {
+            (&*(patch_va as *const AtomicU32)).store(word, Ordering::Release);
+        }
+    } else {
+        // SAFETY: 调用方已确保目标区间已具可写权限
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), patch_va as *mut u8, bytes.len());
+        }
+    }
+}
+
 fn patch_code_bytes(patch_va: u64, bytes: &[u8], target_is_jit: bool) -> Result<(), String> {
     if bytes.is_empty() {
         return Ok(());
     }
     if target_is_jit {
         // SAFETY: macOS MAP_JIT 页通过线程级写保护切换写入，无需 mprotect
-        unsafe {
-            macos_jit_write_protect(false);
-            ptr::copy_nonoverlapping(bytes.as_ptr(), patch_va as *mut u8, bytes.len());
-            macos_jit_write_protect(true);
-            flush_icache(patch_va as *const u8, bytes.len());
-        }
+        macos_jit_write_protect(false);
+        write_patch_bytes_unchecked(patch_va, bytes);
+        macos_jit_write_protect(true);
+        flush_icache(patch_va as *const u8, bytes.len());
         return Ok(());
     }
 
@@ -810,14 +1228,14 @@ fn patch_code_bytes(patch_va: u64, bytes: &[u8], target_is_jit: bool) -> Result<
                 std::io::Error::last_os_error()
             ));
         }
-        ptr::copy_nonoverlapping(bytes.as_ptr(), patch_va as *mut u8, bytes.len());
+        write_patch_bytes_unchecked(patch_va, bytes);
         flush_icache(patch_va as *const u8, bytes.len());
         if restore_prot != (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC)
             && libc::mprotect(start_page as *mut c_void, protect_len, restore_prot) != 0
         {
             let err = std::io::Error::last_os_error();
             // 回滚旧字节，避免留下未记录的半成品补丁
-            ptr::copy_nonoverlapping(prev.as_ptr(), patch_va as *mut u8, prev.len());
+            write_patch_bytes_unchecked(patch_va, &prev);
             flush_icache(patch_va as *const u8, prev.len());
             return Err(format!(
                 "mprotect 恢复 0x{start_page:016x} 失败（已回滚）: {err}"
@@ -872,5 +1290,205 @@ mod tests {
             u64::from_le_bytes(far[8..16].try_into().unwrap()),
             0x7000_0000_1234
         );
+    }
+
+    #[test]
+    fn test_short_func_limit_and_near_b() {
+        // 12B 尾调用跳板（如 libcas.so!_i: mov x17, x17; mov x16, x16; b impl; [下个函数]）
+        assert_eq!(
+            detect_short_func_limit(&[0xAA11_03F1, 0xAA10_03F0, 0x17FE_714D, 0xAA11_03F1]),
+            12
+        );
+        // 4B 单条 ret 函数
+        assert_eq!(
+            detect_short_func_limit(&[0xD65F_03C0, 0xD101_03FF, 0xA901_7BFD, 0x9100_43FD]),
+            4
+        );
+        // 下一个函数以 paciasp / bti 开头时在边界前截断
+        assert_eq!(
+            detect_short_func_limit(&[0xAA11_03F1, 0xAA10_03F0, 0xD503_233F, 0xD101_03FF]),
+            8
+        );
+        // 普通长函数（>=16B）返回全部 16B
+        assert_eq!(
+            detect_short_func_limit(&[0xAA11_03F1, 0xAA10_03F0, 0xD101_03FF, 0xA901_7BFD]),
+            16
+        );
+        // ARMv8.5-A 标准双指令序言 `bti c; paciasp` 与 `bti jc; pacibsp` 绝不可被误判截断为 4B
+        assert_eq!(
+            detect_short_func_limit(&[
+                0xD503_245F, // bti c
+                0xD503_233F, // paciasp
+                0xD101_03FF, // sub sp, sp, #0x40
+                0xA901_7BFD, // stp x29, x30, [sp, #0x10]
+                0x9100_43FD, // add x29, sp, #0x10
+            ]),
+            20
+        );
+        assert_eq!(
+            detect_short_func_limit(&[
+                0xD503_24DF, // bti jc
+                0xD503_237F, // pacibsp
+                0xD65F_0FFF, // retab (12B 短 PAC 函数)
+                0xD503_245F, // 下个函数 bti c
+            ]),
+            12
+        );
+        // 函数内跳转表着陆点 `bti j` 与裸 `bti` 不截断扫描，而 `bti c` / `bti jc` 标记新函数入口
+        assert_eq!(
+            detect_short_func_limit(&[0xAA11_03F1, 0xD503_249F, 0xD503_241F, 0xD101_03FF]),
+            16
+        );
+        assert_eq!(
+            detect_short_func_limit(&[0xAA11_03F1, 0xAA10_03F0, 0xD503_245F, 0xD101_03FF]),
+            8
+        );
+        // encode_near_b 范围边界
+        assert!(encode_near_b(0x4000_0000, 0x47FF_FFFC).is_some());
+        assert!(encode_near_b(0x4800_0000, 0x4000_0000).is_some());
+        assert!(encode_near_b(0x4000_0000, 0x4800_0000).is_none());
+        assert!(encode_near_b(0x4000_0000, 0x4000_0002).is_none());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_short_plt_thunk_preserves_live_x16_in_fallback() {
+        let page = os_page_size().max(4096);
+        #[cfg(target_os = "macos")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+
+        let buf = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                page,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                flags,
+                -1,
+                0,
+            )
+        };
+        assert!(buf != libc::MAP_FAILED);
+        let base = buf as usize as u64;
+
+        // 模拟 12B PLT/GOT 跳板：+0 计算 X16 = base+32（adr x16, #32），+4 add x16, x16, #0，+8 br x16
+        // 若回退跳板只重定位 4B 后再走远距 `ldr x16, #8; ret x16` 尾跳，X16 会被踩毁并崩溃！
+        // 紧邻 +12 放置相邻函数 func_b 返回 0x42；+32 放置目标 impl 返回 0x99。
+        let code_words: [u32; 10] = [
+            0x1000_0110, // +0:  adr x16, #32 (-> base + 32)
+            0x9100_0210, // +4:  add x16, x16, #0
+            0xD61F_0200, // +8:  br x16
+            0xD280_0840, // +12: mov x0, #0x42 (相邻 func_b)
+            0xD65F_03C0, // +16: ret
+            0xD503_201F, // +20: nop
+            0xD503_201F, // +24: nop
+            0xD503_201F, // +28: nop
+            0xD280_1320, // +32: mov x0, #0x99 (PLT 目标 impl)
+            0xD65F_03C0, // +36: ret
+        ];
+        unsafe {
+            macos_jit_write_protect(false);
+            for (i, w) in code_words.iter().enumerate() {
+                ptr::write((buf as *mut u32).add(i), *w);
+            }
+            macos_jit_write_protect(true);
+            flush_icache(buf as *const u8, code_words.len() * 4);
+        }
+
+        let mut mgr = InlineHookManager::new();
+        let prep = mgr
+            .install(2, base, cfg!(target_os = "macos"))
+            .expect("12B PLT 跳板应以 4B 近距补丁成功 Hook");
+        assert_eq!(prep.record.patch_len, 4);
+        // 紧邻的 func_b (+12) 必须完好无损
+        let func_b: extern "C" fn() -> u64 = unsafe { std::mem::transmute((base + 12) as usize) };
+        assert_eq!(func_b(), 0x42);
+        // fallback 完整重定位整个 12B PLT 跳板，绝不踩毁 X16，正确跳至 +32 返回 0x99
+        let fb_plt: extern "C" fn() -> u64 =
+            unsafe { std::mem::transmute(prep.fallback_addr as usize) };
+        assert_eq!(fb_plt(), 0x99);
+
+        mgr.uninstall(2).unwrap();
+        unsafe {
+            libc::munmap(buf, page);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_short_func_hook_never_clobbers_adjacent_function() {
+        let page = os_page_size().max(4096);
+        #[cfg(target_os = "macos")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+
+        let buf = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                page,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                flags,
+                -1,
+                0,
+            )
+        };
+        assert!(buf != libc::MAP_FAILED);
+        let base = buf as usize as u64;
+
+        // func_a (+0..+12): mov x17, x17; mov x16, x16; b +24 (跳到 +32 返回 0x1111)
+        // func_b (+12..+24): mov x0, #0x42; mov x17, x17; ret  (紧邻 func_a +12！)
+        // impl_a (+32..+40): mov x0, #0x77; ret
+        let code_words: [u32; 10] = [
+            0xAA11_03F1, // +0:  mov x17, x17
+            0xAA10_03F0, // +4:  mov x16, x16
+            0x1400_0006, // +8:  b +24 (-> +32)
+            0xD280_0840, // +12: mov x0, #0x42 (func_b 入口，绝不可被覆写！)
+            0xAA11_03F1, // +16: mov x17, x17
+            0xD65F_03C0, // +20: ret
+            0xD503_201F, // +24: nop
+            0xD503_201F, // +28: nop
+            0xD280_0EE0, // +32: mov x0, #0x77
+            0xD65F_03C0, // +36: ret
+        ];
+        unsafe {
+            macos_jit_write_protect(false);
+            for (i, w) in code_words.iter().enumerate() {
+                ptr::write((buf as *mut u32).add(i), *w);
+            }
+            macos_jit_write_protect(true);
+            flush_icache(buf as *const u8, code_words.len() * 4);
+        }
+
+        let mut mgr = InlineHookManager::new();
+        let prep = mgr
+            .install(1, base, cfg!(target_os = "macos"))
+            .expect("12B 短函数应使用 4B 近距 B 跳板成功安装 Hook");
+        assert_eq!(prep.record.patch_len, 4, "12B 短函数应只打 4B 补丁");
+
+        // 验证 +4, +8 与相邻 func_b (+12) 100% 未被改动
+        let word_at_4 = unsafe { ptr::read((buf as *const u32).add(1)) };
+        let word_at_8 = unsafe { ptr::read((buf as *const u32).add(2)) };
+        let word_at_12 = unsafe { ptr::read((buf as *const u32).add(3)) };
+        assert_eq!(word_at_4, code_words[1]);
+        assert_eq!(word_at_8, code_words[2]);
+        assert_eq!(word_at_12, code_words[3]);
+
+        // 原生调用紧邻的 func_b (+12) 必须安全返回 0x42（绝不 SIGILL）
+        let func_b: extern "C" fn() -> u64 = unsafe { std::mem::transmute((base + 12) as usize) };
+        assert_eq!(func_b(), 0x42);
+
+        // 通过 fallback_addr 调用 func_a 必须安全返回 0x77
+        let fb_a: extern "C" fn() -> u64 =
+            unsafe { std::mem::transmute(prep.fallback_addr as usize) };
+        assert_eq!(fb_a(), 0x77);
+
+        mgr.uninstall(1).unwrap();
+        let word_at_0 = unsafe { ptr::read(buf as *const u32) };
+        assert_eq!(word_at_0, code_words[0]);
+        unsafe {
+            libc::munmap(buf, page);
+        }
     }
 }

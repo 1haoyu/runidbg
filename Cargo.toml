@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "runidbg-arm64-emu-tracer"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 authors = ["Ivory"]
 license = "MIT"
