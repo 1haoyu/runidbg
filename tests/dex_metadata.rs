@@ -321,6 +321,7 @@ fn js_dex_load_and_query() {
 /// - `cas/r0.a : [C` via `const/16 + new-array + fill-array-data + sput-object` (`'0'..'f'`)
 /// - `cas/r0.b : [B` via `const/4 + new-array + aput-byte + sput-object` (`[0x11, 0x22, 0x33]`)
 /// - `cas/r0.c : [C` via `const-string "XYZ" + invoke-virtual String.toCharArray()[C + move-result-object + sput-object`
+#[cfg(feature = "apk")]
 fn build_clinit_array_dex() -> Vec<u8> {
     // strings:
     // 0: "<clinit>"
