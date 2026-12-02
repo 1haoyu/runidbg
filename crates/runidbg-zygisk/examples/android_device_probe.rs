@@ -213,6 +213,7 @@ fn main() {
             lib: "/system/lib64/libz.so".to_string(),
             symbol: "crc32".to_string(),
             backend: None,
+            filter: Default::default(),
         }],
         trace_level: TraceLevel::Full,
         max_insns: 50_000,

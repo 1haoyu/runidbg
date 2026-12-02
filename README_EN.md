@@ -7,16 +7,16 @@
 `Rust + unidbg + ... = runidbg`
 
 <p>
-  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.2-FF6B2C?style=flat-square" alt="Release v0.5.2" /></a>
+  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.0-FF6B2C?style=flat-square" alt="Release v0.6.0" /></a>
   <img src="https://img.shields.io/badge/Rust-2021-E6522C?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/Target-Android%20ARM64-34D399?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
-  <img src="https://img.shields.io/badge/Tests-177%2F177%20passing-10B981?style=flat-square" alt="Tests 177/177" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
 </p>
 
 <p>
   <a href="./README.md">简体中文</a> &nbsp;·&nbsp;
   <strong>English</strong> &nbsp;·&nbsp;
+  <a href="./CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
   <a href="./docs/GUIDE.md">Full Guide (中文)</a> &nbsp;·&nbsp;
   <a href="./docs/SKILL.md">AI Agent Skill</a> &nbsp;·&nbsp;
   <a href="https://github.com/tiwe0/runidbg/releases">Downloads</a>
@@ -70,20 +70,24 @@ rpc.exports = {
 runidbg-cli run       sign.js                                      # Run script
 runidbg-cli serve     sign.js --workers auto --allow-reload        # Start multi-core RPC server
 runidbg-cli asm       "paciasp; ubfx x0, x1, #4, #8; ret"          # Built-in good64 ARM64 assembler
-runidbg-cli dump      trace.rtrace --opcode --limit 50                             # Auto module+offset & 32-bit machine code
-runidbg-cli strings   trace.rtrace --min-len 4 --utf16 --filter "http"             # Offline ASCII/UTF-8/UTF-16LE string scan
-runidbg-cli funcs     trace.rtrace --elf ./libtarget.so --top 30                   # Function / JNI / HLE / crypto discovery
-runidbg-cli taint     trace.idx --mode backward --addr 0x50006470 --from-seq 1000  # Offline taint / diff / vm
-runidbg-cli decompile trace.rtrace --addr 0x50006470 --len 16 --fold-rodata --smt2 # 16B multi-out / NEON / AES -> pseudo-C
-runidbg-cli pack      trace.idx --base 0x40000000 --out trace.rtrace               # Trim zero-pad & pack single-file .rtrace
-runidbg-cli mem       trace.rtrace --addr 0x50006170 --len 576 --at 1820000        # Reconstruct memory at any seq
-runidbg-cli ui        session.rtape --open                                         # Dark Web UI Time-Travel Cockpit
-runidbg-cli mcp       --cwd .                                                      # Launch MCP server (41 tools)
+runidbg-cli dump       trace.rtrace --seq-range 0..100 --opcode                     # Auto module+offset, 32-bit opcode & inline SVC #0 decode
+runidbg-cli regs       trace.rtrace --at 1024 --json                                # Reconstruct full X0..X30 / SP / PC snapshot at any seq
+runidbg-cli strings    trace.rtrace --min-len 4 --utf16 --filter "http" --json      # Offline ASCII/UTF-8/UTF-16LE string scan (2048B default)
+runidbg-cli funcs      trace.rtrace --elf ./libtarget.so --top 30                   # Function / JNI / HLE / crypto discovery
+runidbg-cli taint      trace.rtrace --mode backward --addr 0x50006470 --stop-at-pc +0x100628 --json
+runidbg-cli decompile  trace.rtrace --addr 0x50006470 --len 16 --fold-rodata --verify-trace ref.rtrace --smt2
+runidbg-cli vm         trace.rtrace --merge-by-bcmem --elf ./libtarget.so --json    # Merge distributed VMP, auto --layout & VM-Exit summary
+runidbg-cli batch-diff ./traces/ --pc libtarget.so+0x100628 --buf x0:x1 --input --json  # Multi-trace ASLR-safe protocol diff (CONST/MONO/ENUM/DYN)
+runidbg-cli triage     ./traces/ --json                                             # Batch .rtrace triage with crypto & absorbed-hook tags
+runidbg-cli pack       trace.idx --base 0x40000000 --out trace.rtrace               # Trim zero-pad & pack single-file .rtrace
+runidbg-cli mem        trace.rtrace --addr 0x50006170 --len 576 --at 1820000        # Reconstruct memory at any seq
+runidbg-cli ui         session.rtape --open                                         # Dark Web UI Time-Travel Cockpit
+runidbg-cli mcp        --cwd .                                                      # Launch MCP server (41 tools)
 ```
 
 ---
 
-## `runidbg-zygisk`: On-Device 1:1 Zero-Copy Hybrid Tracing (v0.5.2 · Unicorn + Optional QBDI)
+## `runidbg-zygisk`: On-Device 1:1 Zero-Copy Hybrid Tracing (v0.6.0 · Unicorn + Optional QBDI)
 
 When a target `.so` is guarded by deep Android environment checks (Binder, Keystore/TEE, device fingerprinting, or intricate JNI callbacks) that are costly to stub offline, `runidbg-zygisk` brings the `runidbg` engine directly inside the live Android app process: **only the target `.so` and its app-private `DT_NEEDED` dependencies (including Split APKs) execute inside Unicorn 2.1 over a 1:1 zero-copy view of real process memory, while `libc`/`libart`/`JNIEnv` calls and `SVC #0` syscalls transparently escape to the real Android runtime and kernel**.
 
@@ -108,7 +112,7 @@ flowchart LR
 
 ### 3-Step On-Device Quick Start
 
-1. **Flash the module**: Download `runidbg-zygisk-v0.5.2.zip` (1.3 MB, standard Unicorn) or `runidbg-zygisk-qbdi-v0.5.2.zip` (2.7 MB, Unicorn + QBDI dual-backend with global or per-hook `"backend": "unicorn" | "qbdi"` override) from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (or build from source with `./scripts/build-zygisk.sh [--with-qbdi]`), flash in Magisk / KernelSU / APatch, and reboot.
+1. **Flash the module**: Download `runidbg-zygisk-v0.6.0.zip` (1.3 MB, standard Unicorn) or `runidbg-zygisk-qbdi-v0.6.0.zip` (2.8 MB, Unicorn + QBDI dual-backend with per-hook `"backend"`, `"mode": "probe"`, and register/memory/string trigger filters) from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (or build from source with `./scripts/build-zygisk.sh [--with-qbdi]`), flash in Magisk / KernelSU / APatch, and reboot.
 2. **Edit `/data/adb/runidbg/config.json`** (root-only, fetched via Companion; leave `package_name` empty to keep the module dormant; set `start_paused: true` to wait for a manual `start` toggle):
    ```json
    {
@@ -133,18 +137,15 @@ flowchart LR
      "output_dir": "/data/local/tmp/runidbg"
    }
    ```
-3. **Toggle recording live (optional, zero restart) & pull `.rtrace` to analyze offline**:
+3. **Live hot-switching (global pause/resume & per-hook probe/trace) & one-command pull + triage**:
    ```bash
-   # Live recording switch (also works via /data/user/0/<pkg>/cache/runidbg/control; desktop JS has emu.trace.pause()/resume())
-   adb shell su -c "echo start > /data/adb/runidbg/control"   # start / resume recording
-   adb shell su -c "echo stop  > /data/adb/runidbg/control"   # pause recording (native passthrough, zero max_hits consumed)
-   adb shell su -c "echo reset > /data/adb/runidbg/control"   # reset max_hits counters and start recording
-
-   # Companion output dir (or pull from /data/user/0/<pkg>/cache/runidbg/ if exemptFd is unavailable)
-   adb pull /data/local/tmp/runidbg/ ./device_traces/
-   runidbg-cli funcs     ./device_traces/<trace>.rtrace --elf ./libtarget.so
-   runidbg-cli strings   ./device_traces/<trace>.rtrace --min-len 4
-   runidbg-cli decompile ./device_traces/<trace>.rtrace --reg X0 --fold-rodata --smt2
+   # Helper script auto-handles both Root Companion output_dir and APatch app-cache fallback
+   scripts/zygisk-trace.sh launch                           # Clean old traces and launch target app
+   scripts/zygisk-trace.sh probe '*'                        # Switch all hooks to hit-only probe mode (zero restart)
+   scripts/zygisk-trace.sh trace +0x120be0                  # Switch target hook back to full .rtrace recording
+   scripts/zygisk-trace.sh stop                             # Pause recording (native passthrough, zero max_hits consumed)
+   scripts/zygisk-trace.sh reset                            # Reset hit/dedup counters and start recording
+   scripts/zygisk-trace.sh triage                           # Binary-safe adb exec-out pull + runidbg-cli triage
    ```
 
 > Verified end-to-end on real **Android 15 (SDK 35, APatch + Zygisk Next 1.5.2)** hardware: Scudo TBI + Bionic IFUNC + live `SVC #0` probe bit-exact decompilation (`verify=PASS`), plus live injection into `com.android.settings` hooking `/system/lib64/libz.so!crc32` (`paciasp` prologue + hardware `crc32b`) and `inflateInit2_` across concurrent threads with zero crashes and seamless post-`max_hits` native fallback. See the [Full Guide §11](./docs/GUIDE.md#11-runidbg-zygisk-真机进程内混合-tracev051).

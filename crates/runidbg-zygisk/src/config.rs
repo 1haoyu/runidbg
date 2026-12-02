@@ -8,25 +8,289 @@ use runidbg_arm64_emu_tracer::tracer::TraceLevel;
 /// JSON 嵌套解析最大深度（防止恶意构造深层嵌套导致目标进程栈溢出）
 const MAX_JSON_DEPTH: usize = 64;
 
-/// 目标函数切入点规格（支持可选单 Hook `backend` 覆写，例如 `JNI_OnLoad` 走 `unicorn`、热点算法走 `qbdi`）
+/// ARM64 通用寄存器过滤槽位（支持 `w0..w30` 32-bit 与 `x0..x30` 64-bit）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegSpec {
+    pub index: u8,
+    pub is_32bit: bool,
+}
+
+impl RegSpec {
+    #[inline]
+    pub fn read_from(&self, x: &[u64; 31]) -> u64 {
+        let raw = x.get(self.index as usize).copied().unwrap_or(0);
+        if self.is_32bit {
+            raw & 0xFFFF_FFFF
+        } else {
+            raw
+        }
+    }
+}
+
+/// 寄存器过滤比较运算
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegCmpOp {
+    Eq,
+    Ne,
+}
+
+/// 单条寄存器过滤子句（如 `w2 != 0x01000003` 或 `(w2 & 0xff) == 0x10`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegFilterClause {
+    pub reg: RegSpec,
+    pub mask: Option<u64>,
+    pub op: RegCmpOp,
+    pub value: u64,
+}
+
+impl RegFilterClause {
+    #[inline]
+    pub fn matches(&self, x: &[u64; 31]) -> bool {
+        let mut lhs = self.reg.read_from(x);
+        if let Some(m) = self.mask {
+            lhs &= m;
+        }
+        match self.op {
+            RegCmpOp::Eq => lhs == self.value,
+            RegCmpOp::Ne => lhs != self.value,
+        }
+    }
+}
+
+/// 单条内存字节过滤子句（如 `[x1+0] != 0x30` 或 `[x0+0x10] == 0x01`，评估时通过容错读避免 SIGSEGV）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemByteClause {
+    pub reg: RegSpec,
+    pub offset: u64,
+    pub op: RegCmpOp,
+    pub value: u8,
+}
+
+impl MemByteClause {
+    #[inline]
+    pub fn matches_byte(&self, byte: u8) -> bool {
+        match self.op {
+            RegCmpOp::Eq => byte == self.value,
+            RegCmpOp::Ne => byte != self.value,
+        }
+    }
+}
+
+/// 单 Hook 轻量级入口过滤、探针模式与参数去重规则（在切入 Unicorn/QBDI 之前评估，不匹配直接原生回退）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookFilterSpec {
+    /// 全部寄存器子句逻辑与（`&&`）：任一不满足则原生直通
+    pub clauses: Vec<RegFilterClause>,
+    /// 按某寄存器值去重（如 `w2` = `cmd_id`）：每个不同取值仅录一次，收到 `reset` 指令后清空
+    pub unique_reg: Option<RegSpec>,
+    /// 可选单 Hook 覆盖 `max_hits`
+    pub max_hits: Option<usize>,
+    /// 轻量命中探针模式（`"mode": "probe"` / `"hit_only"`）：仅记录触发摘要（tid/LR/X0..X3/字符串预览）并直接原生回退，零模拟开销
+    pub probe_only: bool,
+    /// 入口 C 字符串子串触发过滤（如 `str_reg: "x0", str_contains: "/api/order"`）：仅当寄存器指向的内存包含指定子串时触发
+    pub str_contains: Option<(RegSpec, String)>,
+    /// 入口内存单字节条件过滤（如 `[x1+0] != 0x30`）：全部逻辑与，容错读取不可读地址视为不匹配
+    pub mem_clauses: Vec<MemByteClause>,
+}
+
+impl HookFilterSpec {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.clauses.is_empty()
+            && self.unique_reg.is_none()
+            && self.max_hits.is_none()
+            && !self.probe_only
+            && self.str_contains.is_none()
+            && self.mem_clauses.is_empty()
+    }
+
+    #[inline]
+    pub fn matches_clauses(&self, x: &[u64; 31]) -> bool {
+        self.clauses.iter().all(|c| c.matches(x))
+    }
+}
+
+/// 解析寄存器名（`x0..x30` / `w0..w30`，忽略大小写）
+pub fn parse_reg_spec(raw: &str) -> Result<RegSpec, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    let (is_32bit, num_str) = if let Some(rest) = s.strip_prefix('w') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('x') {
+        (false, rest)
+    } else {
+        return Err(format!("无效的寄存器名 `{raw}`（仅支持 w0..w30 / x0..x30）"));
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("无效的寄存器编号 `{raw}`"));
+    }
+    let idx = num_str
+        .parse::<u8>()
+        .map_err(|_| format!("无效的寄存器编号 `{raw}`"))?;
+    if idx > 30 {
+        return Err(format!("寄存器编号超出范围 `{raw}`（有效范围 0..=30）"));
+    }
+    Ok(RegSpec {
+        index: idx,
+        is_32bit,
+    })
+}
+
+/// 解析 64-bit 指针寄存器名（仅允许 `x0..x30`，拒绝会截断高 32 位的 `w0..w30`）
+fn parse_ptr_reg_spec(raw: &str, field_name: &str) -> Result<RegSpec, String> {
+    let reg = parse_reg_spec(raw)?;
+    if reg.is_32bit {
+        return Err(format!(
+            "`{field_name}` 必须使用 64 位指针寄存器 `x0..x30`（不能使用 32 位 `{raw}`）"
+        ));
+    }
+    Ok(reg)
+}
+
+/// 解析轻量级寄存器过滤表达式（支持 `&&` 连接多条 `reg == val` / `reg != val` / `(reg & mask) == val`）
+pub fn parse_filter_expr(expr: &str) -> Result<Vec<RegFilterClause>, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut clauses = Vec::new();
+    for part in trimmed.split("&&") {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(format!("过滤表达式存在空子句: `{expr}`"));
+        }
+        let (lhs_raw, op, rhs_raw) = if let Some((l, r)) = p.split_once("!=") {
+            (l.trim(), RegCmpOp::Ne, r.trim())
+        } else if let Some((l, r)) = p.split_once("==") {
+            (l.trim(), RegCmpOp::Eq, r.trim())
+        } else {
+            return Err(format!(
+                "无效的过滤子句 `{p}`（支持 `w2 != 0x01000003`、`x0 == 0`、`(w2 & 0xff) == 0x10`）"
+            ));
+        };
+        let lhs_unwrapped = lhs_raw
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(lhs_raw)
+            .trim();
+        let (reg, mask) = if let Some((r_str, m_str)) = lhs_unwrapped.split_once('&') {
+            (
+                parse_reg_spec(r_str)?,
+                Some(parse_u64_hex_or_dec(m_str.trim())?),
+            )
+        } else {
+            (parse_reg_spec(lhs_unwrapped)?, None)
+        };
+        let value = parse_u64_hex_or_dec(rhs_raw)?;
+        if reg.is_32bit && value > 0xFFFF_FFFF {
+            return Err(format!(
+                "32 位寄存器过滤值超出 u32 范围: `{rhs_raw}`（请改用 x{} 或缩减为 32 位值）",
+                reg.index
+            ));
+        }
+        clauses.push(RegFilterClause {
+            reg,
+            mask,
+            op,
+            value,
+        });
+    }
+    Ok(clauses)
+}
+
+/// 解析轻量级内存单字节过滤表达式（支持 `&&` 连接多条 `[x1+0] != 0x30` / `[x0+0x10] == 1` / `[x2] != 0`）
+pub fn parse_mem_filter_expr(expr: &str) -> Result<Vec<MemByteClause>, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut clauses = Vec::new();
+    for part in trimmed.split("&&") {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(format!("内存过滤表达式存在空子句: `{expr}`"));
+        }
+        let (lhs_raw, op, rhs_raw) = if let Some((l, r)) = p.split_once("!=") {
+            (l.trim(), RegCmpOp::Ne, r.trim())
+        } else if let Some((l, r)) = p.split_once("==") {
+            (l.trim(), RegCmpOp::Eq, r.trim())
+        } else {
+            return Err(format!(
+                "无效的内存过滤子句 `{p}`（支持 `[x1+0] != 0x30` 或 `[x0+0x10] == 1`）"
+            ));
+        };
+        let inner = lhs_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| format!("内存过滤左值需为 `[reg]` 或 `[reg+off]`，实际为 `{lhs_raw}`"))?
+            .trim();
+        let (reg, offset) = if let Some((r_str, o_str)) = inner.split_once('+') {
+            (
+                parse_ptr_reg_spec(r_str, "mem_filter")?,
+                parse_u64_hex_or_dec(o_str.trim())?,
+            )
+        } else {
+            (parse_ptr_reg_spec(inner, "mem_filter")?, 0)
+        };
+        let val = parse_u64_hex_or_dec(rhs_raw)?;
+        if val > 0xFF {
+            return Err(format!("内存过滤字节值超出 0..=255: `{rhs_raw}`"));
+        }
+        clauses.push(MemByteClause {
+            reg,
+            offset,
+            op,
+            value: val as u8,
+        });
+    }
+    Ok(clauses)
+}
+
+/// 解析轻量级字符串包含过滤表达式（如 `x0 contains /api/order` 或 `x1 ~= /v1/shop`）
+pub fn parse_str_filter_expr(expr: &str) -> Result<(RegSpec, String), String> {
+    let trimmed = expr.trim();
+    // 优先匹配 ` contains ` 再匹配 `~=`，避免 `x0 contains foo~=bar` 被 `~=` 提前错拆
+    let (reg_part, needle) = if let Some(idx) = trimmed.to_ascii_lowercase().find(" contains ") {
+        (trimmed[..idx].trim(), trimmed[idx + " contains ".len()..].trim())
+    } else if let Some((l, r)) = trimmed.split_once("~=") {
+        (l.trim(), r.trim())
+    } else {
+        return Err(format!(
+            "无效的字符串过滤表达式 `{expr}`（支持 `x0 contains /path` 或 `x0 ~= /path`）"
+        ));
+    };
+    let unquoted = needle
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| needle.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(needle);
+    if unquoted.is_empty() {
+        return Err(format!("字符串过滤子串不能为空: `{expr}`"));
+    }
+    Ok((parse_ptr_reg_spec(reg_part, "str_filter")?, unquoted.to_string()))
+}
+
+/// 目标函数切入点规格（支持可选单 Hook `backend` 覆写与轻量级寄存器条件过滤/去重）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookTargetSpec {
     /// 拦截目标 `.so` 的 `JNI_OnLoad`
     JniOnLoad {
         lib: String,
         backend: Option<TraceBackend>,
+        filter: HookFilterSpec,
     },
     /// 拦截目标 `.so` 的导出符号
     Symbol {
         lib: String,
         symbol: String,
         backend: Option<TraceBackend>,
+        filter: HookFilterSpec,
     },
     /// 拦截目标 `.so` 相对基址的固定偏移（如 `libmetasec_ov.so+0x120be0`）
     Offset {
         lib: String,
         offset: u64,
         backend: Option<TraceBackend>,
+        filter: HookFilterSpec,
     },
 }
 
@@ -37,6 +301,15 @@ impl HookTargetSpec {
             Self::JniOnLoad { backend, .. }
             | Self::Symbol { backend, .. }
             | Self::Offset { backend, .. } => *backend,
+        }
+    }
+
+    #[inline]
+    pub fn filter_spec(&self) -> &HookFilterSpec {
+        match self {
+            Self::JniOnLoad { filter, .. }
+            | Self::Symbol { filter, .. }
+            | Self::Offset { filter, .. } => filter,
         }
     }
 }
@@ -343,54 +616,68 @@ fn parse_backend_str(raw: &str) -> Result<TraceBackend, String> {
     }
 }
 
+fn parse_hook_shorthand(
+    s: &str,
+    backend: Option<TraceBackend>,
+    filter: HookFilterSpec,
+) -> Result<HookTargetSpec, String> {
+    // 优先按 `!` 拆分（避免 `libc++_shared.so!sym` 被 `+` 误拆）
+    if let Some((lib, sym)) = s.split_once('!') {
+        let lib = lib.trim();
+        let sym = sym.trim();
+        if lib.is_empty() || sym.is_empty() {
+            return Err(format!("hook 简写 `{s}` 的库名与符号名均不能为空"));
+        }
+        if sym == "JNI_OnLoad" {
+            return Ok(HookTargetSpec::JniOnLoad {
+                lib: lib.to_string(),
+                backend,
+                filter,
+            });
+        }
+        return Ok(HookTargetSpec::Symbol {
+            lib: lib.to_string(),
+            symbol: sym.to_string(),
+            backend,
+            filter,
+        });
+    }
+    // 再从右侧按 `+` 拆分（正确兼容 `libc++_shared.so+0x1234`）
+    if let Some((lib, off_str)) = s.rsplit_once('+') {
+        let lib = lib.trim();
+        let off_str = off_str.trim();
+        if lib.is_empty() || off_str.is_empty() {
+            return Err(format!("hook 简写 `{s}` 的库名与偏移量均不能为空"));
+        }
+        let off = parse_u64_hex_or_dec(off_str)?;
+        return Ok(HookTargetSpec::Offset {
+            lib: lib.to_string(),
+            offset: off,
+            backend,
+            filter,
+        });
+    }
+    Err(format!(
+        "无效的 hook 简写 `{s}`（支持 `lib.so!symbol` 或 `lib.so+0xoffset`）"
+    ))
+}
+
 fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
     match v {
-        MiniJson::String(s) => {
-            // 优先按 `!` 拆分（避免 `libc++_shared.so!sym` 被 `+` 误拆）
-            if let Some((lib, sym)) = s.split_once('!') {
-                let lib = lib.trim();
-                let sym = sym.trim();
-                if lib.is_empty() || sym.is_empty() {
-                    return Err(format!("hook 简写 `{s}` 的库名与符号名均不能为空"));
-                }
-                if sym == "JNI_OnLoad" {
-                    return Ok(HookTargetSpec::JniOnLoad {
-                        lib: lib.to_string(),
-                        backend: None,
-                    });
-                }
-                return Ok(HookTargetSpec::Symbol {
-                    lib: lib.to_string(),
-                    symbol: sym.to_string(),
-                    backend: None,
-                });
-            }
-            // 再从右侧按 `+` 拆分（正确兼容 `libc++_shared.so+0x1234`）
-            if let Some((lib, off_str)) = s.rsplit_once('+') {
-                let lib = lib.trim();
-                let off_str = off_str.trim();
-                if lib.is_empty() || off_str.is_empty() {
-                    return Err(format!("hook 简写 `{s}` 的库名与偏移量均不能为空"));
-                }
-                let off = parse_u64_hex_or_dec(off_str)?;
-                return Ok(HookTargetSpec::Offset {
-                    lib: lib.to_string(),
-                    offset: off,
-                    backend: None,
-                });
-            }
-            Err(format!(
-                "无效的 hook 简写 `{s}`（支持 `lib.so!symbol` 或 `lib.so+0xoffset`）"
-            ))
-        }
+        MiniJson::String(s) => parse_hook_shorthand(&s, None, HookFilterSpec::default()),
         MiniJson::Object(entries) => {
+            let mut target_shorthand: Option<String> = None;
             let mut lib = String::new();
             let mut symbol: Option<String> = None;
             let mut offset: Option<u64> = None;
             let mut jni_onload = false;
             let mut backend: Option<TraceBackend> = None;
+            let mut filter = HookFilterSpec::default();
+            let mut str_reg_opt: Option<RegSpec> = None;
+            let mut str_contains_opt: Option<String> = None;
             for (k, v) in entries {
                 match k.as_str() {
+                    "target" => target_shorthand = Some(v.as_str()?.trim().to_string()),
                     "lib" => lib = v.as_str()?.trim().to_string(),
                     "symbol" => symbol = Some(v.as_str()?.trim().to_string()),
                     "offset" => {
@@ -404,35 +691,108 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
                     "backend" | "trace_backend" => {
                         backend = Some(parse_backend_str(v.as_str()?.trim())?);
                     }
+                    "filter" => {
+                        filter.clauses = parse_filter_expr(v.as_str()?)?;
+                    }
+                    "unique_reg" | "dedup_reg" => {
+                        let s = v.as_str()?.trim();
+                        if !s.is_empty() {
+                            filter.unique_reg = Some(parse_reg_spec(s)?);
+                        }
+                    }
+                    "max_hits" => {
+                        filter.max_hits = Some(v.as_u64()? as usize);
+                    }
+                    "mode" => match v.as_str()?.trim().to_ascii_lowercase().as_str() {
+                        "probe" | "hit_only" | "hit-only" => filter.probe_only = true,
+                        "trace" | "full" | "record" => filter.probe_only = false,
+                        other => {
+                            return Err(format!(
+                                "无效的 hook.mode `{other}`（仅支持 `trace` 或 `probe`）"
+                            ))
+                        }
+                    },
+                    "probe" | "probe_only" => {
+                        filter.probe_only = v.as_bool()?;
+                    }
+                    "str_reg" => {
+                        let s = v.as_str()?.trim();
+                        if !s.is_empty() {
+                            str_reg_opt = Some(parse_ptr_reg_spec(s, "str_reg")?);
+                        }
+                    }
+                    "str_contains" => {
+                        let s = v.as_str()?;
+                        if !s.is_empty() {
+                            str_contains_opt = Some(s.to_string());
+                        }
+                    }
+                    "str_filter" => {
+                        let s = v.as_str()?.trim();
+                        if !s.is_empty() {
+                            filter.str_contains = Some(parse_str_filter_expr(s)?);
+                        }
+                    }
+                    "mem_filter" => {
+                        filter.mem_clauses = parse_mem_filter_expr(v.as_str()?)?;
+                    }
                     _ => {}
                 }
             }
+            if let Some(needle) = str_contains_opt {
+                if filter.str_contains.is_some() {
+                    return Err("hook 不能同时配置 `str_filter` 与 `str_reg`/`str_contains`".to_string());
+                }
+                let reg = str_reg_opt.ok_or_else(|| {
+                    "hook 指定 `str_contains` 时必须同时提供 `str_reg`（如 `\"str_reg\": \"x0\"`）"
+                        .to_string()
+                })?;
+                filter.str_contains = Some((reg, needle));
+            } else if str_reg_opt.is_some() {
+                return Err("hook 指定 `str_reg` 时必须同时提供非空 `str_contains`".to_string());
+            }
+            if let Some(sh) = target_shorthand {
+                if sh.is_empty() {
+                    return Err("hook.target 不能为空".to_string());
+                }
+                return parse_hook_shorthand(&sh, backend, filter);
+            }
             if lib.is_empty() {
-                return Err("hook 对象缺少非空 `lib` 字段".to_string());
+                return Err("hook 对象缺少非空 `lib` 或 `target` 字段".to_string());
             }
             if jni_onload {
-                Ok(HookTargetSpec::JniOnLoad { lib, backend })
+                Ok(HookTargetSpec::JniOnLoad {
+                    lib,
+                    backend,
+                    filter,
+                })
             } else if let Some(off) = offset {
                 Ok(HookTargetSpec::Offset {
                     lib,
                     offset: off,
                     backend,
+                    filter,
                 })
             } else if let Some(sym) = symbol {
                 if sym.is_empty() {
                     return Err("hook.symbol 不能为空".to_string());
                 }
                 if sym == "JNI_OnLoad" {
-                    Ok(HookTargetSpec::JniOnLoad { lib, backend })
+                    Ok(HookTargetSpec::JniOnLoad {
+                        lib,
+                        backend,
+                        filter,
+                    })
                 } else {
                     Ok(HookTargetSpec::Symbol {
                         lib,
                         symbol: sym,
                         backend,
+                        filter,
                     })
                 }
             } else {
-                Err("hook 对象必须提供 symbol、offset 或 jni_onload: true".to_string())
+                Err("hook 对象必须提供 target、symbol、offset 或 jni_onload: true".to_string())
             }
         }
         _ => Err("hook 数组元素必须为字符串或对象".to_string()),
@@ -440,7 +800,13 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
 }
 
 fn parse_u64_hex_or_dec(s: &str) -> Result<u64, String> {
+    if s.starts_with('+') || s.starts_with('-') {
+        return Err(format!("无效无符号整数 `{s}`（不支持符号前缀）"));
+    }
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if h.is_empty() || h.starts_with('+') {
+            return Err(format!("无效十六进制数 `{s}`"));
+        }
         u64::from_str_radix(h, 16).map_err(|e| format!("无效十六进制数 `{s}`: {e}"))
     } else {
         s.parse::<u64>()
@@ -792,6 +1158,7 @@ mod tests {
                 lib: "libc++_shared.so".to_string(),
                 symbol: "_Z4testv".to_string(),
                 backend: None,
+                filter: HookFilterSpec::default(),
             }
         );
         assert_eq!(
@@ -800,6 +1167,7 @@ mod tests {
                 lib: "libc++_shared.so".to_string(),
                 offset: 0x1234,
                 backend: None,
+                filter: HookFilterSpec::default(),
             }
         );
         assert_eq!(
@@ -807,6 +1175,7 @@ mod tests {
             HookTargetSpec::JniOnLoad {
                 lib: "libmetasec_ov.so".to_string(),
                 backend: None,
+                filter: HookFilterSpec::default(),
             }
         );
         assert_eq!(
@@ -815,6 +1184,7 @@ mod tests {
                 lib: "libfoo.so".to_string(),
                 offset: 0x2000,
                 backend: Some(TraceBackend::Qbdi),
+                filter: HookFilterSpec::default(),
             }
         );
         assert_eq!(
@@ -822,6 +1192,7 @@ mod tests {
             HookTargetSpec::JniOnLoad {
                 lib: "libcas.so".to_string(),
                 backend: Some(TraceBackend::Unicorn),
+                filter: HookFilterSpec::default(),
             }
         );
     }
@@ -924,6 +1295,7 @@ mod tests {
                 lib: "liba.so".to_string(),
                 symbol: "sign".to_string(),
                 backend: Some(TraceBackend::Qbdi),
+                filter: HookFilterSpec::default(),
             }
         );
         assert_eq!(
@@ -931,8 +1303,94 @@ mod tests {
             HookTargetSpec::JniOnLoad {
                 lib: "libb.so".to_string(),
                 backend: Some(TraceBackend::Unicorn),
+                filter: HookFilterSpec::default(),
             }
         );
+
+        // 验证条件过滤、寄存器去重与单 Hook max_hits 解析
+        let filtered = HybridConfig::from_json_str(
+            r#"{
+                "hooks": [
+                    {
+                        "target": "libcs.so+0x1234",
+                        "backend": "qbdi",
+                        "filter": "w2 != 0x01000003 && (w3 & 0xff) == 0x2a",
+                        "unique_reg": "w2",
+                        "max_hits": 12
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let f = filtered.hooks[0].filter_spec();
+        assert_eq!(f.clauses.len(), 2);
+        assert_eq!(
+            f.unique_reg,
+            Some(RegSpec {
+                index: 2,
+                is_32bit: true
+            })
+        );
+        assert_eq!(f.max_hits, Some(12));
+        let mut regs = [0u64; 31];
+        regs[2] = 0x01000003;
+        regs[3] = 0x122a;
+        assert!(!f.matches_clauses(&regs));
+        regs[2] = 0x01000004;
+        assert!(f.matches_clauses(&regs));
+
+        // 验证 probe 模式、字符串触发过滤与内存字节过滤解析
+        let probe_cfg = HybridConfig::from_json_str(
+            r#"{
+                "hooks": [
+                    {
+                        "target": "liboecsec_ov.so+0x1264b0",
+                        "mode": "probe",
+                        "str_reg": "x0",
+                        "str_contains": "/api/v1/shop",
+                        "mem_filter": "[x1+0] != 0x30 && [x2+0x4] == 1"
+                    },
+                    {
+                        "target": "liboecsec_ov.so+0x11d9f0",
+                        "str_filter": "x1 contains x-bd-kmsv"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let pf0 = probe_cfg.hooks[0].filter_spec();
+        assert!(pf0.probe_only);
+        assert_eq!(
+            pf0.str_contains,
+            Some((
+                RegSpec {
+                    index: 0,
+                    is_32bit: false
+                },
+                "/api/v1/shop".to_string()
+            ))
+        );
+        assert_eq!(pf0.mem_clauses.len(), 2);
+        assert!(pf0.mem_clauses[0].matches_byte(0x31));
+        assert!(!pf0.mem_clauses[0].matches_byte(0x30));
+        assert_eq!(pf0.mem_clauses[1].offset, 4);
+        assert!(pf0.mem_clauses[1].matches_byte(1));
+        let pf1 = probe_cfg.hooks[1].filter_spec();
+        assert!(!pf1.probe_only);
+        assert_eq!(
+            pf1.str_contains,
+            Some((
+                RegSpec {
+                    index: 1,
+                    is_32bit: false
+                },
+                "x-bd-kmsv".to_string()
+            ))
+        );
+        assert!(HybridConfig::from_json_str(
+            r#"{"hooks": [{"target": "liba.so+0x10", "mode": "invalid"}]}"#
+        )
+        .is_err());
 
         // 验证仓库随附 config.example.json 合法可解析
         let example = include_str!("../module/config.example.json");

@@ -11,8 +11,9 @@
 //!    给定 `baseReg`（如 `X25`）、`count`、`size`，即时响应 Handler 内 `baseReg` 搬家并按基址分桶保存影子帧，
 //!    完整兼容窄写/高半写/宽写与 `HleMemcpy`/`HleMemset`。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::tracer::analysis::{format_svc_inline, SymbolResolver};
 use crate::tracer::reader::TraceReader;
 use crate::tracer::record::{ExtKind, ExtRecord};
 use crate::tracer::taint::{format_reg_slot, parse_reg_slot};
@@ -76,8 +77,8 @@ impl VmWordLayout {
         VmDecodedWord { raw: word, op, fields }
     }
 
-    /// 解析 CLI 布局字符串，格式：`<op_lsb>:<op_width>[,<f0_lsb>[:<f0_width>],...]`
-    /// 例如 `"6:6,12:5,17:5,22:5,27:5"` 或省略字段宽度 `"6:6,12,17,22,27"`（自动按相邻差值推算，其余默认 `min(5, 64 - lsb)`）
+    /// 解析 CLI 布局字符串，格式：`[name:]<op_lsb>:<op_width>[,[name:]<f0_lsb>[:<f0_width>],...]`
+    /// 例如 `"6:6,12:5,17:5,22:5,27:5"`、`"op:0:8,dst:8:4,src1:12:4"` 或省略字段宽度 `"6:6,12,17,22,27"`
     pub fn parse_spec(spec: &str) -> Result<Self, String> {
         let parts: Vec<&str> = spec
             .split(',')
@@ -87,21 +88,39 @@ impl VmWordLayout {
         if parts.is_empty() {
             return Err("layout 不能为空，示例: 6:6,12:5,17:5,22:5,27:5".to_string());
         }
+        let is_ident = |s: &str| {
+            s.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        };
         let parse_pair = |s: &str| -> Result<(u8, Option<u8>), String> {
-            if let Some((a, b)) = s.split_once(':') {
-                let lsb = a
-                    .trim()
-                    .parse::<u8>()
-                    .map_err(|_| format!("无效位偏移: {a}"))?;
-                let width = b
-                    .trim()
-                    .parse::<u8>()
-                    .map_err(|_| format!("无效位宽: {b}"))?;
-                Ok((lsb, Some(width)))
-            } else {
-                let lsb = s.parse::<u8>().map_err(|_| format!("无效位偏移: {s}"))?;
-                Ok((lsb, None))
-            }
+            let segs: Vec<&str> = s.split(':').map(str::trim).collect();
+            let (a_str, b_opt) = match segs.as_slice() {
+                [lsb] => (*lsb, None),
+                [a, b] => {
+                    // 仅当首段为合法标识符（字母/下划线开头）时视作 `name:lsb`，否则按 `lsb:width` 严格校验数值
+                    if is_ident(a) {
+                        (*b, None)
+                    } else {
+                        (*a, Some(*b))
+                    }
+                }
+                [name, lsb, width] => {
+                    if !is_ident(name) {
+                        return Err(format!("无效的位域名称 `{name}`（期望标识符如 op/dst/src1）"));
+                    }
+                    (*lsb, Some(*width))
+                }
+                _ => return Err(format!("无效的位域段 `{s}`（支持 `<lsb>:<width>` 或 `<name>:<lsb>:<width>`）")),
+            };
+            let lsb = a_str
+                .parse::<u8>()
+                .map_err(|_| format!("无效位偏移: {a_str}"))?;
+            let width = match b_opt {
+                Some(b) => Some(b.parse::<u8>().map_err(|_| format!("无效位宽: {b}"))?),
+                None => None,
+            };
+            Ok((lsb, width))
         };
 
         let (op_lsb, op_w_opt) = parse_pair(parts[0])?;
@@ -167,6 +186,8 @@ pub struct VmAnalysisOptions {
     pub min_handlers: usize,
     /// 识别调度点所需最少执行次数（默认 4）
     pub min_dispatches: usize,
+    /// 是否合并共享同一 `bc_mem`（或 `bc_reg`）的分布式多派发点（如多个 `br` 共享同一字节码槽位）
+    pub merge_by_bcmem: bool,
     /// 可选：起始指令下标（含；等价 `--seq-range <start>..<end>`）
     pub min_idx: Option<usize>,
     /// 可选：结束指令下标（含；等价 `--seq-range <start>..<end>`）
@@ -188,6 +209,7 @@ impl Default for VmAnalysisOptions {
             layout: None,
             min_handlers: 3,
             min_dispatches: 4,
+            merge_by_bcmem: false,
             min_idx: None,
             max_idx: None,
             max_insns: 0,
@@ -254,6 +276,19 @@ impl VmRegDiff {
     }
 }
 
+/// VM 单步内发生的外部原生调用 / HLE / `SVC #0` 退出事件（VM-Exit 内联标注）
+#[derive(Debug, Clone)]
+pub struct VmExitCall {
+    pub trace_idx: usize,
+    pub call_pc: u64,
+    pub target_pc: u64,
+    /// `"call"`（外部 `BL`/`BLR`）、`"hle"`（HLE 摘要）或 `"svc"`（`SVC #0`）
+    pub kind: &'static str,
+    pub detail: Option<String>,
+    pub args: [Option<u64>; 4],
+    pub ret_x0: Option<u64>,
+}
+
 /// 单条恢复出的 VM 字节码执行步
 #[derive(Debug, Clone)]
 pub struct VmStep {
@@ -271,6 +306,8 @@ pub struct VmStep {
     pub regfile_base: Option<u64>,
     pub base_relocated: bool,
     pub reg_diffs: Vec<VmRegDiff>,
+    /// 本步内触发的外部原生调用 / HLE / `SVC #0` 列表
+    pub vm_exits: Vec<VmExitCall>,
 }
 
 /// 完整离线 VM 分析报告
@@ -279,17 +316,40 @@ pub struct VmAnalysisReport {
     pub scanned_insns: usize,
     pub dispatchers: Vec<VmDispatcherCandidate>,
     pub selected_dispatcher: Option<u64>,
+    /// 当开启 `--merge-by-bcmem` 时合并的分布式派发点列表
+    pub merged_dispatchers: Vec<u64>,
     pub detected_bc_reg: Option<String>,
     pub detected_bc_mem_addr: Option<u64>,
+    /// 自动扫描 Handler `[x_base, w_idx, uxtw #scale]` 推荐的 `(base_reg_name, reg_size_bytes, hit_count)`
+    pub recommended_base_reg: Option<(String, u8, usize)>,
+    /// 自动扫描 Handler `UBFX`/`LSR` 位域提取推荐的 `--layout` 规格串
+    pub recommended_layout: Option<String>,
     pub total_vm_steps: usize,
     pub handlers: Vec<VmHandlerStat>,
     pub steps: Vec<VmStep>,
+    /// 全量 VM 步（不受 `max_steps` 截断影响）的 VM-Exit 去重聚合：`(代表样本, 命中次数)`
+    pub vm_exit_totals: Vec<(VmExitCall, usize)>,
 }
 
 impl VmAnalysisReport {
     /// 格式化为人类与 AI Agent 一眼可读的 VM 逆向画像与 `vm_opmap` 表格
     pub fn format_summary(&self, base_addr: u64) -> String {
+        self.format_summary_with_resolver(base_addr, None)
+    }
+
+    /// 带可选 `SymbolResolver` 的 VM 分析报告格式化（自动标注 VM-Exit 目标符号）
+    pub fn format_summary_with_resolver(
+        &self,
+        base_addr: u64,
+        resolver: Option<&SymbolResolver>,
+    ) -> String {
         let fmt_pc = |pc: u64| -> String {
+            if let Some(res) = resolver {
+                let sym = res.format_rel_and_sym(pc);
+                if !sym.is_empty() {
+                    return format!("0x{pc:016x} {sym}");
+                }
+            }
             if base_addr != 0 && pc >= base_addr {
                 format!("0x{pc:016x} (+0x{:x})", pc - base_addr)
             } else {
@@ -303,15 +363,31 @@ impl VmAnalysisReport {
             self.scanned_insns,
             self.dispatchers.len(),
             self.selected_dispatcher
-                .map(fmt_pc)
+                .map(&fmt_pc)
                 .unwrap_or_else(|| "无".to_string()),
             self.total_vm_steps,
             self.handlers.len()
         ));
+        if self.merged_dispatchers.len() > 1 {
+            let mlist: Vec<String> = self.merged_dispatchers.iter().map(|&p| fmt_pc(p)).collect();
+            out.push_str(&format!(
+                "# 分布式派发器已合并 ({} 个): {}\n",
+                self.merged_dispatchers.len(),
+                mlist.join(", ")
+            ));
+        }
         if let Some(ref reg) = self.detected_bc_reg {
             out.push_str(&format!("# 字节码 PC 寄存器: {reg}\n"));
         } else if let Some(addr) = self.detected_bc_mem_addr {
             out.push_str(&format!("# 字节码 PC 内存槽位: 0x{addr:016x}\n"));
+        }
+        if let Some((ref breg, rsz, hits)) = self.recommended_base_reg {
+            out.push_str(&format!(
+                "# 自动推荐 regfile: --base-reg {breg} --reg-size {rsz} (handler 索引访存命中 {hits} 次)\n"
+            ));
+        }
+        if let Some(ref lay) = self.recommended_layout {
+            out.push_str(&format!("# 自动推荐位域布局: --layout {lay}\n"));
         }
 
         if !self.dispatchers.is_empty() {
@@ -417,10 +493,20 @@ impl VmAnalysisReport {
                         st.reg_diffs.iter().map(VmRegDiff::format_compact).collect();
                     format!(" | {}", ds.join(", "))
                 };
+                let disp_tag = if self.merged_dispatchers.len() > 1 {
+                    if base_addr != 0 && st.dispatcher_pc >= base_addr {
+                        format!(" [d=+0x{:x}]", st.dispatcher_pc - base_addr)
+                    } else {
+                        format!(" [d=0x{:x}]", st.dispatcher_pc)
+                    }
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "  step#{:04} idx=#{:06} h={} ({} insns){}{}{}{}\n",
+                    "  step#{:04} idx=#{:06}{} h={} ({} insns){}{}{}{}\n",
                     st.step,
                     st.trace_idx,
+                    disp_tag,
                     fmt_pc(st.handler_pc),
                     st.arm64_insns,
                     bc_part,
@@ -428,6 +514,85 @@ impl VmAnalysisReport {
                     reloc,
                     diffs
                 ));
+                for ex in &st.vm_exits {
+                    match ex.kind {
+                        "hle" | "svc" => {
+                            if let Some(ref desc) = ex.detail {
+                                out.push_str(&format!(
+                                    "      VM_EXIT(#{}) -> {desc}\n",
+                                    ex.trace_idx
+                                ));
+                            }
+                        }
+                        _ => {
+                            let arg_s: Vec<String> = ex
+                                .args
+                                .iter()
+                                .take(3)
+                                .map(|a| {
+                                    a.map(|v| format!("0x{v:x}"))
+                                        .unwrap_or_else(|| "?".to_string())
+                                })
+                                .collect();
+                            let ret_s = ex
+                                .ret_x0
+                                .map(|v| format!(" = 0x{v:x}"))
+                                .unwrap_or_default();
+                            let tgt = fmt_pc(ex.target_pc);
+                            out.push_str(&format!(
+                                "      VM_EXIT(#{}) -> {}({}){ret_s}\n",
+                                ex.trace_idx,
+                                tgt,
+                                arg_s.join(", ")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section 4: 汇总全量 VM 轨迹（覆盖全部 total_vm_steps，不受 --limit 截断）触发的外部原生调用 / HLE / SVC
+        if !self.vm_exit_totals.is_empty() {
+            let mut exit_summary: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
+            for (ex, cnt) in &self.vm_exit_totals {
+                let key = match ex.kind {
+                    "hle" | "svc" => ex
+                        .detail
+                        .as_deref()
+                        .and_then(|d| d.split('(').next())
+                        .unwrap_or(ex.kind)
+                        .to_string(),
+                    _ => fmt_pc(ex.target_pc),
+                };
+                let sample = match ex.kind {
+                    "hle" | "svc" => ex.detail.clone(),
+                    _ => {
+                        let args_s: Vec<String> = ex
+                            .args
+                            .iter()
+                            .take(3)
+                            .map(|a| a.map(|v| format!("0x{v:x}")).unwrap_or_else(|| "?".into()))
+                            .collect();
+                        let ret_s = ex.ret_x0.map(|v| format!(" = 0x{v:x}")).unwrap_or_default();
+                        Some(format!("({}){ret_s}", args_s.join(", ")))
+                    }
+                };
+                let ent = exit_summary.entry(key).or_insert((0, None));
+                ent.0 += *cnt;
+                if ent.1.is_none() {
+                    ent.1 = sample;
+                }
+            }
+            out.push_str(&format!(
+                "\n## 4. VM-Exit 外部原生调用汇总（共 {} 类目标，覆盖全部 {} 步）\n",
+                exit_summary.len(),
+                self.total_vm_steps
+            ));
+            let mut rows: Vec<_> = exit_summary.into_iter().collect();
+            rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+            for (target, (cnt, sample)) in rows {
+                let s = sample.map(|x| format!(" | sample: {x}")).unwrap_or_default();
+                out.push_str(&format!("  {target}  x{cnt}{s}\n"));
             }
         }
 
@@ -746,11 +911,15 @@ impl TraceReader {
                 scanned_insns: window_insns,
                 dispatchers: Vec::new(),
                 selected_dispatcher: opts.dispatcher_pc,
+                merged_dispatchers: Vec::new(),
                 detected_bc_reg: safe_bc_reg.map(format_reg_slot),
                 detected_bc_mem_addr: opts.bc_ptr_addr,
+                recommended_base_reg: None,
+                recommended_layout: None,
                 total_vm_steps: 0,
                 handlers: Vec::new(),
                 steps: Vec::new(),
+                vm_exit_totals: Vec::new(),
             };
         }
 
@@ -802,8 +971,9 @@ impl TraceReader {
         }
         scored_pcs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        // 仅对 Top-8 候选（及显式指定 dispatcher）执行跳转表与字节码 PC 深度启发式
-        let mut top_pcs: Vec<(u64, u64)> = scored_pcs.into_iter().take(8).collect();
+        // 仅对 Top-8（启用 --merge-by-bcmem 时扩至 Top-24 以覆盖分布式 8+ br 派发点）候选执行跳转表与字节码 PC 深度启发式
+        let top_k = if opts.merge_by_bcmem { 24 } else { 8 };
+        let mut top_pcs: Vec<(u64, u64)> = scored_pcs.into_iter().take(top_k).collect();
         if let Some(forced_pc) = opts.dispatcher_pc {
             if let Some(rd) = raw_disps.get(&forced_pc) {
                 if !top_pcs.iter().any(|&(_, p)| p == forced_pc) {
@@ -849,60 +1019,128 @@ impl TraceReader {
                 scanned_insns: window_insns,
                 dispatchers: candidates,
                 selected_dispatcher: None,
+                merged_dispatchers: Vec::new(),
                 detected_bc_reg: safe_bc_reg.map(format_reg_slot),
                 detected_bc_mem_addr: opts.bc_ptr_addr,
+                recommended_base_reg: None,
+                recommended_layout: None,
                 total_vm_steps: 0,
                 handlers: Vec::new(),
                 steps: Vec::new(),
+                vm_exit_totals: Vec::new(),
             };
         };
-
-        // 收集选中调度点的全部命中下标（支持用户手动指定任意非 BR 指令作为调度点）
-        let hit_indices: Vec<usize> = if let Some(rd) = raw_disps.get(&disp_pc) {
-            rd.hit_indices.clone()
-        } else {
-            let mut v = Vec::new();
-            for idx in scan_start..scan_end.saturating_sub(1) {
-                if let (Some(rec), Some(next)) = (self.get(idx), self.get(idx + 1)) {
-                    if rec.pc == disp_pc && next.seq_low32 == rec.seq_low32.wrapping_add(1) {
-                        v.push(idx);
-                    }
-                }
-            }
-            v
-        };
-
-        if hit_indices.is_empty() {
-            return VmAnalysisReport {
-                scanned_insns: window_insns,
-                dispatchers: candidates,
-                selected_dispatcher: Some(disp_pc),
-                detected_bc_reg: safe_bc_reg.map(format_reg_slot),
-                detected_bc_mem_addr: opts.bc_ptr_addr,
-                total_vm_steps: 0,
-                handlers: Vec::new(),
-                steps: Vec::new(),
-            };
-        }
 
         let selected_cand = candidates.iter().find(|c| c.pc == disp_pc).cloned();
-        let selected_jtbl = jtbl_map.remove(&disp_pc);
 
-        // 确定字节码 PC 来源（显式参数优先；bc_deref 仅在显式提供 bc_reg 时生效，绝不误套到自动推断出的直址寄存器）
+        // 确定字节码 PC 来源（显式参数优先；bc_deref 仅在显式提供 bc_reg 时生效）
         let effective_bc_deref = opts.bc_deref && safe_bc_reg.is_some();
-        let (active_bc_reg, active_bc_mem) = if opts.bc_ptr_addr.is_some() {
+        let (mut active_bc_reg, mut active_bc_mem) = if opts.bc_ptr_addr.is_some() {
             (None, opts.bc_ptr_addr)
         } else if let Some(r) = safe_bc_reg {
             (Some(r), None)
         } else if let Some(ref c) = selected_cand {
             (c.detected_bc_reg, c.detected_bc_mem_addr)
         } else {
-            self.detect_bytecode_pc(&hit_indices)
+            (None, None)
         };
 
-        // ── Phase 2: 单遍时间轴前向追踪寄存器状态 + 字节码指针 + 字节级分桶虚拟寄存器堆差分 ──
+        // 收集选中调度点（及 `--merge-by-bcmem` 下共享同一 bc_mem/bc_reg 的分布式派发点）的全部命中 `(idx, disp_pc)`
+        let mut merged_dispatchers: Vec<u64> = vec![disp_pc];
+        let mut hit_entries: Vec<(usize, u64)> = Vec::new();
+        if opts.merge_by_bcmem && (active_bc_mem.is_some() || active_bc_reg.is_some()) {
+            for c in &candidates {
+                let shares = match (active_bc_mem, active_bc_reg) {
+                    (Some(bm), _) => c.detected_bc_mem_addr == Some(bm),
+                    (None, Some(br)) => c.detected_bc_reg == Some(br),
+                    _ => false,
+                };
+                if shares || c.pc == disp_pc {
+                    merged_dispatchers.push(c.pc);
+                    if let Some(rd) = raw_disps.get(&c.pc) {
+                        for &hidx in &rd.hit_indices {
+                            hit_entries.push((hidx, c.pc));
+                        }
+                    }
+                }
+            }
+            // 若用户显式指定的 --dispatcher 非 BR 候选（不在 raw_disps 中），补充线性扫描避免被静默丢弃
+            if !raw_disps.contains_key(&disp_pc) {
+                for idx in scan_start..scan_end.saturating_sub(1) {
+                    if let (Some(rec), Some(next)) = (self.get(idx), self.get(idx + 1)) {
+                        if rec.pc == disp_pc && next.seq_low32 == rec.seq_low32.wrapping_add(1) {
+                            hit_entries.push((idx, disp_pc));
+                        }
+                    }
+                }
+            }
+            merged_dispatchers.sort_unstable();
+            merged_dispatchers.dedup();
+            hit_entries.sort_unstable_by_key(|&(hidx, _)| hidx);
+            hit_entries.dedup_by_key(|e| e.0);
+        } else if let Some(rd) = raw_disps.get(&disp_pc) {
+            hit_entries.extend(rd.hit_indices.iter().map(|&hidx| (hidx, disp_pc)));
+        } else {
+            for idx in scan_start..scan_end.saturating_sub(1) {
+                if let (Some(rec), Some(next)) = (self.get(idx), self.get(idx + 1)) {
+                    if rec.pc == disp_pc && next.seq_low32 == rec.seq_low32.wrapping_add(1) {
+                        hit_entries.push((idx, disp_pc));
+                    }
+                }
+            }
+        }
+
+        if hit_entries.is_empty() {
+            return VmAnalysisReport {
+                scanned_insns: window_insns,
+                dispatchers: candidates,
+                selected_dispatcher: Some(disp_pc),
+                merged_dispatchers,
+                detected_bc_reg: active_bc_reg.map(format_reg_slot),
+                detected_bc_mem_addr: active_bc_mem,
+                recommended_base_reg: None,
+                recommended_layout: None,
+                total_vm_steps: 0,
+                handlers: Vec::new(),
+                steps: Vec::new(),
+                vm_exit_totals: Vec::new(),
+            };
+        }
+
+        let hit_indices: Vec<usize> = hit_entries.iter().map(|&(i, _)| i).collect();
+        if active_bc_reg.is_none() && active_bc_mem.is_none() {
+            let (r, m) = self.detect_bytecode_pc(&hit_indices);
+            active_bc_reg = r;
+            active_bc_mem = m;
+        }
+
+        // 收集已知 VM 内部 PC 集合（派发点 + 全部跳转目标），用于区分 VM 内部调用与外部 VM-Exit 调用
+        let mut known_vm_pcs: HashSet<u64> = HashSet::new();
+        let merged_disp_set: HashSet<u64> = merged_dispatchers.iter().copied().collect();
+        for &dpc in &merged_dispatchers {
+            known_vm_pcs.insert(dpc);
+            if let Some(rd) = raw_disps.get(&dpc) {
+                known_vm_pcs.extend(rd.targets.iter().copied());
+            }
+        }
+        // 仅保留已选中/已合并派发点对应的跳转表信息，避免无关 BR 污染 --base-reg 过滤与 Phase 2 热循环
+        let active_jtbl_map: HashMap<u64, JumpTableInfo> = jtbl_map
+            .into_iter()
+            .filter(|(pc, _)| merged_disp_set.contains(pc))
+            .collect();
+        let jtbl_base_regs: HashSet<u8> = active_jtbl_map
+            .values()
+            .filter_map(|j| j.base_reg)
+            .collect();
+        let mut refined_jtbl_bases: HashMap<u64, u64> = active_jtbl_map
+            .iter()
+            .map(|(&pc, j)| (pc, j.base))
+            .collect();
+
+        // ── Phase 2: 单遍时间轴前向追踪寄存器状态 + 字节码指针 + 字节级分桶虚拟寄存器堆差分 + VM-Exit 标注 ──
         let mut live_regs: [Option<u64>; 32] = [None; 32];
         let mut live_bc_mem_val: Option<u64> = None;
+        let mut live_mem_bytes: HashMap<u64, u8> = HashMap::new();
 
         // 按基址分桶的虚拟寄存器堆影子状态（完美隔离跨帧写入并支持嵌套 CALL/RET 返回原帧！）
         let mut shadow_rfs: HashMap<u64, Vec<ShadowSlot>> = HashMap::new();
@@ -915,9 +1153,17 @@ impl TraceReader {
         let mut step_rf_bases: Vec<Option<u64>> = vec![None; num_steps];
         let mut step_rf_relocs: Vec<bool> = vec![false; num_steps];
         let mut step_rf_diffs: Vec<Vec<VmRegDiff>> = vec![Vec::new(); num_steps];
+        let mut step_vm_exits: Vec<Vec<VmExitCall>> = vec![Vec::new(); num_steps];
+        let step_disp_pcs: Vec<u64> = hit_entries.iter().map(|&(_, d)| d).collect();
         let mut step_handler_pcs: Vec<u64> = vec![0; num_steps];
         let mut step_seqs: Vec<u32> = vec![0; num_steps];
         let mut step_arm_counts: Vec<usize> = vec![0; num_steps];
+
+        // 自动推断所需的 Handler 统计：`(base_reg, elem_size) -> hits` 与 `(lsb, width) -> hits`
+        let mut indexed_mem_hist: HashMap<(u8, u8), usize> = HashMap::new();
+        let mut bitfield_hist: HashMap<(u8, u8), usize> = HashMap::new();
+        // 待匹配返回值的挂起外部调用栈 `(expected_ret_pc, step_idx, exit_vec_idx)`
+        let mut pending_exit_calls: Vec<(u64, usize, usize)> = Vec::new();
 
         let mut disp_cursor = 0usize;
         let mut recent_reads: Vec<(usize, ExtRecord)> = Vec::with_capacity(64);
@@ -925,7 +1171,6 @@ impl TraceReader {
         let mut cur_step_rf_writes: BTreeMap<usize, (Option<u64>, u64)> = BTreeMap::new();
         let mut cur_step_relocated = false;
         let mut cur_step_end_rf_base: Option<u64> = None;
-        let mut refined_jtbl_base: Option<u64> = selected_jtbl.as_ref().map(|j| j.base);
 
         let last_needed_idx = scan_len.saturating_sub(1);
         for idx in 0..=last_needed_idx {
@@ -937,6 +1182,14 @@ impl TraceReader {
                 let m_val = m.value;
                 let m_sz = m.size_or_reg;
                 if matches!(kind, Some(ExtKind::MemRead)) {
+                    let n = (m_sz as usize).clamp(1, 8);
+                    let raw_b = m_val.to_le_bytes();
+                    for (bi, &bv) in raw_b[..n].iter().enumerate() {
+                        let a = m_addr.wrapping_add(bi as u64);
+                        if live_mem_bytes.len() < 131_072 || live_mem_bytes.contains_key(&a) {
+                            live_mem_bytes.insert(a, bv);
+                        }
+                    }
                     recent_reads.push((idx, *m));
                     if recent_reads.len() > 64 {
                         recent_reads.drain(0..32);
@@ -955,6 +1208,14 @@ impl TraceReader {
                         }
                     }
                 } else if matches!(kind, Some(ExtKind::MemWrite)) {
+                    let n = (m_sz as usize).clamp(1, 8);
+                    let raw_b = m_val.to_le_bytes();
+                    for (bi, &bv) in raw_b[..n].iter().enumerate() {
+                        let a = m_addr.wrapping_add(bi as u64);
+                        if live_mem_bytes.len() < 131_072 || live_mem_bytes.contains_key(&a) {
+                            live_mem_bytes.insert(a, bv);
+                        }
+                    }
                     if m_sz == 8 {
                         if effective_bc_deref {
                             if let Some(br) = active_bc_reg {
@@ -984,10 +1245,59 @@ impl TraceReader {
                 }
             }
 
-            // 2. 处理附着在当前指令上的 HLE 批量内存事件（memcpy/memmove/memset/bzero）
+            // 2. 处理附着在当前指令上的 HLE 批量内存事件（memcpy/memmove/memset/bzero）并记录 VM-Exit
             let hles = self.hle_events_for(idx);
             if !hles.is_empty() {
                 for hle in &hles {
+                    if let Some(cur_s) = active_step {
+                        if step_vm_exits[cur_s].len() < 16 {
+                            let desc = match hle.op {
+                                "memcpy" | "memmove" | "realloc_copy" => format!(
+                                    "HLE::{}(dst=0x{:x}, src=0x{:x}, len={})",
+                                    hle.op, hle.dst, hle.src, hle.len
+                                ),
+                                "memset" | "bzero" | "calloc_zero" => format!(
+                                    "HLE::{}(dst=0x{:x}, fill=0x{:02x}, len={})",
+                                    hle.op,
+                                    hle.dst,
+                                    hle.src & 0xFF,
+                                    hle.len
+                                ),
+                                "malloc" | "calloc" | "realloc" => format!(
+                                    "HLE::{}(len={}) = 0x{:x}",
+                                    hle.op, hle.len, hle.dst
+                                ),
+                                "free" => format!("HLE::free(0x{:x})", hle.dst),
+                                "rand" | "arc4random" | "lrand48" | "time" => format!(
+                                    "HLE::{}() = 0x{:x}",
+                                    hle.op, hle.src
+                                ),
+                                "srand" => format!("HLE::srand(seed=0x{:x})", hle.src),
+                                "getrandom" | "gettimeofday" | "clock_gettime" => format!(
+                                    "HLE::{}(buf=0x{:x}, len={}) -> 0x{:x}",
+                                    hle.op, hle.dst, hle.len, hle.src
+                                ),
+                                _ => format!(
+                                    "HLE::{}(dst=0x{:x}, src=0x{:x}, len={})",
+                                    hle.op, hle.dst, hle.src, hle.len
+                                ),
+                            };
+                            let hle_ret = match hle.op {
+                                "rand" | "arc4random" | "lrand48" | "time" => Some(hle.src),
+                                "free" | "srand" => None,
+                                _ => Some(hle.dst),
+                            };
+                            step_vm_exits[cur_s].push(VmExitCall {
+                                trace_idx: idx,
+                                call_pc: self.get(idx).map(|r| r.pc).unwrap_or(0),
+                                target_pc: 0,
+                                kind: "hle",
+                                detail: Some(desc),
+                                args: [Some(hle.dst), Some(hle.src), Some(hle.len), None],
+                                ret_x0: hle_ret,
+                            });
+                        }
+                    }
                     match hle.op {
                         "memset" | "bzero" | "calloc_zero" => {
                             let fill = (hle.src & 0xFF) as u8;
@@ -1039,13 +1349,104 @@ impl TraceReader {
                 }
             }
 
-            // 3. 若命中跳转表加载指令且已解出基址寄存器，细化真实跳转表基址（消除未命中 opcode 0 时的偏移错位）
-            if let Some(ref jt) = selected_jtbl {
-                if let (Some(rec), Some(br)) = (self.get(idx), jt.base_reg) {
+            // 2.5. 在活跃 VM 步内：统计 Handler 索引访存/位域指令，并捕获外部 BL/BLR 与 SVC #0 VM-Exit
+            if let Some(rec) = self.get(idx) {
+                let op = rec.opcode;
+                // 回填挂起 BL/BLR 返回值
+                if let Some(&(ret_pc, s_idx, ex_idx)) = pending_exit_calls.last() {
+                    if rec.pc == ret_pc {
+                        pending_exit_calls.pop();
+                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                            ex.ret_x0 = live_regs[0];
+                        }
+                    }
+                }
+                if let Some(cur_s) = active_step {
+                    // 仅在尚未跳出外部函数时统计 Handler 内部寄存器堆访存与位域指令
+                    if pending_exit_calls.is_empty() {
+                        if let Some((base_r, elem_sz)) = decode_reg_indexed_mem(op) {
+                            if base_r != 31 && !jtbl_base_regs.contains(&base_r) {
+                                *indexed_mem_hist.entry((base_r, elem_sz)).or_insert(0) += 1;
+                            }
+                        }
+                        if let Some((lsb, w)) = decode_bitfield_extract(op) {
+                            if (1..=16).contains(&w) {
+                                *bitfield_hist.entry((lsb, w)).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    // 捕获外部 BL / BLR VM-Exit（仅顶层调用，排除 `BL .+4` 取 PC 惯用法与 VM 内部调用）
+                    let is_bl = (op & 0xfc00_0000) == 0x9400_0000;
+                    let is_blr = (op & 0xffff_fc1f) == 0xd63f_0000;
+                    if (is_bl || is_blr) && pending_exit_calls.is_empty() {
+                        if let Some(next_rec) = self.get(idx + 1) {
+                            let next_pc = next_rec.pc;
+                            if next_rec.seq_low32 == rec.seq_low32.wrapping_add(1)
+                                && next_pc != rec.pc.wrapping_add(4)
+                                && !known_vm_pcs.contains(&next_pc)
+                                && step_vm_exits[cur_s].len() < 16
+                            {
+                                let ex_idx = step_vm_exits[cur_s].len();
+                                step_vm_exits[cur_s].push(VmExitCall {
+                                    trace_idx: idx,
+                                    call_pc: rec.pc,
+                                    target_pc: next_pc,
+                                    kind: "call",
+                                    detail: None,
+                                    args: [live_regs[0], live_regs[1], live_regs[2], live_regs[3]],
+                                    ret_x0: None,
+                                });
+                                pending_exit_calls.push((rec.pc.wrapping_add(4), cur_s, ex_idx));
+                            }
+                        }
+                    }
+                    // 捕获内联 SVC #0 系统调用（当场从 reg_deltas_for(idx) 拿执行后 X0，避免尾指令丢失返回值）
+                    if op == 0xd400_0001 && step_vm_exits[cur_s].len() < 16 {
+                        if let Some(nr) = live_regs[8] {
+                            let sargs = [
+                                live_regs[0],
+                                live_regs[1],
+                                live_regs[2],
+                                live_regs[3],
+                                live_regs[4],
+                                live_regs[5],
+                            ];
+                            let svc_deltas = self.reg_deltas_for(idx);
+                            let ret_x0 = svc_deltas
+                                .iter()
+                                .find(|&&(r, _)| r == 0)
+                                .map(|&(_, v)| v)
+                                .or_else(|| {
+                                    self.get(idx + 1)
+                                        .filter(|n| n.seq_low32 == rec.seq_low32.wrapping_add(1))
+                                        .and(live_regs[0])
+                                });
+                            let desc = format_svc_inline(nr, &sargs, ret_x0, |addr| {
+                                read_cstr_from_map(&live_mem_bytes, addr)
+                            });
+                            step_vm_exits[cur_s].push(VmExitCall {
+                                trace_idx: idx,
+                                call_pc: rec.pc,
+                                target_pc: 0,
+                                kind: "svc",
+                                detail: Some(desc),
+                                args: [live_regs[0], live_regs[1], live_regs[2], Some(nr)],
+                                ret_x0,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. 若命中任意已合并调度点的跳转表加载指令且已解出基址寄存器，细化真实跳转表基址
+            if let Some(rec) = self.get(idx) {
+                for (&dpc, jt) in &active_jtbl_map {
                     if rec.pc == jt.load_pc {
-                        if let Some(real_base) = live_regs.get(br as usize).copied().flatten() {
-                            if real_base >= 0x1000 && real_base <= jt.base {
-                                refined_jtbl_base = Some(real_base);
+                        if let Some(br) = jt.base_reg {
+                            if let Some(real_base) = live_regs.get(br as usize).copied().flatten() {
+                                if real_base >= 0x1000 && real_base <= jt.base {
+                                    refined_jtbl_bases.insert(dpc, real_base);
+                                }
                             }
                         }
                     }
@@ -1054,6 +1455,8 @@ impl TraceReader {
 
             // 4. 检查是否到达下一个 dispatch 点
             if disp_cursor < num_steps && hit_indices[disp_cursor] == idx {
+                // 新 VM 步开始时清空未归位的外部调用栈，防止尾调用/混淆 BL/longjmp 永久锁死后续步统计
+                pending_exit_calls.clear();
                 // 结算上一步的 regfile diff 与基址搬家标记
                 if let Some(prev_s) = active_step {
                     let diffs: Vec<VmRegDiff> = cur_step_rf_writes
@@ -1136,7 +1539,11 @@ impl TraceReader {
                 }
 
                 // 仅接受 load_pc 精确匹配的跳转表读取事件，彻底杜绝误匹配同段数据读
-                if let (Some(jt), Some(tb)) = (selected_jtbl.as_ref(), refined_jtbl_base) {
+                let cur_disp_pc = step_disp_pcs[cur_s];
+                if let (Some(jt), Some(&tb)) = (
+                    active_jtbl_map.get(&cur_disp_pc),
+                    refined_jtbl_bases.get(&cur_disp_pc),
+                ) {
                     let esz = jt.entry_size;
                     let esz_u64 = esz as u64;
                     for &(r_idx, r_ext) in recent_reads.iter().rev() {
@@ -1200,15 +1607,29 @@ impl TraceReader {
         }
 
         // 若通过基址寄存器细化了真实跳转表基址，同步回 candidates 展示
-        if let Some(rb) = refined_jtbl_base {
-            if let Some(c) = candidates.iter_mut().find(|c| c.pc == disp_pc) {
+        for (&dpc, &rb) in &refined_jtbl_bases {
+            if let Some(c) = candidates.iter_mut().find(|c| c.pc == dpc) {
                 c.jump_table_base = Some(rb);
             }
         }
 
-        // ── Phase 3: 组装每步 VmStep（计算 bc_step 与指令字解码）并聚合 Handler 分布图 ──
+        // 自动推断推荐的 `--base-reg` 与 `--layout`
+        let recommended_base_reg = indexed_mem_hist
+            .into_iter()
+            .filter(|&((r, _), hits)| hits >= 4 && Some(r) != active_bc_reg)
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|((r, sz), hits)| (format_reg_slot(r), sz, hits));
+
+        let recommended_layout = infer_recommended_layout(
+            &bitfield_hist,
+            &step_raw_words,
+            &step_handler_pcs,
+        );
+
+        // ── Phase 3: 组装每步 VmStep（计算 bc_step 与指令字解码）、聚合 Handler 分布图及全量 VM-Exit 汇总 ──
         let mut handler_map: BTreeMap<u64, VmHandlerStat> = BTreeMap::new();
         let mut handler_ops: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+        let mut exit_agg: BTreeMap<(&'static str, u64, String), (VmExitCall, usize)> = BTreeMap::new();
         let max_steps = if opts.max_steps == 0 {
             usize::MAX
         } else {
@@ -1217,6 +1638,23 @@ impl TraceReader {
         let mut steps = Vec::with_capacity(num_steps.min(max_steps));
 
         for s in 0..num_steps {
+            // 先把本步全部 VM-Exit 计入全量聚合（不受 max_steps 截断影响）
+            for ex in &step_vm_exits[s] {
+                let tag = match ex.kind {
+                    "hle" | "svc" => ex
+                        .detail
+                        .as_deref()
+                        .and_then(|d| d.split('(').next())
+                        .unwrap_or(ex.kind)
+                        .to_string(),
+                    _ => String::new(),
+                };
+                let key = (ex.kind, ex.target_pc, tag);
+                exit_agg
+                    .entry(key)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (ex.clone(), 1));
+            }
             let bc_pc = step_bc_pcs[s];
             let bc_step = match (bc_pc, step_bc_pcs.get(s + 1).copied().flatten()) {
                 (Some(a), Some(b)) => {
@@ -1267,7 +1705,7 @@ impl TraceReader {
                     step: s,
                     trace_idx: hit_indices[s],
                     seq: step_seqs[s],
-                    dispatcher_pc: disp_pc,
+                    dispatcher_pc: step_disp_pcs[s],
                     handler_pc,
                     arm64_insns: arm_insns,
                     bc_pc,
@@ -1278,6 +1716,7 @@ impl TraceReader {
                     regfile_base: step_rf_bases[s],
                     base_relocated: step_rf_relocs[s],
                     reg_diffs: std::mem::take(&mut step_rf_diffs[s]),
+                    vm_exits: std::mem::take(&mut step_vm_exits[s]),
                 });
             }
         }
@@ -1300,15 +1739,22 @@ impl TraceReader {
                 .then_with(|| a.handler_pc.cmp(&b.handler_pc))
         });
 
+        let mut vm_exit_totals: Vec<(VmExitCall, usize)> = exit_agg.into_values().collect();
+        vm_exit_totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.target_pc.cmp(&b.0.target_pc)));
+
         VmAnalysisReport {
             scanned_insns: window_insns,
             dispatchers: candidates,
             selected_dispatcher: Some(disp_pc),
+            merged_dispatchers,
             detected_bc_reg: active_bc_reg.map(format_reg_slot),
             detected_bc_mem_addr: active_bc_mem,
+            recommended_base_reg,
+            recommended_layout,
             total_vm_steps: num_steps,
             handlers,
             steps,
+            vm_exit_totals,
         }
     }
 
@@ -1532,5 +1978,194 @@ impl TraceReader {
             }
         }
         (None, best_mem.map(|(_, a)| a))
+    }
+}
+
+/// 识别 ARM64 寄存器变址访存（如 `LDR/STR Xt/Wt, [Xn, Wm, UXTW #3]` / `[Xn, Xm, LSL #3]`），
+/// 返回 `(base_reg, elem_size_bytes)`，用于自动推荐 VM `--base-reg` 与 `--reg-size`。
+fn decode_reg_indexed_mem(op: u32) -> Option<(u8, u8)> {
+    // Load/store register (register offset): bits [29:27]=111, [26]=0 (GPR, 非 FP/SIMD), [25:24]=00, [21]=1, [11:10]=10
+    if (op & 0x3f20_0c00) != 0x3820_0800 {
+        return None;
+    }
+    let size_bits = (op >> 30) & 3;
+    let opc = (op >> 22) & 3;
+    // 排除未分配 opc=11 与 PRFM (size=11, V=0, opc=10)
+    if opc == 3 || (size_bits == 3 && opc == 2) {
+        return None;
+    }
+    let elem_sz = 1u8 << size_bits;
+    if elem_sz != 4 && elem_sz != 8 {
+        return None;
+    }
+    let option = (op >> 13) & 7;
+    // 0b010=UXTW, 0b011=LSL, 0b110=SXTW, 0b111=SXTX
+    if !matches!(option, 0b010 | 0b011 | 0b110 | 0b111) {
+        return None;
+    }
+    let rn = ((op >> 5) & 0x1f) as u8;
+    Some((rn, elem_sz))
+}
+
+/// 识别 ARM64 位域提取指令 `UBFX` 与高位 `LSR` 别名（`UBFM` 中 `imms >= immr`），返回 `(lsb, width)`。
+fn decode_bitfield_extract(op: u32) -> Option<(u8, u8)> {
+    // UBFM 32-bit: 0101 0011 00... (0x5300_0000); 64-bit: 1101 0011 01... (0xd340_0000)
+    let is_32 = (op & 0xffc0_0000) == 0x5300_0000;
+    let is_64 = (op & 0xffc0_0000) == 0xd340_0000;
+    if !is_32 && !is_64 {
+        return None;
+    }
+    let immr = ((op >> 16) & 0x3f) as u8;
+    let imms = ((op >> 10) & 0x3f) as u8;
+    let max_bit = if is_64 { 63 } else { 31 };
+    if imms >= immr && imms <= max_bit && !(immr == 0 && imms == max_bit) {
+        let width = imms - immr + 1;
+        return Some((immr, width));
+    }
+    None
+}
+
+/// 从已观测到的追踪内存字节表中读取 NUL 结尾可打印 ASCII C 字符串（用于内联 `SYS_openat` 等标注）
+fn read_cstr_from_map(mem: &HashMap<u64, u8>, addr: u64) -> Option<String> {
+    if addr < 0x1000 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(64);
+    for i in 0..128u64 {
+        let Some(&b) = mem.get(&addr.wrapping_add(i)) else {
+            break;
+        };
+        if b == 0 {
+            break;
+        }
+        if !(0x20..=0x7e).contains(&b) {
+            return None;
+        }
+        bytes.push(b);
+    }
+    if bytes.is_empty() {
+        None
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// 结合 Handler 内 `UBFX` 位域频次与 `step_raw_words -> step_handler_pcs` 纯度相关性，自动推荐 `--layout` 规格串
+fn infer_recommended_layout(
+    bitfield_hist: &HashMap<(u8, u8), usize>,
+    step_raw_words: &[Option<u64>],
+    step_handler_pcs: &[u64],
+) -> Option<String> {
+    let mut slices: Vec<((u8, u8), usize)> = bitfield_hist
+        .iter()
+        .filter(|&(_, &cnt)| cnt >= 3)
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    if slices.is_empty() {
+        return None;
+    }
+    slices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    slices.truncate(8);
+
+    // 评估每个候选切片作为 `op` 时对 `handler_pc` 的预测纯度（兼顾纯度比例与不同取值数贴近 Handler 数量，防止高基数立即数压过操作码）
+    let unique_handlers = step_handler_pcs
+        .iter()
+        .copied()
+        .filter(|&h| h != 0)
+        .collect::<HashSet<_>>()
+        .len()
+        .max(1) as i64;
+    let mut best_op_idx = 0usize;
+    let mut best_op_score = i64::MIN;
+    for (idx, &((lsb, w), hits)) in slices.iter().enumerate() {
+        let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let mut by_val: HashMap<u64, HashSet<u64>> = HashMap::new();
+        let mut total_samples = 0usize;
+        for (rw, &hpc) in step_raw_words.iter().zip(step_handler_pcs.iter()) {
+            if let Some(word) = *rw {
+                if hpc != 0 {
+                    let v = (word >> lsb) & mask;
+                    by_val.entry(v).or_default().insert(hpc);
+                    total_samples += 1;
+                }
+            }
+        }
+        let score = if total_samples >= 4 {
+            if by_val.len() >= 2 {
+                let pure = by_val.values().filter(|hs| hs.len() == 1).count() as i64;
+                let n_vals = by_val.len() as i64;
+                let pure_ratio = (pure * 1000) / n_vals;
+                let excess_penalty = (n_vals - unique_handlers).max(0) * 150;
+                pure_ratio * 10 - excess_penalty + (hits as i64).min(500)
+            } else {
+                // 在 >=4 样本上始终恒定不变的位域无法区分 Handler，施加负分惩罚避免凭高命中次数压过真实 opcode
+                -1_000_000 + (hits as i64).min(500)
+            }
+        } else {
+            hits as i64
+        };
+        if score > best_op_score {
+            best_op_score = score;
+            best_op_idx = idx;
+        }
+    }
+
+    let (op_lsb, op_w) = slices[best_op_idx].0;
+    let mut parts = vec![format!("op:{op_lsb}:{op_w}")];
+    let mut rest: Vec<(u8, u8)> = slices
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != best_op_idx)
+        .map(|(_, &(slice, _))| slice)
+        .collect();
+    rest.sort_by_key(|&(lsb, _)| lsb);
+    let field_names = ["dst", "src1", "src2", "imm"];
+    for (i, (lsb, w)) in rest.into_iter().take(field_names.len()).enumerate() {
+        parts.push(format!("{}:{lsb}:{w}", field_names[i]));
+    }
+    Some(parts.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vm_decode_helpers_and_layout_inference() {
+        // `ldr x0, [x25, w1, uxtw #3]` => size=3 (8B), option=0b010 (UXTW), S=1, rn=25
+        let ldr_x25 = 0xf861_5b20u32;
+        assert_eq!(decode_reg_indexed_mem(ldr_x25), Some((25, 8)));
+        // FP/SIMD `ldr d0, [x25, w1, uxtw #3]` (bit 26 V=1) 与 `prfm` (size=3, opc=2) 必须被拒绝
+        let ldr_d0 = ldr_x25 | (1 << 26);
+        assert_eq!(decode_reg_indexed_mem(ldr_d0), None);
+        let prfm_x25 = (ldr_x25 & !(3 << 22)) | (2 << 22);
+        assert_eq!(decode_reg_indexed_mem(prfm_x25), None);
+
+        // `ubfx w8, w0, #8, #6` => 32-bit UBFM immr=8, imms=13
+        let ubfx_8_6 = 0x5308_3408u32;
+        assert_eq!(decode_bitfield_extract(ubfx_8_6), Some((8, 6)));
+        // `lsr w8, w0, #24` => 32-bit UBFM immr=24, imms=31（高位位域提取必须被识别）
+        let lsr_24 = 0x5318_7c08u32;
+        assert_eq!(decode_bitfield_extract(lsr_24), Some((24, 8)));
+
+        let mut hist = HashMap::new();
+        hist.insert((0, 8), 20);
+        hist.insert((8, 4), 15);
+        hist.insert((12, 4), 12);
+        let words = vec![
+            Some(0x0000_0123),
+            Some(0x0000_0234),
+            Some(0x0000_0123),
+            Some(0x0000_0345),
+        ];
+        let handlers = vec![0x1000, 0x2000, 0x1000, 0x3000];
+        let rec = infer_recommended_layout(&hist, &words, &handlers).unwrap();
+        assert!(rec.starts_with("op:0:8"), "应自动识别 op:0:8: {rec}");
+        assert!(rec.contains("dst:8:4") && rec.contains("src1:12:4"), "{rec}");
+        // 推荐的 --layout 字符串必须能直接被 VmWordLayout::parse_spec 原样解析回环！
+        let parsed = VmWordLayout::parse_spec(&rec).expect("recommended_layout 必须可直接传给 --layout");
+        assert_eq!(parsed.op.lsb, 0);
+        assert_eq!(parsed.op.width, 8);
+        assert_eq!(parsed.fields.len(), 2);
     }
 }

@@ -803,7 +803,7 @@ impl Default for StringScanOptions {
     fn default() -> Self {
         Self {
             min_len: 4,
-            max_len: 512,
+            max_len: 2048,
             min_seq: None,
             max_seq: None,
             include_writes: true,
@@ -823,6 +823,7 @@ pub struct TraceStringHit {
     pub value: String,
     pub encoding: &'static str,
     pub byte_len: usize,
+    pub truncated: bool,
     pub addr: u64,
     pub first_seq: u32,
     pub last_seq: u32,
@@ -1048,6 +1049,7 @@ fn record_string_hit(
     value: String,
     encoding: &'static str,
     byte_len: usize,
+    truncated: bool,
     addr: u64,
     span_meta: ResolvedMeta,
     min_seq: Option<u32>,
@@ -1070,6 +1072,7 @@ fn record_string_hit(
     let key = (value.clone(), encoding);
     if let Some(existing) = acc.get_mut(&key) {
         existing.hit_count += 1;
+        existing.truncated |= truncated;
         if span_meta.first_seq < existing.first_seq {
             existing.first_seq = span_meta.first_seq;
             existing.first_pc = span_meta.first_pc;
@@ -1087,6 +1090,7 @@ fn record_string_hit(
                 value,
                 encoding,
                 byte_len,
+                truncated,
                 addr,
                 first_seq: span_meta.first_seq,
                 last_seq: span_meta.last_seq,
@@ -1135,9 +1139,14 @@ fn scan_contiguous_segment(
         let start_i = i;
         let mut char_count = 0usize;
         let mut has_non_ascii = false;
-        while i < n && (i - start_i) < max_len {
+        let mut hit_max_len = false;
+        while i < n {
             let b = bytes[i];
             if is_ascii_printable_byte(b) {
+                if (i - start_i) + 1 > max_len {
+                    hit_max_len = true;
+                    break;
+                }
                 i += 1;
                 char_count += 1;
                 continue;
@@ -1152,10 +1161,14 @@ fn scan_contiguous_segment(
                 } else {
                     4
                 };
-                if (i - start_i) + width <= max_len && rem.len() >= width {
+                if rem.len() >= width {
                     if let Ok(s) = std::str::from_utf8(&rem[..width]) {
                         if let Some(ch) = s.chars().next() {
                             if !ch.is_control() && ch != '\u{FFFD}' {
+                                if (i - start_i) + width > max_len {
+                                    hit_max_len = true;
+                                    break;
+                                }
                                 i += width;
                                 char_count += 1;
                                 has_non_ascii = true;
@@ -1177,6 +1190,7 @@ fn scan_contiguous_segment(
                     s.to_string(),
                     enc,
                     byte_len,
+                    hit_max_len,
                     start_addr.wrapping_add(start_i as u64),
                     span_meta,
                     opts.min_seq,
@@ -1196,10 +1210,15 @@ fn scan_contiguous_segment(
             while j + 1 < n {
                 let start_j = j;
                 let mut chars = String::new();
-                while j + 1 < n && chars.len() < max_len {
+                let mut hit_max_len = false;
+                while j + 1 < n {
                     let lo = bytes[j];
                     let hi = bytes[j + 1];
                     if hi == 0 && is_ascii_printable_byte(lo) {
+                        if chars.len() >= max_len {
+                            hit_max_len = true;
+                            break;
+                        }
                         chars.push(lo as char);
                         j += 2;
                     } else {
@@ -1214,6 +1233,7 @@ fn scan_contiguous_segment(
                         chars,
                         "utf16le",
                         byte_len,
+                        hit_max_len,
                         start_addr.wrapping_add(start_j as u64),
                         span_meta,
                         opts.min_seq,
@@ -1620,8 +1640,9 @@ pub fn format_strings_report(
             })
             .collect();
         let rel = resolver.format_rel_and_sym(h.first_pc);
+        let trunc_tag = if h.truncated { " [truncated]" } else { "" };
         out.push_str(&format!(
-            "  [{i:03}] #{:<7} pc=0x{:016x}{} addr=0x{:016x} [{:<7}|{:<10}|{:>3}B|x{:<3}] \"{escaped}\"\n",
+            "  [{i:03}] #{:<7} pc=0x{:016x}{} addr=0x{:016x} [{:<7}|{:<10}|{:>3}B|x{:<3}] \"{escaped}\"{trunc_tag}\n",
             h.first_seq, h.first_pc, rel, h.addr, h.encoding, h.source, h.byte_len, h.hit_count
         ));
     }
@@ -2637,4 +2658,216 @@ pub fn identify_trace_functions(
         },
         resolver,
     ))
+}
+
+/// ARM64 Linux / Android 系统调用号 -> 标准名称映射
+pub fn arm64_linux_syscall_name(nr: u64) -> Option<&'static str> {
+    match nr {
+        17 => Some("getcwd"),
+        23 => Some("dup"),
+        24 => Some("dup3"),
+        25 => Some("fcntl"),
+        29 => Some("ioctl"),
+        34 => Some("mkdirat"),
+        35 => Some("unlinkat"),
+        43 => Some("statfs"),
+        44 => Some("fstatfs"),
+        48 => Some("faccessat"),
+        56 => Some("openat"),
+        57 => Some("close"),
+        59 => Some("pipe2"),
+        61 => Some("getdents64"),
+        62 => Some("lseek"),
+        63 => Some("read"),
+        64 => Some("write"),
+        65 => Some("readv"),
+        66 => Some("writev"),
+        67 => Some("pread64"),
+        68 => Some("pwrite64"),
+        78 => Some("readlinkat"),
+        79 => Some("newfstatat"),
+        80 => Some("fstat"),
+        93 => Some("exit"),
+        94 => Some("exit_group"),
+        96 => Some("set_tid_address"),
+        98 => Some("futex"),
+        101 => Some("nanosleep"),
+        113 => Some("clock_gettime"),
+        114 => Some("clock_getres"),
+        115 => Some("clock_nanosleep"),
+        122 => Some("sched_setaffinity"),
+        123 => Some("sched_getaffinity"),
+        124 => Some("sched_yield"),
+        129 => Some("kill"),
+        130 => Some("tkill"),
+        131 => Some("tgkill"),
+        132 => Some("sigaltstack"),
+        134 => Some("rt_sigaction"),
+        135 => Some("rt_sigprocmask"),
+        139 => Some("rt_sigreturn"),
+        160 => Some("uname"),
+        166 => Some("umask"),
+        167 => Some("prctl"),
+        169 => Some("gettimeofday"),
+        172 => Some("getpid"),
+        173 => Some("getppid"),
+        174 => Some("getuid"),
+        175 => Some("geteuid"),
+        176 => Some("getgid"),
+        177 => Some("getegid"),
+        178 => Some("gettid"),
+        179 => Some("sysinfo"),
+        198 => Some("socket"),
+        200 => Some("bind"),
+        203 => Some("connect"),
+        206 => Some("sendto"),
+        207 => Some("recvfrom"),
+        214 => Some("brk"),
+        215 => Some("munmap"),
+        216 => Some("mremap"),
+        220 => Some("clone"),
+        221 => Some("execve"),
+        222 => Some("mmap"),
+        226 => Some("mprotect"),
+        233 => Some("madvise"),
+        260 => Some("wait4"),
+        261 => Some("prlimit64"),
+        270 => Some("process_vm_readv"),
+        276 => Some("renameat2"),
+        278 => Some("getrandom"),
+        279 => Some("memfd_create"),
+        291 => Some("statx"),
+        435 => Some("clone3"),
+        437 => Some("openat2"),
+        _ => None,
+    }
+}
+
+/// 将 `SVC #0` 的 `X8` 系统调用号与常见参数格式化为内联可读标注（例如 `SYS_openat("/proc/self/exe")`）
+pub fn format_svc_inline<F>(
+    nr: u64,
+    args: &[Option<u64>; 6],
+    ret_x0: Option<u64>,
+    mut read_cstr: F,
+) -> String
+where
+    F: FnMut(u64) -> Option<String>,
+{
+    let name = arm64_linux_syscall_name(nr)
+        .map(|s| format!("SYS_{s}"))
+        .unwrap_or_else(|| format!("SYS_#{nr}"));
+    let fmt_opt = |v: Option<u64>| match v {
+        Some(x) => format!("0x{x:x}"),
+        None => "?".to_string(),
+    };
+    let arg_desc = match nr {
+        // 路径在 X1 的 *at 系统调用：精确区分第 3/4 参数语义
+        56 | 35 => {
+            let path = args[1]
+                .and_then(&mut read_cstr)
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or_else(|| fmt_opt(args[1]));
+            format!("{path}, flags={}", fmt_opt(args[2]))
+        }
+        34 | 48 => {
+            let path = args[1]
+                .and_then(&mut read_cstr)
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or_else(|| fmt_opt(args[1]));
+            format!("{path}, mode={}", fmt_opt(args[2]))
+        }
+        78 => {
+            let path = args[1]
+                .and_then(&mut read_cstr)
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or_else(|| fmt_opt(args[1]));
+            format!("{path}, buf={}, len={}", fmt_opt(args[2]), fmt_opt(args[3]))
+        }
+        79 => {
+            let path = args[1]
+                .and_then(&mut read_cstr)
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or_else(|| fmt_opt(args[1]));
+            format!("{path}, statbuf={}, flags={}", fmt_opt(args[2]), fmt_opt(args[3]))
+        }
+        437 => {
+            let path = args[1]
+                .and_then(&mut read_cstr)
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or_else(|| fmt_opt(args[1]));
+            format!("{path}, how={}", fmt_opt(args[2]))
+        }
+        // 路径在 X0 的系统调用
+        43 | 221 => {
+            let path = args[0]
+                .and_then(&mut read_cstr)
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or_else(|| fmt_opt(args[0]));
+            path
+        }
+        // read / write / pread64 / pwrite64
+        63 | 64 | 67 | 68 => format!(
+            "fd={}, buf={}, len={}",
+            fmt_opt(args[0]),
+            fmt_opt(args[1]),
+            fmt_opt(args[2])
+        ),
+        // close / fstat
+        57 | 80 => format!("fd={}", fmt_opt(args[0])),
+        // clock_gettime(clk_id, tp)
+        113 => format!("clk={}, tp={}", fmt_opt(args[0]), fmt_opt(args[1])),
+        // gettimeofday(tv, tz)
+        169 => format!("tv={}", fmt_opt(args[0])),
+        // getrandom(buf, len, flags)
+        278 => format!(
+            "buf={}, len={}, flags={}",
+            fmt_opt(args[0]),
+            fmt_opt(args[1]),
+            fmt_opt(args[2])
+        ),
+        // tgkill(tgid, tid, sig)
+        131 => format!(
+            "tgid={}, tid={}, sig={}",
+            args[0].map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            args[1].map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            args[2].map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+        ),
+        // rt_sigaction(sig, act, oldact)
+        134 => format!(
+            "sig={}, act={}",
+            args[0].map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            fmt_opt(args[1])
+        ),
+        // mmap / mprotect / munmap
+        222 => format!(
+            "addr={}, len={}, prot={}",
+            fmt_opt(args[0]),
+            fmt_opt(args[1]),
+            fmt_opt(args[2])
+        ),
+        226 => format!(
+            "addr={}, len={}, prot={}",
+            fmt_opt(args[0]),
+            fmt_opt(args[1]),
+            fmt_opt(args[2])
+        ),
+        215 => format!("addr={}, len={}", fmt_opt(args[0]), fmt_opt(args[1])),
+        // prctl(option, arg2)
+        167 => format!("opt={}, arg2={}", fmt_opt(args[0]), fmt_opt(args[1])),
+        // 无参查询类
+        172..=178 => String::new(),
+        _ => format!("x0={}, x1={}", fmt_opt(args[0]), fmt_opt(args[1])),
+    };
+    let ret_part = match ret_x0 {
+        Some(r) => {
+            let signed = r as i64;
+            if (-4095..0).contains(&signed) {
+                format!(" = {signed}")
+            } else {
+                format!(" = 0x{r:x}")
+            }
+        }
+        None => String::new(),
+    };
+    format!("{name}({arg_desc}){ret_part}")
 }

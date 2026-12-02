@@ -4,10 +4,44 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use runidbg_arm64_emu_tracer::tracer::{
-    decode_instruction_with_options, format_ascii_hint, format_strings_report,
-    parse_elf_source_spec, BinaryTracer, ElfSymbolSource, FuncIdentifyOptions, FuncSortBy,
-    StringScanOptions, StringSortBy, SymbolResolver, TraceReader,
+    batch_diff_traces, decode_instruction_with_options, format_ascii_hint, format_strings_report,
+    format_svc_inline, parse_elf_source_spec, BatchDiffByteClass, BatchDiffOptions, BinaryTracer,
+    ElfSymbolSource, FuncIdentifyOptions, FuncSortBy, StringScanOptions, StringSortBy,
+    SymbolResolver, TraceReader,
 };
+
+/// 零外部依赖的 RFC 8259 JSON 字符串转义（保证 `--no-default-features` 下所有 `--json` 输出照常可用）
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt_u64_hex(v: Option<u64>) -> String {
+    match v {
+        Some(x) => format!("\"0x{x:x}\""),
+        None => "null".to_string(),
+    }
+}
+
+fn json_opt_str(s: Option<&str>) -> String {
+    match s {
+        Some(v) => json_str(v),
+        None => "null".to_string(),
+    }
+}
 
 fn parse_u64_hex_or_dec(s: &str) -> Result<u64> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -16,6 +50,42 @@ fn parse_u64_hex_or_dec(s: &str) -> Result<u64> {
         s.parse::<u64>()
             .with_context(|| format!("无效的十进制数: {s}"))
     }
+}
+
+/// 解析 PC 规格：支持绝对地址（`0x7050100628`）、主模块相对偏移（`+0x100628`）或具名模块偏移（`liboecsec_ov.so+0x100628`）
+fn resolve_pc_spec(raw: &str, reader: &TraceReader, explicit_base: Option<u64>) -> Result<u64> {
+    let s = raw.trim();
+    if let Some(off_str) = s.strip_prefix('+') {
+        let off = parse_u64_hex_or_dec(off_str.trim())?;
+        let base = explicit_base
+            .or_else(|| reader.archive_base_addr())
+            .or_else(|| reader.modules().first().map(|m| m.base))
+            .unwrap_or(0);
+        if base == 0 {
+            bail!("使用相对偏移 `{raw}` 时无法确定模块基址，请同时传入 --base <hex>");
+        }
+        return Ok(base.wrapping_add(off));
+    }
+    if let Some((lib_pat, off_str)) = s.rsplit_once('+') {
+        let lib = lib_pat.trim();
+        let off = parse_u64_hex_or_dec(off_str.trim())?;
+        // 两遍匹配：优先精确匹配模块全路径或 basename，避免 `libfoo_ext.so` 遮蔽 `libfoo.so`
+        if let Some(m) = reader
+            .modules()
+            .iter()
+            .find(|m| m.name == lib || m.basename() == lib)
+            .or_else(|| reader.modules().iter().find(|m| m.name.contains(lib)))
+        {
+            return Ok(m.base.wrapping_add(off));
+        }
+        if reader.modules().is_empty() {
+            if let Some(base) = explicit_base {
+                return Ok(base.wrapping_add(off));
+            }
+        }
+        bail!("未在轨迹模块表中找到 `{lib}`（请检查模块名或改用 `+0x...` 搭配 `--base`）");
+    }
+    parse_u64_hex_or_dec(s)
 }
 
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
@@ -113,26 +183,29 @@ fn print_usage() {
            runidbg-cli tape info <file.rtape>                                                 查看 .rtape 磁带检查点、时间轴事件与压缩统计\n\
            runidbg-cli asm \"<insns>\" [--pc <hex>]                                             使用内置 good64 汇编器将 ARM64 汇编转为机器码并反汇编校验\n\
            runidbg-cli init-types [dir]                                                       生成 runidbg.d.ts 类型声明\n\
-           runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--skip N] [--limit N]\n\
+           runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--seq-range <start>..<end>] [--skip N] [--limit N]\n\
            runidbg-cli search|find <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--val <hex>] [--addr <hex> [--len N]] [--pc <hex>]\n\
                      [--ascii <text>] [--bytes <hex>] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--limit N]\n\
            runidbg-cli strings <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--min-len N] [--max-len N]\n\
                      [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--utf16] [--filter <text>] [--sort seq|hits|len] [--limit N]\n\
            runidbg-cli funcs <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--seq-range <start>..<end>]\n\
                      [--min-calls N] [--min-insns N] [--sort insns|calls|seq|addr] [--limit|--top N]\n\
+           runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
            runidbg-cli mem <trace.idx> --addr <hex> --len <N> [--at <seq>] [--ext <trace.ext>] [--hex|--hexdump|--out <file.bin>]\n\
            runidbg-cli diff <a.idx> <b.idx> [--ext-a <a.ext>] [--ext-b <b.ext>] [--base <hex>] [--limit N]\n\
                      [--target-addr <hex> [--len N] [--max-insns N]]\n\
+           runidbg-cli batch-diff <dir-or-traces...> [--pc <+0xoff|lib+0xoff|0xaddr>] [--buf <x0:x1|x0:64>] [--input|--output] [--len N] [--exact-len N] [--json]\n\
+           runidbg-cli triage <dir-or-traces...> [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
            runidbg-cli taint <trace.idx> [--ext <trace.ext>] [--mode <forward|backward>] (--addr <hex> [--len N] | --reg <x0>)\n\
-                     [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--max-insns N] [--limit N] [--base <hex>] [--no-mem-index] [--track-sp]\n\
+                     [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--max-insns N] [--limit N] [--base <hex>] [--no-mem-index] [--track-sp] [--json]\n\
            runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>)\n\
-                     [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--fn <name>] [--no-simplify] [--smt2] [--out <slice.c>]\n\
-           runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--bc-reg <x23>] [--bc-deref]\n\
+                     [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--verify-trace <ref.rtrace>] [--fn <name>] [--no-simplify] [--smt2] [--out <slice.c>]\n\
+           runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref]\n\
                      [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8]\n\
-                     [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--limit N] [--max-insns N]\n\
-           runidbg-cli stats <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--top N]\n\
-           runidbg-cli calltree <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--max-depth N] [--min-insns N]\n\
-           runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
+                     [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--elf <lib.so[@base]>] [--limit N] [--max-insns N] [--json]\n\
+           runidbg-cli stats <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
+           runidbg-cli calltree <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--max-depth N] [--min-insns N] [--json]\n\
+           runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
            runidbg-cli ui <trace.idx|.rtrace|file.rtape> [--ext <trace.ext>] [--base <hex>] [--listen 127.0.0.1:8088] [--open]\n\
            runidbg-cli export-ida <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
            runidbg-cli export-bn  <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
@@ -1025,13 +1098,14 @@ fn taint_command(args: &[String]) -> Result<()> {
     let mut target_reg: Option<String> = None;
     let mut anchor_idx: Option<usize> = None;
     let mut min_idx: Option<usize> = None;
-    let mut stop_at_pcs: Vec<u64> = Vec::new();
+    let mut stop_at_pc_specs: Vec<String> = Vec::new();
     let mut stop_mem_ranges: Vec<(u64, usize)> = Vec::new();
     let mut max_insns: usize = 0;
     let mut limit: usize = 256;
     let mut base_addr: u64 = 0;
     let mut track_mem_index = true;
     let mut track_sp = false;
+    let mut json_out = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1071,7 +1145,7 @@ fn taint_command(args: &[String]) -> Result<()> {
             }
             "--stop-at-pc" => {
                 let v = take_flag_value(args, &mut i, "taint", "--stop-at-pc")?;
-                stop_at_pcs.push(parse_u64_hex_or_dec(v)?);
+                stop_at_pc_specs.push(v.to_string());
             }
             "--stop-mem" => {
                 let v = take_flag_value(args, &mut i, "taint", "--stop-mem")?;
@@ -1095,6 +1169,10 @@ fn taint_command(args: &[String]) -> Result<()> {
             }
             "--track-sp" => {
                 track_sp = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
                 i += 1;
             }
             other => bail!("taint 未知参数: {other}"),
@@ -1123,10 +1201,15 @@ fn taint_command(args: &[String]) -> Result<()> {
     }
     let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
     warn_if_missing_ext(&reader, &idx_path);
+    let explicit_base = (base_addr != 0).then_some(base_addr);
     if base_addr == 0 {
         if let Some(saved_base) = reader.archive_base_addr() {
             base_addr = saved_base;
         }
+    }
+    let mut stop_at_pcs: Vec<u64> = Vec::with_capacity(stop_at_pc_specs.len());
+    for spec in &stop_at_pc_specs {
+        stop_at_pcs.push(resolve_pc_spec(spec, &reader, explicit_base)?);
     }
     let opts = runidbg_arm64_emu_tracer::tracer::TaintOptions {
         anchor_idx,
@@ -1143,12 +1226,75 @@ fn taint_command(args: &[String]) -> Result<()> {
         "backward" | "bwd" | "slice" => reader.taint_backward(&seed, &opts),
         other => bail!("无效的 --mode `{other}`（支持 forward / backward）"),
     };
-    print!("{}", report.format_summary(base_addr));
+    if json_out {
+        println!("{}", format_taint_json(&report, base_addr));
+    } else {
+        print!("{}", report.format_summary(base_addr));
+    }
     Ok(())
 }
 
+fn format_taint_json(
+    report: &runidbg_arm64_emu_tracer::tracer::TaintReport,
+    base_addr: u64,
+) -> String {
+    let origins: Vec<String> = report
+        .origin_annotations
+        .iter()
+        .map(|s| json_str(s))
+        .collect();
+    let regs: Vec<String> = report
+        .tainted_regs
+        .iter()
+        .map(|(n, m)| format!("{{\"reg\":{},\"tag_mask\":\"0x{m:x}\"}}", json_str(n)))
+        .collect();
+    let mems: Vec<String> = report
+        .tainted_mem_ranges
+        .iter()
+        .map(|&(a, l, m)| {
+            format!("{{\"addr\":\"0x{a:x}\",\"len\":{l},\"tag_mask\":\"0x{m:x}\"}}")
+        })
+        .collect();
+    let steps: Vec<String> = report
+        .steps
+        .iter()
+        .map(|st| {
+            let rel = if base_addr != 0 && st.pc >= base_addr {
+                format!("\"0x{:x}\"", st.pc - base_addr)
+            } else {
+                "null".to_string()
+            };
+            let srcs: Vec<String> = st.sources.iter().map(|s| json_str(s)).collect();
+            let dsts: Vec<String> = st.dests.iter().map(|s| json_str(s)).collect();
+            format!(
+                "{{\"idx\":{},\"seq\":{},\"pc\":\"0x{:x}\",\"rel\":{rel},\"asm\":{},\"kind\":{},\"sources\":[{}],\"dests\":[{}],\"value\":{}}}",
+                st.idx,
+                st.seq,
+                st.pc,
+                json_str(&st.asm),
+                json_str(st.kind),
+                srcs.join(","),
+                dsts.join(","),
+                json_opt_u64_hex(st.value),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"mode\":{},\"seed\":{},\"anchor_idx\":{},\"stop_idx\":{},\"scanned_insns\":{},\"origin_annotations\":[{}],\"tainted_regs\":[{}],\"tainted_mem_ranges\":[{}],\"steps\":[{}]}}",
+        json_str(report.mode),
+        json_str(&report.seed_desc),
+        report.anchor_idx,
+        report.stop_idx,
+        report.scanned_insns,
+        origins.join(","),
+        regs.join(","),
+        mems.join(","),
+        steps.join(","),
+    )
+}
+
 fn decompile_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--max-insns N] [--max-steps N] [--fn <name>] [--no-simplify] [--smt2] [--no-mem-index] [--track-sp] [--out <slice.c>]";
+    let usage = "用法: runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--verify-trace <ref.rtrace>] [--max-insns N] [--max-steps N] [--fn <name>] [--no-simplify] [--smt2] [--no-mem-index] [--track-sp] [--out <slice.c>]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1162,6 +1308,8 @@ fn decompile_command(args: &[String]) -> Result<()> {
     let mut target_len: usize = 4;
     let mut target_reg: Option<String> = None;
     let mut opts = runidbg_arm64_emu_tracer::tracer::DecompileOptions::default();
+    let mut stop_at_pc_specs: Vec<String> = Vec::new();
+    let mut ref_trace_paths: Vec<PathBuf> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 1;
@@ -1199,7 +1347,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
             }
             "--stop-at-pc" => {
                 let v = take_flag_value(args, &mut i, "decompile", "--stop-at-pc")?;
-                opts.stop_at_pcs.push(parse_u64_hex_or_dec(v)?);
+                stop_at_pc_specs.push(v.to_string());
             }
             "--stop-mem" => {
                 let v = take_flag_value(args, &mut i, "decompile", "--stop-mem")?;
@@ -1208,6 +1356,15 @@ fn decompile_command(args: &[String]) -> Result<()> {
             "--fold-rodata" => {
                 opts.fold_rodata = true;
                 i += 1;
+            }
+            "--verify-trace" | "--ref-trace" => {
+                let flag = args[i].as_str();
+                ref_trace_paths.push(PathBuf::from(take_flag_value(
+                    args,
+                    &mut i,
+                    "decompile",
+                    flag,
+                )?));
             }
             "--fn" => {
                 opts.function_name =
@@ -1267,7 +1424,26 @@ fn decompile_command(args: &[String]) -> Result<()> {
     }
     let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
     warn_if_missing_ext(&reader, &idx_path);
-    let report = reader.decompile_slice(&seed, &opts);
+    for spec in &stop_at_pc_specs {
+        opts.stop_at_pcs.push(resolve_pc_spec(spec, &reader, None)?);
+    }
+    let mut opened_refs: Vec<(String, TraceReader)> = Vec::with_capacity(ref_trace_paths.len());
+    for rp in &ref_trace_paths {
+        let rext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(rp);
+        let rr = TraceReader::open(rp, rext.as_deref())
+            .with_context(|| format!("打开参考轨迹失败: {}", rp.display()))?;
+        let label = rp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ref")
+            .to_string();
+        opened_refs.push((label, rr));
+    }
+    let ref_slices: Vec<(&str, &TraceReader)> = opened_refs
+        .iter()
+        .map(|(l, r)| (l.as_str(), r))
+        .collect();
+    let report = reader.decompile_slice_with_refs(&seed, &opts, &ref_slices);
     let summary = report.format_summary();
     if let Some(out) = out_path {
         fs::write(&out, &summary)?;
@@ -1286,7 +1462,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
 }
 
 fn vm_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--bc-reg <x23>] [--bc-deref] [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8] [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--limit N] [--max-insns N]";
+    let usage = "用法: runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref] [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8] [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--elf <so>] [--limit N] [--max-insns N] [--json]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1297,10 +1473,13 @@ fn vm_command(args: &[String]) -> Result<()> {
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
     let mut opts = runidbg_arm64_emu_tracer::tracer::VmAnalysisOptions::default();
+    let mut dispatcher_spec: Option<String> = None;
     let mut base_reg_name: Option<String> = None;
     let mut reg_count: usize = 32;
     let mut reg_size: u8 = 8;
     let mut base_addr: u64 = 0;
+    let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
+    let mut json_out = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1309,8 +1488,13 @@ fn vm_command(args: &[String]) -> Result<()> {
                 ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "vm", "--ext")?));
             }
             "--dispatcher" => {
-                let v = take_flag_value(args, &mut i, "vm", "--dispatcher")?;
-                opts.dispatcher_pc = Some(parse_u64_hex_or_dec(v)?);
+                dispatcher_spec = Some(
+                    take_flag_value(args, &mut i, "vm", "--dispatcher")?.to_string(),
+                );
+            }
+            "--merge-by-bcmem" => {
+                opts.merge_by_bcmem = true;
+                i += 1;
             }
             "--bc-reg" => {
                 let v = take_flag_value(args, &mut i, "vm", "--bc-reg")?;
@@ -1387,6 +1571,14 @@ fn vm_command(args: &[String]) -> Result<()> {
                 let v = take_flag_value(args, &mut i, "vm", "--base")?;
                 base_addr = parse_u64_hex_or_dec(v)?;
             }
+            "--elf" => {
+                let spec = take_flag_value(args, &mut i, "vm", "--elf")?;
+                elf_sources.push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
             other => bail!("vm 未知参数: {other}"),
         }
     }
@@ -1413,13 +1605,509 @@ fn vm_command(args: &[String]) -> Result<()> {
     }
     let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
     warn_if_missing_ext(&reader, &idx_path);
+    let explicit_base = (base_addr != 0).then_some(base_addr);
     if base_addr == 0 {
         if let Some(saved_base) = reader.archive_base_addr() {
             base_addr = saved_base;
         }
     }
+    let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
+    for src in &elf_sources {
+        resolver.load_elf(&src.path, src.base_override)?;
+    }
+    if let Some(ref dspec) = dispatcher_spec {
+        opts.dispatcher_pc = Some(resolve_pc_spec(dspec, &reader, explicit_base)?);
+    }
     let report = reader.analyze_vm(&opts);
-    print!("{}", report.format_summary(base_addr));
+    if json_out {
+        println!("{}", format_vm_json(&report, base_addr, &resolver));
+    } else {
+        print!("{}", report.format_summary_with_resolver(base_addr, Some(&resolver)));
+    }
+    Ok(())
+}
+
+fn format_vm_json(
+    report: &runidbg_arm64_emu_tracer::tracer::VmAnalysisReport,
+    base_addr: u64,
+    resolver: &SymbolResolver,
+) -> String {
+    let disps: Vec<String> = report
+        .dispatchers
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"pc\":\"0x{:x}\",\"kind\":{},\"hits\":{},\"unique_handlers\":{},\"score\":{},\"jump_table_base\":{},\"bc_mem\":{}}}",
+                d.pc,
+                json_str(d.kind),
+                d.total_dispatches,
+                d.unique_handlers,
+                d.score,
+                json_opt_u64_hex(d.jump_table_base),
+                json_opt_u64_hex(d.detected_bc_mem_addr),
+            )
+        })
+        .collect();
+    let merged: Vec<String> = report
+        .merged_dispatchers
+        .iter()
+        .map(|&p| format!("\"0x{p:x}\""))
+        .collect();
+    let rec_base = match &report.recommended_base_reg {
+        Some((r, sz, hits)) => format!(
+            "{{\"reg\":{},\"size\":{sz},\"hits\":{hits}}}",
+            json_str(r)
+        ),
+        None => "null".to_string(),
+    };
+    let handlers: Vec<String> = report
+        .handlers
+        .iter()
+        .map(|h| {
+            let ops: Vec<String> = h.opcodes.iter().map(|o| o.to_string()).collect();
+            format!(
+                "{{\"handler_pc\":\"0x{:x}\",\"opcodes\":[{}],\"hits\":{},\"avg_arm64\":{:.1},\"first_idx\":{}}}",
+                h.handler_pc,
+                ops.join(","),
+                h.hit_count,
+                h.avg_arm64_insns(),
+                h.first_trace_idx,
+            )
+        })
+        .collect();
+    let steps: Vec<String> = report
+        .steps
+        .iter()
+        .map(|st| {
+            let exits: Vec<String> = st
+                .vm_exits
+                .iter()
+                .map(|ex| {
+                    let sym = if ex.target_pc != 0 {
+                        let s = resolver.format_rel_and_sym(ex.target_pc);
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    } else {
+                        None
+                    };
+                    format!(
+                        "{{\"idx\":{},\"kind\":{},\"target_pc\":\"0x{:x}\",\"symbol\":{},\"detail\":{},\"ret_x0\":{}}}",
+                        ex.trace_idx,
+                        json_str(ex.kind),
+                        ex.target_pc,
+                        json_opt_str(sym.as_deref()),
+                        json_opt_str(ex.detail.as_deref()),
+                        json_opt_u64_hex(ex.ret_x0),
+                    )
+                })
+                .collect();
+            let diffs: Vec<String> = st
+                .reg_diffs
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{{\"reg\":{},\"old\":{},\"new\":\"0x{:x}\"}}",
+                        d.reg_index,
+                        json_opt_u64_hex(d.old_val),
+                        d.new_val
+                    )
+                })
+                .collect();
+            let rel_h = if base_addr != 0 && st.handler_pc >= base_addr {
+                format!("\"0x{:x}\"", st.handler_pc - base_addr)
+            } else {
+                "null".to_string()
+            };
+            format!(
+                "{{\"step\":{},\"idx\":{},\"dispatcher_pc\":\"0x{:x}\",\"handler_pc\":\"0x{:x}\",\"handler_rel\":{rel_h},\"arm64_insns\":{},\"bc_pc\":{},\"raw_word\":{},\"table_opcode\":{},\"reg_diffs\":[{}],\"vm_exits\":[{}]}}",
+                st.step,
+                st.trace_idx,
+                st.dispatcher_pc,
+                st.handler_pc,
+                st.arm64_insns,
+                json_opt_u64_hex(st.bc_pc),
+                json_opt_u64_hex(st.raw_word),
+                st.table_opcode.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                diffs.join(","),
+                exits.join(","),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"scanned_insns\":{},\"selected_dispatcher\":{},\"merged_dispatchers\":[{}],\"detected_bc_reg\":{},\"detected_bc_mem_addr\":{},\"recommended_base_reg\":{rec_base},\"recommended_layout\":{},\"total_vm_steps\":{},\"dispatchers\":[{}],\"handlers\":[{}],\"steps\":[{}]}}",
+        report.scanned_insns,
+        json_opt_u64_hex(report.selected_dispatcher),
+        merged.join(","),
+        json_opt_str(report.detected_bc_reg.as_deref()),
+        json_opt_u64_hex(report.detected_bc_mem_addr),
+        json_opt_str(report.recommended_layout.as_deref()),
+        report.total_vm_steps,
+        disps.join(","),
+        handlers.join(","),
+        steps.join(","),
+    )
+}
+
+fn batch_diff_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli batch-diff <dir-or-trace1> [trace2 ...] [--pc <+0xoff|lib+0xoff|0xaddr>] [--buf <x0:x1|x0:64>] [--input|--output] [--len N] [--exact-len N] [--json]";
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        if args.is_empty() {
+            bail!("{usage}");
+        }
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let mut trace_paths: Vec<PathBuf> = Vec::new();
+    let mut opts = BatchDiffOptions::default();
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pc" => {
+                let v = take_flag_value(args, &mut i, "batch-diff", "--pc")?;
+                // 完整保留模块名与相对偏移标记，交由 batch_diff_traces 在每份轨迹的模块表中按 ASLR 独立解析
+                let raw = v.trim();
+                if let Some(off) = raw.strip_prefix('+') {
+                    opts.align_pc = Some(parse_u64_hex_or_dec(off.trim())?);
+                    opts.align_module = None;
+                    opts.align_is_relative = true;
+                } else if let Some((lib, off)) = raw.rsplit_once('+') {
+                    let lib_t = lib.trim();
+                    opts.align_pc = Some(parse_u64_hex_or_dec(off.trim())?);
+                    opts.align_module = (!lib_t.is_empty()).then(|| lib_t.to_string());
+                    opts.align_is_relative = true;
+                } else {
+                    opts.align_pc = Some(parse_u64_hex_or_dec(raw)?);
+                    opts.align_module = None;
+                    opts.align_is_relative = false;
+                }
+            }
+            "--buf" => {
+                let v = take_flag_value(args, &mut i, "batch-diff", "--buf")?;
+                if let Some((ptr_s, len_s)) = v.split_once(':') {
+                    let preg = runidbg_arm64_emu_tracer::tracer::parse_gpr_slot(ptr_s.trim())
+                        .ok_or_else(|| anyhow::anyhow!("无效的 --buf 指针寄存器: {ptr_s}"))?;
+                    opts.buf_ptr_reg = Some(preg);
+                    if let Some(lreg) = runidbg_arm64_emu_tracer::tracer::parse_gpr_slot(len_s.trim())
+                    {
+                        opts.buf_len_reg = Some(lreg);
+                    } else {
+                        let clen = parse_u64_hex_or_dec(len_s.trim())? as usize;
+                        opts.exact_len = Some(clen);
+                    }
+                } else {
+                    let preg = runidbg_arm64_emu_tracer::tracer::parse_gpr_slot(v.trim())
+                        .ok_or_else(|| anyhow::anyhow!("无效的 --buf 寄存器: {v}"))?;
+                    opts.buf_ptr_reg = Some(preg);
+                }
+            }
+            "--input" => {
+                opts.align_input = true;
+                i += 1;
+            }
+            "--output" => {
+                opts.align_input = false;
+                i += 1;
+            }
+            "--len" => {
+                let v = take_flag_value(args, &mut i, "batch-diff", "--len")?;
+                opts.max_len = v.parse().context("无效的 --len 值")?;
+            }
+            "--exact-len" => {
+                let v = take_flag_value(args, &mut i, "batch-diff", "--exact-len")?;
+                opts.exact_len = Some(v.parse().context("无效的 --exact-len 值")?);
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => bail!("batch-diff 未知参数: {other}"),
+            path_arg => {
+                let p = PathBuf::from(path_arg);
+                if p.is_dir() {
+                    let mut dir_files: Vec<PathBuf> = fs::read_dir(&p)?
+                        .filter_map(|e| e.ok().map(|x| x.path()))
+                        .filter(|x| {
+                            x.extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| matches!(e, "rtrace" | "idx"))
+                        })
+                        .collect();
+                    dir_files.sort();
+                    trace_paths.extend(dir_files);
+                } else {
+                    trace_paths.push(p);
+                }
+                i += 1;
+            }
+        }
+    }
+    if trace_paths.len() < 2 {
+        bail!("batch-diff 至少需要 2 份轨迹文件（当前 {} 份）", trace_paths.len());
+    }
+    let mut opened: Vec<(String, TraceReader)> = Vec::with_capacity(trace_paths.len());
+    for p in &trace_paths {
+        let ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(p);
+        let reader = TraceReader::open(p, ext.as_deref())
+            .with_context(|| format!("打开轨迹失败: {}", p.display()))?;
+        let label = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("trace")
+            .to_string();
+        opened.push((label, reader));
+    }
+    let borrowed: Vec<(String, &TraceReader)> =
+        opened.iter().map(|(l, r)| (l.clone(), r)).collect();
+    let report = batch_diff_traces(&borrowed, &opts);
+    if json_out {
+        let bufs: Vec<String> = report
+            .per_trace_buffers
+            .iter()
+            .map(|(l, a, b)| {
+                let hex: String = b
+                    .iter()
+                    .map(|x| x.map(|v| format!("{v:02x}")).unwrap_or_else(|| "??".into()))
+                    .collect();
+                format!(
+                    "{{\"label\":{},\"addr\":\"0x{a:x}\",\"len\":{},\"hex\":{}}}",
+                    json_str(l),
+                    b.len(),
+                    json_str(&hex)
+                )
+            })
+            .collect();
+        let bstats: Vec<String> = report
+            .bytes
+            .iter()
+            .map(|bs| {
+                let vals: Vec<String> = bs
+                    .values
+                    .iter()
+                    .map(|v| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into()))
+                    .collect();
+                let step_json = match bs.class {
+                    BatchDiffByteClass::Monotonic { step, .. } => step.to_string(),
+                    _ => "null".to_string(),
+                };
+                format!(
+                    "{{\"offset\":{},\"class\":{},\"step\":{step_json},\"values\":[{}]}}",
+                    bs.offset,
+                    json_str(bs.class.tag()),
+                    vals.join(",")
+                )
+            })
+            .collect();
+        println!(
+            "{{\"align_kind\":{},\"aligned_pc\":{},\"aligned_len\":{},\"const_count\":{},\"mono_count\":{},\"enum_count\":{},\"dyn_count\":{},\"buffers\":[{}],\"bytes\":[{}]}}",
+            json_str(report.align_kind),
+            json_opt_u64_hex(report.aligned_pc),
+            report.aligned_len,
+            report.const_count,
+            report.mono_count,
+            report.enum_count,
+            report.dyn_count,
+            bufs.join(","),
+            bstats.join(",")
+        );
+    } else {
+        print!("{}", report.format_summary());
+    }
+    Ok(())
+}
+
+fn triage_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli triage <dir-or-trace...> [--base <hex>] [--elf <so>] [--top N] [--json]";
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        if args.is_empty() {
+            bail!("{usage}");
+        }
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let mut trace_paths: Vec<PathBuf> = Vec::new();
+    let mut base_addr: u64 = 0;
+    let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
+    let mut top_n: usize = usize::MAX;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => {
+                base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "triage", "--base")?)?;
+            }
+            "--elf" => {
+                let spec = take_flag_value(args, &mut i, "triage", "--elf")?;
+                elf_sources.push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            "--top" => {
+                top_n = take_flag_value(args, &mut i, "triage", "--top")?
+                    .parse()
+                    .context("无效的 --top 值")?;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => bail!("triage 未知参数: {other}"),
+            path_arg => {
+                let p = PathBuf::from(path_arg);
+                if p.is_dir() {
+                    let mut dir_files: Vec<PathBuf> = fs::read_dir(&p)?
+                        .filter_map(|e| e.ok().map(|x| x.path()))
+                        .filter(|x| {
+                            x.extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| matches!(e, "rtrace" | "idx"))
+                        })
+                        .collect();
+                    dir_files.sort();
+                    trace_paths.extend(dir_files);
+                } else {
+                    trace_paths.push(p);
+                }
+                i += 1;
+            }
+        }
+    }
+    if trace_paths.is_empty() {
+        bail!("未找到任何 .rtrace / .idx 轨迹文件");
+    }
+
+    struct TriageRow {
+        file: String,
+        size_bytes: u64,
+        insns: usize,
+        unique_pcs: usize,
+        ext_events: usize,
+        svc_count: usize,
+        cryptos: Vec<String>,
+        note: Option<String>,
+    }
+
+    let mut rows: Vec<TriageRow> = Vec::with_capacity(trace_paths.len());
+    let _ = (base_addr, &elf_sources);
+    for p in &trace_paths {
+        let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let file = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("trace")
+            .to_string();
+        let ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(p);
+        let reader = match TraceReader::open(p, ext.as_deref()) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("[warn] triage 跳过无法读取的轨迹 `{}`: {err}", p.display());
+                continue;
+            }
+        };
+        let mut uniq_pcs = std::collections::HashSet::new();
+        let mut svc_count = 0usize;
+        for idx in 0..reader.len() {
+            if let Some(rec) = reader.get(idx) {
+                uniq_pcs.insert(rec.pc);
+                if rec.opcode == 0xd400_0001 {
+                    svc_count += 1;
+                }
+            }
+        }
+        let groups = reader.scan_crypto();
+        let mut cryptos: Vec<String> = groups
+            .into_iter()
+            .map(|g| format!("{}(x{})", g.algorithm, g.hit_count))
+            .collect();
+        cryptos.sort();
+        cryptos.dedup();
+        let note = reader.archive_note().map(str::to_string);
+        rows.push(TriageRow {
+            file,
+            size_bytes,
+            insns: reader.len(),
+            unique_pcs: uniq_pcs.len(),
+            ext_events: reader.ext_len(),
+            svc_count,
+            cryptos,
+            note,
+        });
+    }
+    // 按价值排序：命中密码学 > 指令数 > 文件名
+    rows.sort_by(|a, b| {
+        b.cryptos
+            .len()
+            .cmp(&a.cryptos.len())
+            .then_with(|| b.insns.cmp(&a.insns))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+    let total_traces = rows.len();
+    if rows.len() > top_n {
+        rows.truncate(top_n);
+    }
+
+    if json_out {
+        let items: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let cs: Vec<String> = r.cryptos.iter().map(|c| json_str(c)).collect();
+                format!(
+                    "{{\"file\":{},\"bytes\":{},\"insns\":{},\"unique_pcs\":{},\"ext_events\":{},\"svcs\":{},\"crypto\":[{}],\"note\":{}}}",
+                    json_str(&r.file),
+                    r.size_bytes,
+                    r.insns,
+                    r.unique_pcs,
+                    r.ext_events,
+                    r.svc_count,
+                    cs.join(","),
+                    json_opt_str(r.note.as_deref()),
+                )
+            })
+            .collect();
+        println!(
+            "{{\"total\":{},\"shown\":{},\"traces\":[{}]}}",
+            total_traces,
+            rows.len(),
+            items.join(",")
+        );
+    } else {
+        println!(
+            "# 批量 Trace 分诊汇总 (triage): 共 {} 份轨迹（展示 {} 份）\n",
+            total_traces,
+            rows.len()
+        );
+        println!(
+            "  {:<52} {:>9} {:>7} {:>7} {:>4}  CRYPTO / NOTE",
+            "FILE", "INSNS", "PCs", "EXT", "SVC"
+        );
+        for r in &rows {
+            let mut tags = Vec::new();
+            if !r.cryptos.is_empty() {
+                tags.push(format!("crypto=[{}]", r.cryptos.join(", ")));
+            }
+            if let Some(ref n) = r.note {
+                if let Some(pos) = n.find("absorbed=") {
+                    tags.push(n[pos..].to_string());
+                }
+                if n.contains("NONLOCAL_NATIVE_RETURN") {
+                    tags.push("NONLOCAL_NATIVE_RETURN".to_string());
+                } else if n.contains("status=ERROR") {
+                    tags.push("ERROR".to_string());
+                }
+            }
+            println!(
+                "  {:<52} {:>9} {:>7} {:>7} {:>4}  {}",
+                r.file,
+                r.insns,
+                r.unique_pcs,
+                r.ext_events,
+                r.svc_count,
+                tags.join(" | ")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1565,6 +2253,7 @@ fn strings_command(args: &[String]) -> Result<()> {
     let mut opts = StringScanOptions::default();
     let mut only_writes = false;
     let mut only_reads = false;
+    let mut json_out = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1632,6 +2321,10 @@ fn strings_command(args: &[String]) -> Result<()> {
                 }
                 opts.limit = lim;
             }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
             other => bail!("strings 未知参数: {other}"),
         }
     }
@@ -1654,7 +2347,36 @@ fn strings_command(args: &[String]) -> Result<()> {
         resolver.load_elf(&src.path, src.base_override)?;
     }
     let hits = reader.scan_strings(&opts);
-    print!("{}", format_strings_report(&hits, &resolver, reader.len(), reader.ext_len()));
+    if json_out {
+        let items: Vec<String> = hits
+            .iter()
+            .map(|h| {
+                let sym = resolver.format_rel_and_sym(h.first_pc);
+                format!(
+                    "{{\"value\":{},\"encoding\":{},\"byte_len\":{},\"truncated\":{},\"addr\":\"0x{:x}\",\"first_seq\":{},\"first_pc\":\"0x{:x}\",\"symbol\":{},\"source\":{},\"hits\":{}}}",
+                    json_str(&h.value),
+                    json_str(h.encoding),
+                    h.byte_len,
+                    h.truncated,
+                    h.addr,
+                    h.first_seq,
+                    h.first_pc,
+                    json_str(sym.trim()),
+                    json_str(h.source),
+                    h.hit_count
+                )
+            })
+            .collect();
+        println!(
+            "{{\"total_insns\":{},\"total_ext\":{},\"count\":{},\"strings\":[{}]}}",
+            reader.len(),
+            reader.ext_len(),
+            hits.len(),
+            items.join(",")
+        );
+    } else {
+        print!("{}", format_strings_report(&hits, &resolver, reader.len(), reader.ext_len()));
+    }
     Ok(())
 }
 
@@ -1733,6 +2455,116 @@ fn funcs_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn regs_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]";
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        if args.is_empty() {
+            bail!("{usage}");
+        }
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let idx_path = PathBuf::from(&args[0]);
+    let mut ext_path: Option<PathBuf> = None;
+    let mut at_idx: Option<usize> = None;
+    let mut base_addr: u64 = 0;
+    let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
+    let mut json_out = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ext" => {
+                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "regs", "--ext")?));
+            }
+            "--at" => {
+                at_idx = Some(
+                    take_flag_value(args, &mut i, "regs", "--at")?
+                        .parse()
+                        .context("无效的 --at 序号")?,
+                );
+            }
+            "--base" => {
+                base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "regs", "--base")?)?;
+            }
+            "--elf" => {
+                let spec = take_flag_value(args, &mut i, "regs", "--elf")?;
+                elf_sources.push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other => bail!("regs 未知参数: {other}"),
+        }
+    }
+    let target = at_idx.ok_or_else(|| anyhow::anyhow!("regs 必须指定 --at <seq>"))?;
+    if ext_path.is_none() {
+        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
+    }
+    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    warn_if_missing_ext(&reader, &idx_path);
+    if base_addr == 0 {
+        if let Some(saved) = reader.archive_base_addr() {
+            base_addr = saved;
+        }
+    }
+    let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
+    for src in &elf_sources {
+        resolver.load_elf(&src.path, src.base_override)?;
+    }
+    let eff_idx = target.min(reader.len().saturating_sub(1));
+    let (regs, pc_opt) = reader.reconstruct_regs_at(eff_idx);
+    let pc = pc_opt.unwrap_or(0);
+    let asm = reader
+        .get(eff_idx)
+        .map(|rec| decode_instruction_with_options(rec.pc, rec.opcode, None, false))
+        .unwrap_or_default();
+    if json_out {
+        let mut rfields = Vec::with_capacity(32);
+        for (idx, val) in regs.iter().enumerate() {
+            let name = if idx == 31 {
+                "SP".to_string()
+            } else {
+                format!("X{idx}")
+            };
+            rfields.push(format!("\"{name}\":{}", json_opt_u64_hex(*val)));
+        }
+        println!(
+            "{{\"idx\":{},\"pc\":\"0x{:x}\",\"symbol\":{},\"asm\":{},\"regs\":{{{}}}}}",
+            eff_idx,
+            pc,
+            json_str(resolver.format_rel_and_sym(pc).trim()),
+            json_str(&asm),
+            rfields.join(",")
+        );
+    } else {
+        println!(
+            "# 寄存器完整快照 @ #{:06} pc=0x{:016x}{} | {}",
+            eff_idx,
+            pc,
+            resolver.format_rel_and_sym(pc),
+            asm
+        );
+        for row in 0..16 {
+            let i0 = row * 2;
+            let i1 = row * 2 + 1;
+            let fmt_slot = |idx: usize| -> String {
+                let name = if idx == 31 {
+                    "SP ".to_string()
+                } else {
+                    format!("X{idx:<2}")
+                };
+                match regs[idx] {
+                    Some(v) => format!("{name} = 0x{v:016x}"),
+                    None => format!("{name} = <unknown>         "),
+                }
+            };
+            println!("  {}    {}", fmt_slot(i0), fmt_slot(i1));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let raw_args: Vec<String> = env::args().collect();
     let mut log_level: Option<String> = None;
@@ -1782,6 +2614,9 @@ fn main() -> Result<()> {
         "tape" => return tape_command(&args[2..]),
         "asm" => return asm_command(&args[2..]),
         "diff" => return diff_command(&args[2..]),
+        "batch-diff" => return batch_diff_command(&args[2..]),
+        "triage" => return triage_command(&args[2..]),
+        "regs" => return regs_command(&args[2..]),
         "taint" => return taint_command(&args[2..]),
         "decompile" => return decompile_command(&args[2..]),
         "vm" => return vm_command(&args[2..]),
@@ -1816,7 +2651,7 @@ fn main() -> Result<()> {
     let mut only_writes = false;
     let mut only_reads = false;
     let mut include_hle = true;
-    let mut pc_filter: Option<u64> = None;
+    let mut pc_filter_spec: Option<String> = None;
     let mut ascii_filter: Option<String> = None;
     let mut bytes_filter: Option<Vec<u8>> = None;
     let mut base_addr: u64 = 0;
@@ -1826,6 +2661,7 @@ fn main() -> Result<()> {
     let mut max_depth: usize = 4;
     let mut min_insns: usize = 1000;
     let mut out_path: Option<PathBuf> = None;
+    let mut json_out = false;
 
     let mut i = 3;
     while i < args.len() {
@@ -1894,9 +2730,7 @@ fn main() -> Result<()> {
                 i += 1;
             }
             "--pc" => {
-                pc_filter = Some(parse_u64_hex_or_dec(take_flag_value(
-                    &args, &mut i, cmd, "--pc",
-                )?)?);
+                pc_filter_spec = Some(take_flag_value(&args, &mut i, cmd, "--pc")?.to_string());
             }
             "--ascii" => {
                 ascii_filter = Some(take_raw_flag_value(&args, &mut i, cmd, "--ascii")?.to_string());
@@ -1937,6 +2771,10 @@ fn main() -> Result<()> {
             "--out" => {
                 out_path = Some(PathBuf::from(take_flag_value(&args, &mut i, cmd, "--out")?));
             }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
             other => bail!("未知参数: {other}"),
         }
     }
@@ -1947,11 +2785,16 @@ fn main() -> Result<()> {
 
     let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
     warn_if_missing_ext(&reader, &idx_path);
+    let explicit_base = (base_addr != 0).then_some(base_addr);
     if base_addr == 0 {
         if let Some(saved_base) = reader.archive_base_addr() {
             base_addr = saved_base;
         }
     }
+    let pc_filter = match pc_filter_spec {
+        Some(ref spec) => Some(resolve_pc_spec(spec, &reader, explicit_base)?),
+        None => None,
+    };
 
     let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
     for src in &elf_sources {
@@ -1967,18 +2810,104 @@ fn main() -> Result<()> {
                 reader.ext_len(),
                 resolver.modules().len()
             );
-            let end = reader.len().min(skip.saturating_add(limit));
-            for idx in skip..end {
+            let start = min_seq.unwrap_or(skip).min(reader.len());
+            let range_end = max_seq
+                .map(|m| m.saturating_add(1).min(reader.len()))
+                .unwrap_or_else(|| reader.len());
+            let end = range_end.min(start.saturating_add(limit));
+
+            // 若打印窗口内含 `svc #0`，前向维护 X0..X8 并按需精确重建 C 字符串以自动内联翻译系统调用与路径参数
+            let has_svc_in_window = (start..end)
+                .any(|idx| reader.get(idx).is_some_and(|r| r.opcode == 0xd400_0001));
+            let mut live_regs: [Option<u64>; 32] = if has_svc_in_window {
+                reader.reconstruct_regs_at(start).0
+            } else {
+                [None; 32]
+            };
+
+            for idx in start..end {
                 if let Some(rec) = reader.get(idx) {
                     let pc = rec.pc;
                     let op = rec.opcode;
                     let deltas = reader.reg_deltas_for(idx);
                     let primary = deltas.first().copied();
+                    let svc_suffix = if op == 0xd400_0001 {
+                        if let Some(nr) = live_regs[8] {
+                            let sargs = [
+                                live_regs[0],
+                                live_regs[1],
+                                live_regs[2],
+                                live_regs[3],
+                                live_regs[4],
+                                live_regs[5],
+                            ];
+                            // 当返回值与入口 X0 相同（如 clock_gettime(0, tp) -> 0）时，reg_deltas 无 X0 变化，回退 live_regs[0]
+                            let next_contiguous = reader
+                                .get(idx + 1)
+                                .is_some_and(|n| n.seq_low32 == rec.seq_low32.wrapping_add(1));
+                            let ret_x0 = deltas
+                                .iter()
+                                .find(|&&(r, _)| r == 0)
+                                .map(|&(_, v)| v)
+                                .or_else(|| next_contiguous.then_some(live_regs[0]).flatten());
+                            let svc_seq = rec.seq_low32;
+                            let decoded = format_svc_inline(nr, &sargs, ret_x0, |addr| {
+                                if addr < 0x1000 || !reader.has_ext() {
+                                    return None;
+                                }
+                                let snap =
+                                    reader.reconstruct_mem_with_reads_at(addr, 128, svc_seq, false);
+                                let mut buf = Vec::with_capacity(64);
+                                for mb in snap {
+                                    let Some(b) = mb else {
+                                        break;
+                                    };
+                                    if b == 0 {
+                                        break;
+                                    }
+                                    if !(0x20..=0x7e).contains(&b) {
+                                        return None;
+                                    }
+                                    buf.push(b);
+                                }
+                                (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
+                            });
+                            format!(" ; [SVC] {decoded}")
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "#{idx:06}{} {}",
+                        "#{idx:06}{} {}{svc_suffix}",
                         format_rel(pc),
                         decode_instruction_with_options(pc, op, primary, show_opcode)
                     );
+                    if has_svc_in_window {
+                        let next_rec = reader.get(idx + 1);
+                        let next_gap = next_rec
+                            .is_some_and(|n| n.seq_low32 != rec.seq_low32.wrapping_add(1));
+                        if next_gap {
+                            live_regs = [None; 32];
+                        } else {
+                            if let Some(nr) = next_rec {
+                                let mask = nr.reg_diff_mask;
+                                if mask != 0 {
+                                    for (r, slot) in live_regs.iter_mut().enumerate() {
+                                        if (mask & (1u32 << r)) != 0 {
+                                            *slot = None;
+                                        }
+                                    }
+                                }
+                            }
+                            for &(rid, val) in &deltas {
+                                if (rid as usize) < 32 {
+                                    live_regs[rid as usize] = Some(val);
+                                }
+                            }
+                        }
+                    }
                     for &(reg_id, reg_val) in deltas.iter().skip(1) {
                         let name = if reg_id == 31 {
                             "SP".to_string()
@@ -2170,75 +3099,147 @@ fn main() -> Result<()> {
                 .iter()
                 .filter(|n| n.depth <= max_depth && (n.depth == 0 || n.insn_count() >= min_insns))
                 .collect();
-            println!(
-                "# 时间轴调用树: 总指令={} | 总调用节点={} | 显示={} (max_depth={}, min_insns={})",
-                reader.len(),
-                nodes.len(),
-                filtered.len(),
-                max_depth,
-                min_insns
-            );
-            for node in filtered {
-                let indent = "  ".repeat(node.depth);
-                let cnt = node.insn_count();
-                let pct = (cnt as f64) * 100.0 / (total as f64);
-                let caller_str = if node.caller_pc != 0 {
-                    format!(" <- from 0x{:016x}{}", node.caller_pc, format_rel(node.caller_pc))
-                } else {
-                    String::new()
-                };
+            if json_out {
+                let items: Vec<String> = filtered
+                    .iter()
+                    .map(|n| {
+                        let cnt = n.insn_count();
+                        let pct = (cnt as f64) * 100.0 / (total as f64);
+                        let sym = format_rel(n.target_pc);
+                        format!(
+                            "{{\"depth\":{},\"start_idx\":{},\"end_idx\":{},\"insns\":{},\"pct\":{pct:.2},\"target_pc\":\"0x{:x}\",\"symbol\":{},\"caller_pc\":\"0x{:x}\"}}",
+                            n.depth,
+                            n.start_idx,
+                            n.end_idx,
+                            cnt,
+                            n.target_pc,
+                            json_str(sym.trim()),
+                            n.caller_pc
+                        )
+                    })
+                    .collect();
                 println!(
-                    "{indent}[#{:07}..#{:07}] {:>8} insns ({:>5.1}%) 0x{:016x}{}{caller_str}",
-                    node.start_idx,
-                    node.end_idx,
-                    cnt,
-                    pct,
-                    node.target_pc,
-                    format_rel(node.target_pc),
+                    "{{\"total_insns\":{},\"total_nodes\":{},\"nodes\":[{}]}}",
+                    reader.len(),
+                    nodes.len(),
+                    items.join(",")
                 );
-            }
-        }
-        "crypto-scan" => {
-            let groups = reader.scan_crypto();
-            println!(
-                "# 密码学特征扫描: 总指令={} | 命中算法窗口={} 个",
-                reader.len(),
-                groups.len()
-            );
-            if groups.is_empty() {
-                println!("  (未检出已知标准密码学常量)");
             } else {
-                for g in groups {
-                    let consts: Vec<String> = g
-                        .distinct_constants
-                        .iter()
-                        .map(|c| format!("0x{c:08x}"))
-                        .collect();
-                    let io_hint = if !g.input_addrs.is_empty() || !g.output_addrs.is_empty() {
-                        let ins: Vec<String> = g
-                            .input_addrs
-                            .iter()
-                            .map(|(a, l)| format!("0x{a:x}[{l}B]"))
-                            .collect();
-                        let outs: Vec<String> = g
-                            .output_addrs
-                            .iter()
-                            .map(|(a, l)| format!("0x{a:x}[{l}B]"))
-                            .collect();
-                        format!(" | in=[{}] out=[{}]", ins.join(", "), outs.join(", "))
+                println!(
+                    "# 时间轴调用树: 总指令={} | 总调用节点={} | 显示={} (max_depth={}, min_insns={})",
+                    reader.len(),
+                    nodes.len(),
+                    filtered.len(),
+                    max_depth,
+                    min_insns
+                );
+                for node in filtered {
+                    let indent = "  ".repeat(node.depth);
+                    let cnt = node.insn_count();
+                    let pct = (cnt as f64) * 100.0 / (total as f64);
+                    let caller_str = if node.caller_pc != 0 {
+                        format!(" <- from 0x{:016x}{}", node.caller_pc, format_rel(node.caller_pc))
                     } else {
                         String::new()
                     };
                     println!(
-                        "  {:<16} [#{:07}..#{:07}] pc=0x{:016x}{} hits={:<4} consts=[{}]{io_hint}",
-                        g.algorithm,
-                        g.start_idx,
-                        g.end_idx,
-                        g.first_pc,
-                        format_rel(g.first_pc),
-                        g.hit_count,
-                        consts.join(", ")
+                        "{indent}[#{:07}..#{:07}] {:>8} insns ({:>5.1}%) 0x{:016x}{}{caller_str}",
+                        node.start_idx,
+                        node.end_idx,
+                        cnt,
+                        pct,
+                        node.target_pc,
+                        format_rel(node.target_pc),
                     );
+                }
+            }
+        }
+        "crypto-scan" => {
+            let groups = reader.scan_crypto();
+            if json_out {
+                let items: Vec<String> = groups
+                    .iter()
+                    .map(|g| {
+                        let consts: Vec<String> = g
+                            .distinct_constants
+                            .iter()
+                            .map(|c| format!("\"0x{c:08x}\""))
+                            .collect();
+                        let ins: Vec<String> = g
+                            .input_addrs
+                            .iter()
+                            .map(|(a, l)| format!("{{\"addr\":\"0x{a:x}\",\"len\":{l}}}"))
+                            .collect();
+                        let outs: Vec<String> = g
+                            .output_addrs
+                            .iter()
+                            .map(|(a, l)| format!("{{\"addr\":\"0x{a:x}\",\"len\":{l}}}"))
+                            .collect();
+                        let sym = format_rel(g.first_pc);
+                        let start_seq = reader.get(g.start_idx).map(|r| r.seq_low32).unwrap_or(g.start_idx as u32);
+                        let end_seq = reader.get(g.end_idx).map(|r| r.seq_low32).unwrap_or(g.end_idx as u32);
+                        format!(
+                            "{{\"algorithm\":{},\"start_idx\":{},\"end_idx\":{},\"start_seq\":{},\"end_seq\":{},\"first_pc\":\"0x{:x}\",\"symbol\":{},\"hits\":{},\"constants\":[{}],\"inputs\":[{}],\"outputs\":[{}]}}",
+                            json_str(g.algorithm),
+                            g.start_idx,
+                            g.end_idx,
+                            start_seq,
+                            end_seq,
+                            g.first_pc,
+                            json_str(sym.trim()),
+                            g.hit_count,
+                            consts.join(","),
+                            ins.join(","),
+                            outs.join(",")
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"total_insns\":{},\"hits\":[{}]}}",
+                    reader.len(),
+                    items.join(",")
+                );
+            } else {
+                println!(
+                    "# 密码学特征扫描: 总指令={} | 命中算法窗口={} 个",
+                    reader.len(),
+                    groups.len()
+                );
+                if groups.is_empty() {
+                    println!("  (未检出已知标准密码学常量)");
+                } else {
+                    for g in groups {
+                        let consts: Vec<String> = g
+                            .distinct_constants
+                            .iter()
+                            .map(|c| format!("0x{c:08x}"))
+                            .collect();
+                        let io_hint = if !g.input_addrs.is_empty() || !g.output_addrs.is_empty() {
+                            let ins: Vec<String> = g
+                                .input_addrs
+                                .iter()
+                                .map(|(a, l)| format!("0x{a:x}[{l}B]"))
+                                .collect();
+                            let outs: Vec<String> = g
+                                .output_addrs
+                                .iter()
+                                .map(|(a, l)| format!("0x{a:x}[{l}B]"))
+                                .collect();
+                            format!(" | in=[{}] out=[{}]", ins.join(", "), outs.join(", "))
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "  {:<16} [#{:07}..#{:07}] pc=0x{:016x}{} hits={:<4} consts=[{}]{io_hint}",
+                            g.algorithm,
+                            g.start_idx,
+                            g.end_idx,
+                            g.first_pc,
+                            format_rel(g.first_pc),
+                            g.hit_count,
+                            consts.join(", ")
+                        );
+                    }
                 }
             }
         }
@@ -2260,23 +3261,54 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            println!(
-                "# Trace 统计: 总指令={total} | 唯一 PC={} | 扩展事件={} | 唯一 BL 目标={}",
-                pc_counts.len(),
-                reader.ext_len(),
-                bl_targets.len()
-            );
             let mut top_bl: Vec<(u64, u64)> = bl_targets.into_iter().collect();
             top_bl.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            println!("\n=== Top {} 热点调用目标 (BL) ===", top_n.min(top_bl.len()));
-            for (addr, cnt) in top_bl.into_iter().take(top_n) {
-                println!("  0x{addr:016x}{}  x{cnt}", format_rel(addr));
-            }
             let mut top_pcs: Vec<(u64, u64)> = pc_counts.into_iter().collect();
             top_pcs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            println!("\n=== Top {} 热点指令地址 (PC) ===", top_n.min(top_pcs.len()));
-            for (addr, cnt) in top_pcs.into_iter().take(top_n) {
-                println!("  0x{addr:016x}{}  x{cnt}", format_rel(addr));
+            if json_out {
+                let bls: Vec<String> = top_bl
+                    .iter()
+                    .take(top_n)
+                    .map(|&(a, c)| {
+                        format!(
+                            "{{\"addr\":\"0x{a:x}\",\"symbol\":{},\"hits\":{c}}}",
+                            json_str(format_rel(a).trim())
+                        )
+                    })
+                    .collect();
+                let pcs: Vec<String> = top_pcs
+                    .iter()
+                    .take(top_n)
+                    .map(|&(a, c)| {
+                        format!(
+                            "{{\"addr\":\"0x{a:x}\",\"symbol\":{},\"hits\":{c}}}",
+                            json_str(format_rel(a).trim())
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"total_insns\":{total},\"unique_pcs\":{},\"ext_events\":{},\"unique_bl_targets\":{},\"top_bl\":[{}],\"top_pcs\":[{}]}}",
+                    top_pcs.len(),
+                    reader.ext_len(),
+                    top_bl.len(),
+                    bls.join(","),
+                    pcs.join(",")
+                );
+            } else {
+                println!(
+                    "# Trace 统计: 总指令={total} | 唯一 PC={} | 扩展事件={} | 唯一 BL 目标={}",
+                    top_pcs.len(),
+                    reader.ext_len(),
+                    top_bl.len()
+                );
+                println!("\n=== Top {} 热点调用目标 (BL) ===", top_n.min(top_bl.len()));
+                for (addr, cnt) in top_bl.into_iter().take(top_n) {
+                    println!("  0x{addr:016x}{}  x{cnt}", format_rel(addr));
+                }
+                println!("\n=== Top {} 热点指令地址 (PC) ===", top_n.min(top_pcs.len()));
+                for (addr, cnt) in top_pcs.into_iter().take(top_n) {
+                    println!("  0x{addr:016x}{}  x{cnt}", format_rel(addr));
+                }
             }
         }
         "export-ida" => {

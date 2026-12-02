@@ -100,6 +100,10 @@ impl HleTraceEvent {
                 "    [HLE {}()] ret=0x{:x} caller=0x{:016x}",
                 self.op, self.src, self.pc
             ),
+            "srand" => format!(
+                "    [HLE srand(seed=0x{:x})] caller=0x{:016x}",
+                self.src, self.pc
+            ),
             "getrandom" | "gettimeofday" | "clock_gettime" => format!(
                 "    [HLE {}()] dst=0x{:016x} len={} val=0x{:x} caller=0x{:016x}",
                 self.op, self.dst, self.len, self.src, self.pc
@@ -332,9 +336,12 @@ pub fn format_ext_record(ext: &ExtRecord) -> String {
                 4 => "getrandom",
                 5 => "gettimeofday",
                 6 => "clock_gettime",
+                7 => "srand",
                 _ => "source",
             };
-            if addr != 0 {
+            if ext.size_or_reg == 7 {
+                format!("    [HLE {tag}] seed=0x{value:016x}")
+            } else if addr != 0 {
                 format!(
                     "    [HLE {tag}] dst=0x{addr:016x} len={} val=0x{value:016x}",
                     ext._pad[0]

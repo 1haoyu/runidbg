@@ -2789,7 +2789,19 @@ where
                     "srand()/srandom() 当前作用于独立确定性 PRNG 桩实现（xorshift64，与 /dev/urandom 隔离，非真 glibc TYPE_3 状态机）；如需特定序列请用 emu.hook.importReplace(\"rand\", ...) 替换"
                 );
             }
-            vfs.seed_libc_rand((x0 as u32) as u64);
+            let seed = (x0 as u32) as u64;
+            vfs.seed_libc_rand(seed);
+            let caller_pc = uc.reg_read(RegisterARM64::LR).unwrap_or(0);
+            let (tramp, _, _) = get_state(uc.get_data_mut());
+            tramp.push_hle_event(crate::tracer::HleOpEvent {
+                kind: crate::tracer::ExtKind::HleSource,
+                subop_or_byte: 7, // srand
+                aux_subop: 0,
+                dst: 0,
+                src: seed,
+                len: 4,
+                caller_pc,
+            });
             0
         }
         HleBuiltin::Arc4RandomBuf => {

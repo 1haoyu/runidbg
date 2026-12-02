@@ -24,9 +24,9 @@ use runidbg_arm64_emu_tracer::tracer::{
     TraceArchivePackOptions, TraceLevel, MAX_HLE_MEM_WRITE_PAYLOAD_BYTES,
 };
 use unicorn_engine::unicorn_const::{uc_error, Arch, HookType, MemType, Mode, Prot};
-use unicorn_engine::{Arm64CpuModel, RegisterARM64, Unicorn};
+use unicorn_engine::{Arm64CpuModel, RegisterARM64, UcHookId, Unicorn};
 
-use crate::config::{ErrorFallbackPolicy, HybridConfig, TraceBackend};
+use crate::config::{ErrorFallbackPolicy, HookFilterSpec, HybridConfig, TraceBackend};
 use crate::inline_hook::InlineHookManager;
 use crate::mem_map::{
     invalidate_host_region_cache, os_page_size, query_host_region, query_host_region_uncached,
@@ -148,6 +148,8 @@ pub struct TraceOutputEvent {
     pub info: TraceArchiveInfo,
     pub escapes: u64,
     pub svc_count: u64,
+    /// 本次外层轨迹执行期间被内部吸收（未单独产出内层 `.rtrace`）的兄弟 Hook 命中计数
+    pub absorbed_hooks: Vec<(String, u64)>,
 }
 
 /// 可插拔 `.rtrace` 输出回调
@@ -169,8 +171,8 @@ pub type ControlPoller = Arc<dyn Fn() -> ControlPollState + Send + Sync>;
 
 /// 热路径控制开关轮询节流间隔（毫秒）：避免高频 Hook 每次触发文件/IPC 访问
 const CONTROL_POLL_INTERVAL_MS: u64 = 200;
-/// 控制文件单次读取最大字节数（仅需容纳 `start`/`stop`/`reset` 等短指令）
-const MAX_CONTROL_FILE_BYTES: usize = 64;
+/// 控制文件单次读取最大字节数（支持 `start`/`stop`/`reset` 及按 Hook 热切换 `probe`/`trace`/`enable`/`disable` 指令）
+const MAX_CONTROL_FILE_BYTES: usize = 256;
 
 /// `SVC #0` 系统调用透传上下文（由 Milestone 2 `android::svc` 实现具体处理器）
 #[derive(Debug, Clone, Copy)]
@@ -210,9 +212,19 @@ pub(crate) struct HookEntry {
     pub(crate) reloc_spans: Vec<runidbg_arm64_emu_tracer::good64::RelocatedSpan>,
     /// 单 Hook 覆盖执行后端（`None` 时继承全局 `HybridConfig::backend`）
     pub(crate) backend_override: Option<TraceBackend>,
+    /// 轻量级入口条件过滤与寄存器去重配置
+    pub(crate) filter: HookFilterSpec,
+    /// `unique_reg` 已见值集合（上限 4096 防内存无限增长，收到 `reset` 控制指令时清空）
+    seen_unique: Mutex<HashSet<u64>>,
     skip_hits: u64,
     max_hits: u64,
     hit_count: AtomicU64,
+    /// 轻量探针模式命中计数（`probe_only == true` 时递增，供状态查询与测试验证）
+    probe_hits: AtomicU64,
+    /// 轻量命中探针模式（支持通过控制文件 `probe <pat>` / `trace <pat>` 运行期热切换）
+    probe_only: AtomicBool,
+    /// 运行期用户热停用标志（支持通过控制文件 `disable <pat>` / `enable <pat>` 切换，独立于卸载用 `disabled`）
+    user_disabled: AtomicBool,
     /// 卸载阶段先置 `true`，令并发在途调用方直接尾跳转回退跳板，彻底消除卸载竞态
     disabled: AtomicBool,
 }
@@ -244,6 +256,11 @@ struct EngineState {
     router_epoch: u64,
     pending_escape: Option<EscapeRequest>,
     fatal_error: Option<String>,
+    /// 当前外层模拟入口 PC（canonical），用于在 Unicorn 中区分自递归与内层兄弟 Hook 吸收
+    current_entry_pc: u64,
+    /// 活跃 Hook 吸收追踪表：`(canonical_target_pc, hook_name)` 与对应命中计数
+    absorbed_targets: Vec<(u64, String)>,
+    absorbed_counts: Vec<u64>,
 }
 
 /// 带底部 `PROT_NONE` Guard Page 的独立 1:1 模拟缓冲（用于模拟栈与 ShadowCallStack）
@@ -334,6 +351,8 @@ struct PooledEngine {
     trace_capacity: usize,
     symbol_cache: HashMap<u64, (Option<String>, u64)>,
     cxa_abort_cache: HashMap<u64, u64>,
+    absorbed_hooks_epoch: u64,
+    absorbed_uc_hooks: Vec<UcHookId>,
 }
 
 impl PooledEngine {
@@ -354,6 +373,9 @@ impl PooledEngine {
             router_epoch: epoch,
             pending_escape: None,
             fatal_error: None,
+            current_entry_pc: 0,
+            absorbed_targets: Vec::new(),
+            absorbed_counts: Vec::new(),
         };
 
         let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, state)
@@ -414,7 +436,56 @@ impl PooledEngine {
             trace_capacity: capacity,
             symbol_cache,
             cxa_abort_cache: HashMap::with_capacity(8),
+            absorbed_hooks_epoch: u64::MAX,
+            absorbed_uc_hooks: Vec::new(),
         })
+    }
+
+    /// 按 `router_epoch` 同步单点 Unicorn Code Hook，统计外层模拟吸收的兄弟 Hook 命中次数
+    /// （单点区间 `[pc, pc]` 对其余基本块零 TCG 开销，且在 `max_insns` 截断后依然精确计数）。
+    fn sync_absorbed_hooks(&mut self, active_hooks: &[Arc<HookEntry>], cur_epoch: u64) {
+        if self.absorbed_hooks_epoch == cur_epoch {
+            return;
+        }
+        for hid in self.absorbed_uc_hooks.drain(..) {
+            let _ = self.uc.remove_hook(hid);
+        }
+        let mut targets: Vec<(u64, String)> = active_hooks
+            .iter()
+            .filter(|h| !h.disabled.load(Ordering::Acquire))
+            .map(|h| (untag_tbi(h.target_pc), h.name.clone()))
+            .collect();
+        targets.sort_by_key(|(pc, _)| *pc);
+        targets.dedup_by_key(|(pc, _)| *pc);
+        let counts_len = targets.len();
+        {
+            let st = self.uc.get_data_mut();
+            st.absorbed_targets = targets.clone();
+            st.absorbed_counts = vec![0; counts_len];
+        }
+        for (idx, (pc, _)) in targets.into_iter().enumerate() {
+            if let Ok(hid) = self.uc.add_code_hook(pc, pc, move |uc, addr, _sz| {
+                let st = uc.get_data_mut();
+                if untag_tbi(addr) != st.current_entry_pc {
+                    if let Some(slot) = st.absorbed_counts.get_mut(idx) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }) {
+                self.absorbed_uc_hooks.push(hid);
+            }
+        }
+        self.absorbed_hooks_epoch = cur_epoch;
+    }
+
+    fn collect_absorbed_hooks(&self) -> Vec<(String, u64)> {
+        let st = self.uc.get_data();
+        st.absorbed_targets
+            .iter()
+            .zip(st.absorbed_counts.iter())
+            .filter(|(_, &cnt)| cnt > 0)
+            .map(|((_, name), &cnt)| (name.clone(), cnt))
+            .collect()
     }
 
     /// 卸载除永久私有缓冲（模拟栈 / SCS）外的全部动态页映射与 Shadow Page `Arc` 引用，
@@ -531,6 +602,7 @@ pub(crate) enum NativeHleKind {
     Memset,
     Bzero,
     Rand,
+    Srand,
     Arc4Random,
     Arc4RandomBuf,
     Lrand48,
@@ -569,6 +641,7 @@ pub(crate) fn classify_symbol_name(raw_sym: &str) -> (CxaGuardOp, Option<NativeH
         "memset" | "memset_chk" | "platform_memset" => Some(NativeHleKind::Memset),
         "bzero" | "platform_bzero" => Some(NativeHleKind::Bzero),
         "rand" | "random" => Some(NativeHleKind::Rand),
+        "srand" | "srandom" | "srand48" => Some(NativeHleKind::Srand),
         "arc4random" => Some(NativeHleKind::Arc4Random),
         "arc4random_buf" => Some(NativeHleKind::Arc4RandomBuf),
         "lrand48" => Some(NativeHleKind::Lrand48),
@@ -1133,8 +1206,12 @@ pub struct HybridRuntime {
     saw_local_control: AtomicBool,
     /// 是否曾经观测到远端 Companion 控制文件存在
     saw_remote_control: AtomicBool,
-    /// 上一次执行 `reset` 指令时的文件修改戳（防止同一份 `reset` 文件每 200ms 反复清零计数）
+    /// 上一次执行 `reset` 指令时的文件修改戳+内容指纹（防止同一份 `reset` 文件每 200ms 反复清零计数）
     last_reset_stamp: AtomicU64,
+    /// 上一次应用单 Hook 热控制指令（`probe`/`trace`/`enable`/`disable`）时的文件戳+内容指纹
+    last_hook_ctrl_sig: AtomicU64,
+    /// 当前生效的单 Hook 热控制规则快照（用于重放到稍后 `dlopen` / `RegisterNatives` 延迟挂载的 Hook）
+    active_hook_overrides: RwLock<Vec<ControlDirective>>,
 }
 
 static GLOBAL_RUNTIME: OnceLock<HybridRuntime> = OnceLock::new();
@@ -1162,6 +1239,8 @@ impl HybridRuntime {
             saw_local_control: AtomicBool::new(false),
             saw_remote_control: AtomicBool::new(false),
             last_reset_stamp: AtomicU64::new(0),
+            last_hook_ctrl_sig: AtomicU64::new(0),
+            active_hook_overrides: RwLock::new(Vec::new()),
         }
     }
 
@@ -1180,6 +1259,10 @@ impl HybridRuntime {
         self.saw_local_control.store(false, Ordering::Release);
         self.saw_remote_control.store(false, Ordering::Release);
         self.last_reset_stamp.store(0, Ordering::Release);
+        self.last_hook_ctrl_sig.store(0, Ordering::Release);
+        if let Ok(mut ov) = self.active_hook_overrides.write() {
+            ov.clear();
+        }
         self.last_control_poll_ms.store(0, Ordering::Release);
         self.set_control_file(custom_ctrl);
     }
@@ -1225,8 +1308,59 @@ impl HybridRuntime {
         if let Ok(map) = self.hooks.read() {
             for entry in map.values() {
                 entry.hit_count.fetch_min(entry.skip_hits, Ordering::AcqRel);
+                entry.probe_hits.store(0, Ordering::Release);
+                if let Ok(mut seen) = entry.seen_unique.lock() {
+                    seen.clear();
+                }
             }
         }
+    }
+
+    /// 读取指定 Hook 在轻量探针模式下的命中次数（主要用于状态观测与单元测试）
+    pub fn hook_probe_hits(&self, hook_id: u64) -> u64 {
+        self.hooks
+            .read()
+            .ok()
+            .and_then(|m| m.get(&hook_id).map(|e| e.probe_hits.load(Ordering::Acquire)))
+            .unwrap_or(0)
+    }
+
+    /// 运行期按名称子串（或 `"*"` 匹配全部）热切换 Hook 模式（`probe_only = true` 为仅探针，`false` 为全量录制）
+    pub fn set_hooks_probe_mode(&self, pattern: &str, probe_only: bool) -> usize {
+        let mut matched = 0usize;
+        if let Ok(map) = self.hooks.read() {
+            for entry in map.values() {
+                if hook_name_matches_pattern(&entry.name, pattern) {
+                    let prev = entry.probe_only.swap(probe_only, Ordering::AcqRel);
+                    if prev && !probe_only {
+                        // 从 probe 切回 trace 时顺手重置该 Hook 命中计数与去重集合，确保立刻产出轨迹
+                        entry.hit_count.fetch_min(entry.skip_hits, Ordering::AcqRel);
+                        if let Ok(mut seen) = entry.seen_unique.lock() {
+                            seen.clear();
+                        }
+                    } else if !prev && probe_only {
+                        // 从 trace 切回 probe 时顺手清零 probe_hits，避免显式 max_hits 探针被旧计数静默拦截
+                        entry.probe_hits.store(0, Ordering::Release);
+                    }
+                    matched += 1;
+                }
+            }
+        }
+        matched
+    }
+
+    /// 运行期按名称子串（或 `"*"` 匹配全部）热启用/停用 Hook
+    pub fn set_hooks_enabled(&self, pattern: &str, enabled: bool) -> usize {
+        let mut matched = 0usize;
+        if let Ok(map) = self.hooks.read() {
+            for entry in map.values() {
+                if hook_name_matches_pattern(&entry.name, pattern) {
+                    entry.user_disabled.store(!enabled, Ordering::Release);
+                    matched += 1;
+                }
+            }
+        }
+        matched
     }
 
     /// 设置本地控制开关文件路径（例如 `<app_cache>/runidbg/control`）
@@ -1311,70 +1445,154 @@ impl HybridRuntime {
     }
 
     fn poll_recording_switch_inner(&self) {
-        // 1. 优先读取本地可读控制文件（零 IPC 延迟）
         let local_path = self
             .control_file_path
             .read()
             .ok()
             .and_then(|g| g.clone());
-        if let Some((stamp, content)) = local_path.as_deref().and_then(read_local_control_file) {
-            self.saw_local_control.store(true, Ordering::Release);
-            self.apply_present_directive(stamp, &content);
-            return;
-        }
-        // 本地文件消失：若此前曾由本地控制文件接管，则回退默认态并继续检查远端
-        let local_was_seen = self.saw_local_control.swap(false, Ordering::AcqRel);
-
-        // 2. 查询 Root Companion 远端通道（如 /data/adb/runidbg/control）
+        let local_snap = local_path.as_deref().and_then(read_local_control_file);
         let poller = self.control_poller.read().ok().and_then(|g| g.clone());
-        match poller.map(|f| f()) {
-            Some(ControlPollState::Present { stamp, content }) => {
+        let remote_state = poller.map(|f| f());
+
+        match (local_snap, remote_state) {
+            (Some((ls, lc)), Some(ControlPollState::Present { stamp: rs, content: rc })) => {
+                self.saw_local_control.store(true, Ordering::Release);
                 self.saw_remote_control.store(true, Ordering::Release);
-                self.apply_present_directive(stamp, &content);
-            }
-            Some(ControlPollState::Busy) => {
-                // Companion 忙或已断连：若本地文件刚被删除仍回退默认态，否则保持当前状态不变
-                if local_was_seen {
-                    self.last_reset_stamp.store(0, Ordering::Release);
-                    self.set_recording(!self.config().start_paused);
+                // 两端控制文件均存在时按较新 mtime 择优，避免旧的 app_cache/control 永久遮蔽 Root control
+                if rs != 0 && (ls == 0 || rs > ls) {
+                    self.apply_present_directive(rs, &rc);
+                } else {
+                    self.apply_present_directive(ls, &lc);
                 }
             }
-            Some(ControlPollState::Absent) | None => {
+            (Some((ls, lc)), remote_other) => {
+                self.saw_local_control.store(true, Ordering::Release);
+                if matches!(remote_other, Some(ControlPollState::Absent) | None) {
+                    self.saw_remote_control.store(false, Ordering::Release);
+                }
+                self.apply_present_directive(ls, &lc);
+            }
+            (None, Some(ControlPollState::Present { stamp: rs, content: rc })) => {
+                self.saw_local_control.store(false, Ordering::Release);
+                self.saw_remote_control.store(true, Ordering::Release);
+                self.apply_present_directive(rs, &rc);
+            }
+            (None, Some(ControlPollState::Busy)) => {
+                let local_was_seen = self.saw_local_control.swap(false, Ordering::AcqRel);
+                if local_was_seen && !self.saw_remote_control.load(Ordering::Acquire) {
+                    self.clear_control_file_state();
+                }
+            }
+            (None, Some(ControlPollState::Absent) | None) => {
+                let local_was_seen = self.saw_local_control.swap(false, Ordering::AcqRel);
                 let remote_was_seen = self.saw_remote_control.swap(false, Ordering::AcqRel);
                 if local_was_seen || remote_was_seen {
-                    self.last_reset_stamp.store(0, Ordering::Release);
-                    self.set_recording(!self.config().start_paused);
+                    self.clear_control_file_state();
                 }
             }
         }
     }
 
+    fn clear_control_file_state(&self) {
+        self.last_reset_stamp.store(0, Ordering::Release);
+        self.last_hook_ctrl_sig.store(0, Ordering::Release);
+        if let Ok(mut ov) = self.active_hook_overrides.write() {
+            ov.clear();
+        }
+        // 同步还原全部已挂载 Hook 的 probe_only / user_disabled 到 config.json 默认值，避免控制文件删除后脑裂
+        if let Ok(map) = self.hooks.read() {
+            for entry in map.values() {
+                entry
+                    .probe_only
+                    .store(entry.filter.probe_only, Ordering::Release);
+                entry.user_disabled.store(false, Ordering::Release);
+            }
+        }
+        self.set_recording(!self.config().start_paused);
+    }
+
     fn apply_present_directive(&self, stamp: u64, content: &str) {
-        match parse_control_directive(content) {
-            ControlDirective::Start => {
-                self.set_recording(true);
-            }
-            ControlDirective::Stop => {
-                self.set_recording(false);
-            }
-            ControlDirective::ResetAndStart => {
-                let effective_stamp = if stamp != 0 {
-                    stamp
-                } else {
-                    fnv1a_u64(content.as_bytes()).max(1)
-                };
-                let prev = self
-                    .last_reset_stamp
-                    .swap(effective_stamp, Ordering::AcqRel);
-                if prev != effective_stamp {
-                    self.reset_hit_counts();
-                    crate::android::log_info(
-                        "recording switch -> RESET hit_counts + ON (control)",
-                    );
+        let directives = parse_control_directives(content);
+        if directives.is_empty() {
+            return;
+        }
+        let content_hash = fnv1a_u64(content.as_bytes()).max(1);
+        let sig = if stamp != 0 {
+            stamp ^ content_hash.rotate_left(17)
+        } else {
+            content_hash
+        }
+        .max(1);
+        let hook_ctrl_is_new = self.last_hook_ctrl_sig.load(Ordering::Acquire) != sig;
+        let new_hook_overrides: Vec<ControlDirective> = directives
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d,
+                    ControlDirective::SetHookMode { .. } | ControlDirective::SetHookEnabled { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        let saw_hook_ctrl = !new_hook_overrides.is_empty();
+        // 先写入 active_hook_overrides 再遍历 self.hooks，关闭与并发 install_hook_with_options 的竞态窗口
+        if saw_hook_ctrl && hook_ctrl_is_new {
+            if let Ok(mut ov) = self.active_hook_overrides.write() {
+                if ov.len() + new_hook_overrides.len() > 32 {
+                    let drop_n = ((ov.len() + new_hook_overrides.len()) - 32).min(ov.len());
+                    ov.drain(0..drop_n);
                 }
-                self.set_recording(true);
+                ov.extend(new_hook_overrides);
             }
-            ControlDirective::Unknown => {}
+            self.last_hook_ctrl_sig.store(sig, Ordering::Release);
+        } else if !saw_hook_ctrl {
+            self.last_hook_ctrl_sig.store(0, Ordering::Release);
+        }
+
+        let mut saw_reset = false;
+        for dir in directives {
+            match dir {
+                ControlDirective::Start => {
+                    self.set_recording(true);
+                }
+                ControlDirective::Stop => {
+                    self.set_recording(false);
+                }
+                ControlDirective::ResetAndStart => {
+                    saw_reset = true;
+                    let prev = self.last_reset_stamp.swap(sig, Ordering::AcqRel);
+                    if prev != sig {
+                        self.reset_hit_counts();
+                        crate::android::log_info(
+                            "recording switch -> RESET hit_counts + ON (control)",
+                        );
+                    }
+                    self.set_recording(true);
+                }
+                ControlDirective::SetHookMode {
+                    pattern,
+                    probe_only,
+                } => {
+                    if hook_ctrl_is_new {
+                        let n = self.set_hooks_probe_mode(&pattern, probe_only);
+                        crate::android::log_info(&format!(
+                            "hook control -> mode={} pattern=`{pattern}` matched={n}",
+                            if probe_only { "probe" } else { "trace" }
+                        ));
+                    }
+                }
+                ControlDirective::SetHookEnabled { pattern, enabled } => {
+                    if hook_ctrl_is_new {
+                        let n = self.set_hooks_enabled(&pattern, enabled);
+                        crate::android::log_info(&format!(
+                            "hook control -> enabled={enabled} pattern=`{pattern}` matched={n}"
+                        ));
+                    }
+                }
+            }
+        }
+        if !saw_reset {
+            self.last_reset_stamp.store(0, Ordering::Release);
         }
     }
 
@@ -1437,9 +1655,34 @@ impl HybridRuntime {
         target_is_jit: bool,
         backend_override: Option<TraceBackend>,
     ) -> Result<u64, String> {
+        self.install_hook_with_options(
+            name,
+            target_pc,
+            module_base,
+            max_hits,
+            target_is_jit,
+            backend_override,
+            HookFilterSpec::default(),
+        )
+    }
+
+    /// 安装单个目标函数 Inline Hook（完整选项：单 Hook 后端覆写 + 轻量级寄存器过滤/去重）
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_hook_with_options(
+        &self,
+        name: impl Into<String>,
+        target_pc: u64,
+        module_base: u64,
+        max_hits: Option<u64>,
+        target_is_jit: bool,
+        backend_override: Option<TraceBackend>,
+        filter: HookFilterSpec,
+    ) -> Result<u64, String> {
         let hook_id = self.next_hook_id.fetch_add(1, Ordering::Relaxed);
         let cfg_snap = self.config();
-        let effective_max_hits = max_hits.unwrap_or(cfg_snap.max_hits as u64);
+        let effective_max_hits = max_hits
+            .or_else(|| filter.max_hits.map(|m| m as u64))
+            .unwrap_or(cfg_snap.max_hits as u64);
         let effective_skip_hits = cfg_snap.skip_hits as u64;
 
         let mut mgr = self
@@ -1456,9 +1699,31 @@ impl HybridRuntime {
                 router.register_shadow_page(*page, Arc::clone(pristine));
             }
         }
+        let hook_name = name.into();
+        let mut initial_probe_only = filter.probe_only;
+        let mut initial_user_disabled = false;
+        // 重放当前生效的热控制规则，确保预置控制文件与延迟 `dlopen` / `RegisterNatives` 挂载的 Hook 立即生效
+        if let Ok(ov) = self.active_hook_overrides.read() {
+            for dir in ov.iter() {
+                match dir {
+                    ControlDirective::SetHookMode {
+                        pattern,
+                        probe_only,
+                    } if hook_name_matches_pattern(&hook_name, pattern) => {
+                        initial_probe_only = *probe_only;
+                    }
+                    ControlDirective::SetHookEnabled { pattern, enabled }
+                        if hook_name_matches_pattern(&hook_name, pattern) =>
+                    {
+                        initial_user_disabled = !*enabled;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let entry = Arc::new(HookEntry {
             hook_id,
-            name: name.into(),
+            name: hook_name,
             target_pc: prepared.target_pc,
             module_base,
             fallback_addr: prepared.fallback_addr,
@@ -1466,9 +1731,14 @@ impl HybridRuntime {
             fallback_len: prepared.fallback_len,
             reloc_spans: prepared.reloc_spans.clone(),
             backend_override,
+            filter,
+            seen_unique: Mutex::new(HashSet::new()),
             skip_hits: effective_skip_hits,
             max_hits: effective_max_hits,
             hit_count: AtomicU64::new(0),
+            probe_hits: AtomicU64::new(0),
+            probe_only: AtomicBool::new(initial_probe_only),
+            user_disabled: AtomicBool::new(initial_user_disabled),
             disabled: AtomicBool::new(false),
         });
         if let Ok(mut map) = self.hooks.write() {
@@ -1589,8 +1859,58 @@ impl HybridRuntime {
             let _poll_guard = ActiveHookGuard::enter();
             self.poll_recording_switch();
         }
-        if !self.is_recording() {
+        if !self.is_recording() || entry.user_disabled.load(Ordering::Acquire) {
             return entry.fallback_addr;
+        }
+
+        // 无状态寄存器过滤（纯寄存器运算，零重入风险）
+        if !entry.filter.matches_clauses(&ctx.x) {
+            return entry.fallback_addr;
+        }
+        // 内存/字符串入口触发过滤（需访问宿主页/pipe2，加 ActiveHookGuard 重入防护避免 Hook libc/malloc 时无限递归）
+        if !entry.filter.mem_clauses.is_empty() || entry.filter.str_contains.is_some() {
+            if is_thread_reentrant_or_in_cxa_init() {
+                return entry.fallback_addr;
+            }
+            let _filter_guard = ActiveHookGuard::enter();
+            if !matches_host_memory_filters(&entry.filter, &ctx.x) {
+                return entry.fallback_addr;
+            }
+        }
+
+        // 轻量命中探针模式（`"mode": "probe"` 或运行期控制指令 `probe <pat>`）：
+        // 在 trace 配额之前独立处理，既不消耗 `hit_count`，也不受默认 `max_hits=4` 静默截断；
+        // 仅当单 Hook 显式配置了 `filter.max_hits > 0` 时对 `probe_hits` 做上限保护，并全程持有 ActiveHookGuard 防递归重入。
+        if entry.probe_only.load(Ordering::Acquire) {
+            if is_thread_reentrant_or_in_cxa_init() {
+                return entry.fallback_addr;
+            }
+            let _probe_guard = ActiveHookGuard::enter();
+            if let Some(probe_cap) = entry.filter.max_hits.filter(|&m| m > 0) {
+                let mut cur = entry.probe_hits.load(Ordering::Relaxed);
+                loop {
+                    if cur >= probe_cap as u64 {
+                        return entry.fallback_addr;
+                    }
+                    match entry.probe_hits.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            let probe_seq = cur + 1;
+                            emit_probe_log(&entry, ctx, probe_seq);
+                            return entry.fallback_addr;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            } else {
+                let probe_seq = entry.probe_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                emit_probe_log(&entry, ctx, probe_seq);
+                return entry.fallback_addr;
+            }
         }
 
         // 无锁热路径快退：超出 skip_hits + max_hits 配额后不再克隆 HybridConfig 或做原子 RMW
@@ -1612,11 +1932,56 @@ impl HybridRuntime {
             return entry.fallback_addr;
         }
 
-        // 原子申请配额（CAS 避免超出配额时无效递增）
+        // 先处理 `skip_hits` 阶段（在 `unique_reg` 去重登记之前，避免被跳过的首次调用污染 `seen_unique` 导致后续永远不录）
+        if entry.skip_hits > 0 {
+            let mut cur = entry.hit_count.load(Ordering::Relaxed);
+            while cur < entry.skip_hits {
+                match entry.hit_count.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if !cfg.skip_reentrant || is_process_mte_enabled() {
+                            return entry.fallback_addr;
+                        }
+                        let _active_guard = ActiveHookGuard::enter();
+                        execute_native_fallback_call(ctx, entry.fallback_addr);
+                        return 0;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        // 有状态寄存器取值去重（如 `unique_reg: "w2"` 仅录未见过的 cmd_id）：
+        // 若该取值已录制过或达到 4096 槽位上限，直接原生回退且不消耗 hit_count 配额。
+        let unique_inserted = if let Some(ureg) = entry.filter.unique_reg {
+            let key_val = ureg.read_from(&ctx.x);
+            let is_new = entry
+                .seen_unique
+                .lock()
+                .map(|mut seen| seen.len() < 4096 && seen.insert(key_val))
+                .unwrap_or(false);
+            if !is_new {
+                return entry.fallback_addr;
+            }
+            Some(key_val)
+        } else {
+            None
+        };
+
+        // 原子申请配额（CAS 避免超出配额时无效递增；若并发抢占配额失败则回滚 `seen_unique` 避免永久吞掉该键值）
         let prev_hits = if total_budget > 0 {
             let mut cur = entry.hit_count.load(Ordering::Relaxed);
             loop {
                 if cur >= total_budget {
+                    if let Some(kv) = unique_inserted {
+                        if let Ok(mut seen) = entry.seen_unique.lock() {
+                            seen.remove(&kv);
+                        }
+                    }
                     return entry.fallback_addr;
                 }
                 match entry.hit_count.compare_exchange_weak(
@@ -1632,20 +1997,7 @@ impl HybridRuntime {
         } else {
             entry.hit_count.fetch_add(1, Ordering::Relaxed)
         };
-
-        // 命中 skip_hits（例如跳过首次调用的 C++ 静态初始化）：
-        // - 当关闭 skip_reentrant 或当前进程启用了硬件 MTE（`prctl(PR_GET_TAGGED_ADDR_CTRL)` 检测）时，
-        //   直接零栈帧尾跳回原函数（完整保留 C++ 异常展开、longjmp、>256B 栈参及 Android 15 Stack MTE 颗粒标签）；
-        // - 否则在持有 ActiveHookGuard 的前提下原生调用 fallback_addr，阻止该次首调内部的嵌套重入进入 Unicorn。
-        if prev_hits < entry.skip_hits {
-            if !cfg.skip_reentrant || is_process_mte_enabled() {
-                return entry.fallback_addr;
-            }
-            let _active_guard = ActiveHookGuard::enter();
-            execute_native_fallback_call(ctx, entry.fallback_addr);
-            return 0;
-        }
-        let hit_index = (prev_hits - entry.skip_hits) + 1;
+        let hit_index = prev_hits.saturating_sub(entry.skip_hits) + 1;
 
         let trace_level = cfg.trace_level;
         let trace_capacity = if cfg.max_insns == 0 {
@@ -1772,6 +2124,7 @@ impl HybridRuntime {
         svc_count: u64,
         status: TraceFlushStatus<'_>,
     ) {
+        let absorbed = pooled.collect_absorbed_hooks();
         self.flush_tracer_to_sink(
             &pooled.uc.get_data().tracer,
             "unicorn",
@@ -1780,6 +2133,7 @@ impl HybridRuntime {
             escapes,
             svc_count,
             status,
+            &absorbed,
         );
     }
 
@@ -1793,22 +2147,33 @@ impl HybridRuntime {
         escapes: u64,
         svc_count: u64,
         status: TraceFlushStatus<'_>,
+        absorbed_hooks: &[(String, u64)],
     ) {
         let sink = self.trace_sink.read().ok().and_then(|g| g.clone());
         let Some(sink) = sink else {
             return;
         };
+        let absorbed_suffix = if absorbed_hooks.is_empty() {
+            String::new()
+        } else {
+            let joined = absorbed_hooks
+                .iter()
+                .map(|(n, c)| format!("{n}:{c}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(" absorbed={joined}")
+        };
         let note = match status {
             TraceFlushStatus::Ok => format!(
-                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={}",
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={}{absorbed_suffix}",
                 entry.name, hit_index, entry.target_pc, escapes, svc_count
             ),
             TraceFlushStatus::NonlocalNativeReturn => format!(
-                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=NONLOCAL_NATIVE_RETURN",
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=NONLOCAL_NATIVE_RETURN{absorbed_suffix}",
                 entry.name, hit_index, entry.target_pc, escapes, svc_count
             ),
             TraceFlushStatus::Error(err_msg) => format!(
-                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}",
+                "hybrid backend={backend_name} hook={} hit={} pc=0x{:x} escapes={} svcs={} status=ERROR err={}{absorbed_suffix}",
                 entry.name, hit_index, entry.target_pc, escapes, svc_count, err_msg
             ),
         };
@@ -1867,6 +2232,7 @@ impl HybridRuntime {
                     info,
                     escapes,
                     svc_count,
+                    absorbed_hooks: absorbed_hooks.to_vec(),
                 });
             }
             Err(err) => {
@@ -1903,13 +2269,20 @@ impl HybridRuntime {
 
         // 1. 重置内存态 BinaryTracer（零重新分配，并启用入口 X0..X7/SP 快照以便离线 decompile 自动 PASS）
         {
-            let tracer = &mut pooled.uc.get_data_mut().tracer;
-            tracer.reset_in_memory();
-            tracer.set_record_entry_regs(true);
-            tracer.set_active(true);
+            let cur_epoch = self.router.read().map(|r| r.epoch()).unwrap_or(0);
+            if pooled.absorbed_hooks_epoch != cur_epoch {
+                let active_hooks = self.snapshot_active_hooks();
+                pooled.sync_absorbed_hooks(&active_hooks, cur_epoch);
+            }
+            let st = pooled.uc.get_data_mut();
+            st.tracer.reset_in_memory();
+            st.tracer.set_record_entry_regs(true);
+            st.tracer.set_active(true);
+            st.pending_escape = None;
+            st.fatal_error = None;
+            st.current_entry_pc = untag_tbi(entry.target_pc);
+            st.absorbed_counts.fill(0);
         }
-        pooled.uc.get_data_mut().pending_escape = None;
-        pooled.uc.get_data_mut().fatal_error = None;
 
         // 2. 将入口栈参数窗口安全拷贝至独立 1:1 模拟栈顶（硬件 MTE 下经 process_vm_readv 规避跨栈变量颗粒标签 SIGSEGV）
         let emu_sp = pooled.stack.top_addr() - (INCOMING_STACK_ARG_WINDOW as u64);
@@ -2559,13 +2932,22 @@ pub(crate) fn is_process_mte_enabled() -> bool {
 }
 
 /// 安全从宿主进程内存读取最多 `dst_buf.len()` 字节：
-/// - Android/Linux 优先使用内核非故障 `process_vm_readv(getpid(), ...)`（即便并发 `munmap`/`mprotect` 或 MTE 标签跨界也绝不触发 `SIGSEGV`）；
-/// - 若被 seccomp/EPERM 拒绝或在其他平台，回退至无缓存 VMA 校验读取。
+/// - Android 上严禁调用 `SYS_process_vm_readv`（#270 不在 Android 8–15 `untrusted_app` Bionic seccomp 白名单内，
+///   默认 `SECCOMP_RET_TRAP` 会直接投递 `SIGSYS` 致死），改用白名单内的 `pipe2(O_CLOEXEC|O_NONBLOCK)` +
+///   按页切块 `write`/`read` 内核拷贝：非法页/已 `munmap` 页/MTE 标签错配由内核安全返回 `EFAULT` 且绝不触发 `SIGSEGV`/`SIGSYS`；
+/// - 非 Android Linux 上优先使用 `SYS_process_vm_readv(getpid(), ...)`；
+/// - 若系统调用不可用（如 `EMFILE`）或其他平台（macOS），回退至无缓存 VMA 校验读取。
 pub(crate) fn safe_read_host_bytes(ptr_va: u64, dst_buf: &mut [u8]) -> usize {
     if untag_tbi(ptr_va) == 0 || dst_buf.is_empty() {
         return 0;
     }
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    {
+        if let Some(n) = safe_read_host_bytes_via_pipe(ptr_va, dst_buf) {
+            return n;
+        }
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
     {
         let local = libc::iovec {
             iov_base: dst_buf.as_mut_ptr() as *mut c_void,
@@ -2622,6 +3004,81 @@ pub(crate) fn safe_read_host_bytes(ptr_va: u64, dst_buf: &mut [u8]) -> usize {
         copied += step;
     }
     copied
+}
+
+/// Android Seccomp 安全的非故障内核读：`pipe2(O_CLOEXEC | O_NONBLOCK)` + 按 4KB 页界分块 `write`/`read`
+/// - `pipe2`/`write`/`read`/`close` 均在 Android 8–15 `untrusted_app` seccomp 白名单内，绝不触发 `SIGSYS`；
+/// - 内核 `copy_from_user` 在遇到未映射页、不可读页或 MTE 标签错配时返回 `EFAULT` 而非 `SIGSEGV`；
+/// - 返回 `None` 仅当 `pipe2` 失败（如 `EMFILE`），调用方可按需降级至 VMA 校验路径。
+#[cfg(target_os = "android")]
+fn safe_read_host_bytes_via_pipe(ptr_va: u64, dst_buf: &mut [u8]) -> Option<usize> {
+    struct PipeGuard([libc::c_int; 2]);
+    impl Drop for PipeGuard {
+        fn drop(&mut self) {
+            // SAFETY: 仅关闭当前函数新创建的有效 pipe fd
+            unsafe {
+                if self.0[0] >= 0 {
+                    libc::close(self.0[0]);
+                }
+                if self.0[1] >= 0 {
+                    libc::close(self.0[1]);
+                }
+            }
+        }
+    }
+
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: 写入栈上 2 元素数组
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return None;
+    }
+    let _guard = PipeGuard(fds);
+    let rd = fds[0];
+    let wr = fds[1];
+
+    let mut copied = 0usize;
+    while copied < dst_buf.len() {
+        let cur_tagged = ptr_va.wrapping_add(copied as u64);
+        let cur_canon = untag_tbi(cur_tagged);
+        // 按 4KB 页界切块：即使紧邻未映射警戒页也能安全读出当前页内的有效前缀，且单块 <= 4096B 永不塞满 64KB 管道
+        let page_rem = (4096usize) - ((cur_canon as usize) & 0xFFF);
+        let step = (dst_buf.len() - copied).min(page_rem);
+        let written = loop {
+            // SAFETY: 内核 write 从用户态安全拷贝，非法地址返回 -1 (EFAULT) 而绝不发 SIGSEGV
+            let n = unsafe { libc::write(wr, cur_tagged as usize as *const c_void, step) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break n;
+        };
+        if written <= 0 {
+            break;
+        }
+        let want = (written as usize).min(step);
+        let mut got_chunk = 0usize;
+        while got_chunk < want {
+            // SAFETY: 写入调用方 dst_buf 有效切片范围内
+            let n = unsafe {
+                libc::read(
+                    rd,
+                    dst_buf.as_mut_ptr().add(copied + got_chunk) as *mut c_void,
+                    want - got_chunk,
+                )
+            };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if n <= 0 {
+                return Some(copied + got_chunk);
+            }
+            got_chunk += n as usize;
+        }
+        copied += got_chunk;
+        if want < step {
+            break;
+        }
+    }
+    Some(copied)
 }
 
 /// 安全从宿主进程内存读取最多 8 字节并转为小端 `u64`（走 `safe_read_host_bytes` 兼容硬件 MTE 与并发 munmap）
@@ -2790,6 +3247,17 @@ pub(crate) fn emit_native_hle_events(
                 dst: 0,
                 src: ret0,
                 len: 0,
+                caller_pc,
+            });
+        }
+        NativeHleKind::Srand => {
+            push(HleOpEvent {
+                kind: ExtKind::HleSource,
+                subop_or_byte: 7,
+                aux_subop: 0,
+                dst: 0,
+                src: arg0 & 0xFFFF_FFFF,
+                len: 4,
                 caller_pc,
             });
         }
@@ -2962,27 +3430,124 @@ pub unsafe extern "C" fn runidbg_hook_dispatch(ctx: *mut SavedNativeContext) -> 
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ControlDirective {
     Start,
     Stop,
     ResetAndStart,
-    Unknown,
+    SetHookMode { pattern: String, probe_only: bool },
+    SetHookEnabled { pattern: String, enabled: bool },
 }
 
-fn parse_control_directive(raw: &str) -> ControlDirective {
-    let token = raw
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    // 空内容返回 Unknown（防止 shell `O_TRUNC` -> `write("stop")` 窗口期被误判为 Start）
-    match token.as_str() {
-        "start" | "1" | "on" | "true" | "resume" | "record" => ControlDirective::Start,
-        "stop" | "0" | "off" | "false" | "pause" => ControlDirective::Stop,
-        "reset" | "start_reset" | "restart" => ControlDirective::ResetAndStart,
-        _ => ControlDirective::Unknown,
+fn hook_name_matches_pattern(hook_name: &str, pattern: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p == "*" || p.eq_ignore_ascii_case("all") {
+        return true;
     }
+    // 兼容 `.rtrace` 文件名清洗格式（`+` 与 `_` 等价，如 `_0x1264b0` / `+0x1264b0` / `0x1264b0` 均可匹配 `lib.so+0x1264b0`）
+    let norm = |s: &str| s.to_ascii_lowercase().replace('+', "_");
+    norm(hook_name).contains(&norm(p))
+}
+
+fn parse_control_directives(raw: &str) -> Vec<ControlDirective> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+        let arg = parts.next().unwrap_or("*").to_string();
+        match cmd.as_str() {
+            "start" | "1" | "on" | "true" | "resume" | "record" => out.push(ControlDirective::Start),
+            "stop" | "0" | "off" | "false" | "pause" => out.push(ControlDirective::Stop),
+            "reset" | "start_reset" | "restart" => out.push(ControlDirective::ResetAndStart),
+            "probe" | "hit_only" | "hit-only" => out.push(ControlDirective::SetHookMode {
+                pattern: arg,
+                probe_only: true,
+            }),
+            "trace" | "full" => out.push(ControlDirective::SetHookMode {
+                pattern: arg,
+                probe_only: false,
+            }),
+            "enable" => out.push(ControlDirective::SetHookEnabled {
+                pattern: arg,
+                enabled: true,
+            }),
+            "disable" | "mute" => out.push(ControlDirective::SetHookEnabled {
+                pattern: arg,
+                enabled: false,
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 评估入口内存单字节过滤（`mem_clauses`）与字符串包含过滤（`str_contains`），全程使用 `safe_read_host_bytes` 避免 SIGSEGV
+fn matches_host_memory_filters(filter: &HookFilterSpec, x: &[u64; 31]) -> bool {
+    for mc in &filter.mem_clauses {
+        let addr = mc.reg.read_from(x).wrapping_add(mc.offset);
+        let mut b = [0u8; 1];
+        if safe_read_host_bytes(addr, &mut b) < 1 || !mc.matches_byte(b[0]) {
+            return false;
+        }
+    }
+    if let Some((reg, ref needle)) = filter.str_contains {
+        let ptr = reg.read_from(x);
+        if untag_tbi(ptr) < 0x1000 {
+            return false;
+        }
+        let mut buf = [0u8; 2048];
+        let got = safe_read_host_bytes(ptr, &mut buf);
+        if got < needle.len() {
+            return false;
+        }
+        let slice = &buf[..got];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(got);
+        let hay = &slice[..end];
+        let nb = needle.as_bytes();
+        if nb.is_empty() {
+            return true;
+        }
+        if !hay.windows(nb.len()).any(|w| w == nb) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 轻量安全提取寄存器指向的可打印 ASCII C 字符串前缀（用于 `[PROBE]` 摘要日志，绝不触发段错误）
+fn safe_read_ascii_preview(ptr_va: u64) -> Option<String> {
+    if untag_tbi(ptr_va) < 0x10000 {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let got = safe_read_host_bytes(ptr_va, &mut buf);
+    if got < 4 {
+        return None;
+    }
+    let slice = &buf[..got];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(got);
+    if end < 4 {
+        return None;
+    }
+    let prefix = &slice[..end];
+    if !prefix.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        return None;
+    }
+    let mut s = String::with_capacity(prefix.len().min(60) + 3);
+    for &b in prefix.iter().take(60) {
+        if b == b'"' || b == b'\\' {
+            s.push('\\');
+        }
+        s.push(b as char);
+    }
+    if end == buf.len() {
+        s.push_str("...");
+    }
+    Some(s)
 }
 
 fn fnv1a_u64(bytes: &[u8]) -> u64 {
@@ -3011,7 +3576,27 @@ fn monotonic_millis() -> u64 {
     0
 }
 
-/// 安全读取控制文件（防符号链接 `O_NOFOLLOW`、仅限普通文件、上限 64 字节），返回 `(mtime_ns, content)`
+fn emit_probe_log(entry: &HookEntry, ctx: &SavedNativeContext, probe_seq: u64) {
+    let tid = current_tid();
+    let lr = ctx.x[30];
+    let lr_str = if entry.module_base != 0 && lr >= entry.module_base {
+        format!("+0x{:x} (0x{:x})", lr - entry.module_base, lr)
+    } else {
+        format!("0x{lr:x}")
+    };
+    let mut str_notes = String::new();
+    for (idx, reg_name) in [(0usize, "x0"), (1usize, "x1")] {
+        if let Some(preview) = safe_read_ascii_preview(ctx.x[idx]) {
+            str_notes.push_str(&format!(" {reg_name}=\"{preview}\""));
+        }
+    }
+    crate::android::log_info(&format!(
+        "[PROBE] hook={} probe=#{probe_seq} tid={tid} lr={lr_str} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x}{str_notes}",
+        entry.name, ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3]
+    ));
+}
+
+/// 安全读取控制文件（防符号链接 `O_NOFOLLOW`、仅限普通文件、上限 256 字节），返回 `(mtime_ns, content)`
 pub(crate) fn read_local_control_file(path: &Path) -> Option<(u64, String)> {
     use std::io::Read;
     use std::time::UNIX_EPOCH;

@@ -33,8 +33,8 @@ pub const DEFAULT_OUTPUT_DIR: &str = "/data/local/tmp/runidbg";
 pub const CMD_GET_CONFIG: u8 = 1;
 pub const CMD_WRITE_RTRACE: u8 = 2;
 pub const CMD_POLL_CONTROL: u8 = 3;
-/// 控制文件单次 IPC 返回最大字节数
-const MAX_IPC_CONTROL_BYTES: usize = 64;
+/// 控制文件单次 IPC 返回最大字节数（需与 `hybrid::MAX_CONTROL_FILE_BYTES` 保持一致）
+const MAX_IPC_CONTROL_BYTES: usize = 256;
 /// 单份 `.rtrace` IPC 传输上限（64 MiB）
 const MAX_IPC_RTRACE_BYTES: usize = 64 * 1024 * 1024;
 /// `config.json` 最大允许体积（256 KiB）
@@ -684,7 +684,7 @@ fn open_real_directory_fd(
     Ok(dir_fd)
 }
 
-/// Companion 侧安全读取控制文件（逐级 `O_DIRECTORY | O_NOFOLLOW` + `O_NONBLOCK | O_CLOEXEC` + 普通文件检查 + 64B 上限）
+/// Companion 侧安全读取控制文件（逐级 `O_DIRECTORY | O_NOFOLLOW` + `O_NONBLOCK | O_CLOEXEC` + 普通文件检查 + 256B 上限）
 fn read_control_file_nofollow(path: &Path) -> Option<(u64, String)> {
     use std::os::unix::io::FromRawFd;
     use std::time::UNIX_EPOCH;
@@ -910,6 +910,8 @@ struct ZygiskModuleState {
     process_name: Mutex<String>,
     fallback_cache_dir: Mutex<Option<String>>,
     companion_fd: Arc<Mutex<Option<c_int>>>,
+    /// `preAppSpecialize` 保存的 companion socket `(st_dev, st_ino)` 指纹，防止 `postAppSpecialize` 误认被复用为其他 socket 的同号 FD
+    companion_fd_ident: Mutex<Option<(u64, u64)>>,
     pending_config: Mutex<Option<HybridConfig>>,
 }
 
@@ -1062,8 +1064,24 @@ unsafe extern "C" fn on_pre_app_specialize(
             }
         };
 
+        let fds_to_ignore_ptr = std::ptr::addr_of!((*args).fds_to_ignore).read();
+        // Android 12+ USAP (`nativeSpecializeAppProcess`) 无 `fds_to_ignore` 参数（指针本身为 NULL），
+        // Zygote 在此路径下不执行 ForkCommon FileDescriptorTable 泄漏检查；APatch + Zygisk Next 在此路径下
+        // `exempt_fd()` 会返回 false 且 `postAppSpecialize` 后关闭 zygiskd 控制通道。
+        // 严格仅当 `fds_to_ignore_ptr.is_null()` 时视作 USAP，避免在普通 `forkAndSpecialize(fdsToIgnore == null)` 上误保留未豁免 FD！
+        let is_usap = fds_to_ignore_ptr.is_null();
         let exempted = api.exempt_fd.is_some_and(|f| f(cfd));
-        if exempted {
+        let keep_companion = exempted || is_usap;
+        if keep_companion {
+            let mut st: libc::stat = std::mem::zeroed();
+            let ident = if libc::fstat(cfd, &mut st) == 0 {
+                Some((st.st_dev as u64, st.st_ino as u64))
+            } else {
+                None
+            };
+            if let Ok(mut id_g) = state.companion_fd_ident.lock() {
+                *id_g = ident;
+            }
             if let Ok(mut g) = state.companion_fd.lock() {
                 *g = Some(cfd);
             } else {
@@ -1084,7 +1102,7 @@ unsafe extern "C" fn on_pre_app_specialize(
         }
         state.active.store(true, Ordering::Release);
         log_info(&format!(
-            "activated runidbg-zygisk for process `{proc_name}` (companion_exempt={exempted})"
+            "activated runidbg-zygisk for process `{proc_name}` (companion_exempt={exempted}, usap={is_usap}, kept={keep_companion})"
         ));
     }));
 }
@@ -1120,9 +1138,76 @@ unsafe extern "C" fn on_post_app_specialize(
             .and_then(|g| g.clone());
         let companion_fd_arc = Arc::clone(&state.companion_fd);
 
-        // Android 12+ USAP (`nativeSpecializeAppProcess`) 与部分 Zygisk 实现在 preAppSpecialize
-        // 阶段不支持 `exemptFd`（因无 `fds_to_ignore` 列表）。此时 `SpecializeCommon` 已结束，
-        // 在 `postAppSpecialize` 中重新连接一次 Companion 即可免 `exemptFd` 长期持有安全通道。
+        // 若 preAppSpecialize 已保留 cfd（exemptFd 或 USAP 透传），先做严格 `(st_dev, st_ino)` + socket 类型 + poll 探活校验，
+        // 防止 SpecializeCommon 期间 DetachSocket(`/dev/null`) 或 FD 号被 ART/JDWP/logd 复用导致协议污染及 `fdsan` SIGABRT。
+        let expected_ident = state
+            .companion_fd_ident
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Ok(mut g) = companion_fd_arc.lock() {
+            if let Some(cfd) = *g {
+                let fd_open = libc::fcntl(cfd, libc::F_GETFD) >= 0;
+                let mut is_same_stream_sock = false;
+                if fd_open {
+                    let mut st: libc::stat = std::mem::zeroed();
+                    if libc::fstat(cfd, &mut st) == 0
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+                    {
+                        let ident_ok = expected_ident.is_none_or(|(dev, ino)| {
+                            (st.st_dev as u64) == dev && (st.st_ino as u64) == ino
+                        });
+                        if ident_ok {
+                            let mut sock_type: c_int = 0;
+                            let mut opt_len = std::mem::size_of::<c_int>() as libc::socklen_t;
+                            if libc::getsockopt(
+                                cfd,
+                                libc::SOL_SOCKET,
+                                libc::SO_TYPE,
+                                &mut sock_type as *mut c_int as *mut c_void,
+                                &mut opt_len,
+                            ) == 0
+                                && sock_type == libc::SOCK_STREAM
+                            {
+                                is_same_stream_sock = true;
+                            }
+                        }
+                    }
+                }
+                let mut alive = false;
+                if is_same_stream_sock {
+                    let mut pfd = libc::pollfd {
+                        fd: cfd,
+                        events: 0,
+                        revents: 0,
+                    };
+                    let mut rc;
+                    loop {
+                        rc = libc::poll(&mut pfd, 1, 0);
+                        if rc < 0
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    alive = rc >= 0
+                        && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0;
+                }
+                if !alive {
+                    // 仅当该 FD 仍打开且确认仍是 preAppSpecialize 的同一流式 socket 时才 close，绝不误关复用 FD
+                    if fd_open && is_same_stream_sock {
+                        libc::close(cfd);
+                    }
+                    *g = None;
+                    log_warn(&format!(
+                        "pre-connected companion fd={cfd} did not survive SpecializeCommon for `{proc_name}` (open={fd_open}, same_sock={is_same_stream_sock}); attempting reconnect"
+                    ));
+                }
+            }
+        }
+
+        // 若仍无有效 Companion 连接，则在 postAppSpecialize 尝试补连一次；失败则自动回退 app cache。
         let need_reconnect = companion_fd_arc
             .lock()
             .map(|g| g.is_none())
@@ -1163,6 +1248,26 @@ unsafe extern "C" fn on_post_app_specialize(
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(false);
+        let fallback_announced = Arc::new(AtomicBool::new(false));
+        if has_companion {
+            let eff_out = resolve_safe_output_dir(&cfg.output_dir, Path::new(DEFAULT_OUTPUT_DIR));
+            log_info(&format!(
+                "[RUNIDBG_TRACE_DIR] {} (mode=companion pkg={proc_name})",
+                eff_out.display()
+            ));
+        } else if let Some(ref d) = fallback_dir {
+            fallback_announced.store(true, Ordering::Release);
+            let _ = write_rtrace_atomically(
+                Path::new(d),
+                "latest_dir.txt",
+                format!("{d}\n").as_bytes(),
+                0o700,
+                0o600,
+            );
+            log_info(&format!(
+                "[RUNIDBG_TRACE_DIR] {d} (mode=app_cache_fallback pkg={proc_name})"
+            ));
+        }
 
         let rt = crate::hybrid::HybridRuntime::global();
         rt.set_config(cfg.clone());
@@ -1173,13 +1278,25 @@ unsafe extern "C" fn on_post_app_specialize(
         let ctrl_trimmed = cfg.control_file.trim();
         let ctrl_is_privileged = ctrl_trimmed.starts_with("/data/adb/")
             || ctrl_trimmed.starts_with("/data/local/tmp/");
+        let effective_local_ctrl = if ctrl_trimmed.is_empty() || ctrl_is_privileged {
+            fallback_dir
+                .as_ref()
+                .map(|dir| PathBuf::from(dir).join("control"))
+        } else {
+            Some(PathBuf::from(ctrl_trimmed))
+        };
         if ctrl_trimmed.is_empty() || ctrl_is_privileged {
-            rt.set_control_file(
-                fallback_dir
-                    .as_ref()
-                    .map(|dir| PathBuf::from(dir).join("control")),
-            );
+            rt.set_control_file(effective_local_ctrl.clone());
         }
+        log_info(&format!(
+            "control switch configured for `{proc_name}`: start_paused={} companion={} local_control={}",
+            cfg.start_paused,
+            has_companion,
+            effective_local_ctrl
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<none>".to_string())
+        ));
         // Root Companion 控制开关轮询器（仅在通道已建立时挂载；断连后返回 Busy 保持最后已知状态，绝不误判为控制文件已删除）
         if has_companion {
             let companion_fd_for_ctrl = Arc::clone(&companion_fd_arc);
@@ -1213,6 +1330,17 @@ unsafe extern "C" fn on_post_app_specialize(
 
         rt.set_trace_sink(Some(Arc::new(move |ev: TraceOutputEvent| {
             let filename = build_trace_filename(&proc_name, &ev.hook_name, ev.hit_index, ev.tid);
+            let absorbed_log = if ev.absorbed_hooks.is_empty() {
+                String::new()
+            } else {
+                let s = ev
+                    .absorbed_hooks
+                    .iter()
+                    .map(|(n, c)| format!("{n}x{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" absorbed=[{s}]")
+            };
             let mut written_via_ipc = false;
             if let Ok(mut fd_guard) = companion_fd_arc.lock() {
                 if let Some(cfd) = *fd_guard {
@@ -1220,7 +1348,7 @@ unsafe extern "C" fn on_post_app_specialize(
                         Ok(true) => {
                             written_via_ipc = true;
                             log_info(&format!(
-                                "saved trace via companion: {filename} (insns={} ext={} escapes={} svcs={} bytes={})",
+                                "saved trace via companion: {filename} (insns={} ext={} escapes={} svcs={} bytes={}){absorbed_log}",
                                 ev.info.idx_insns,
                                 ev.info.ext_events,
                                 ev.escapes,
@@ -1247,6 +1375,18 @@ unsafe extern "C" fn on_post_app_specialize(
             }
             if !written_via_ipc {
                 if let Some(ref dir) = fallback_dir {
+                    if !fallback_announced.swap(true, Ordering::AcqRel) {
+                        let _ = write_rtrace_atomically(
+                            Path::new(dir),
+                            "latest_dir.txt",
+                            format!("{dir}\n").as_bytes(),
+                            0o700,
+                            0o600,
+                        );
+                        log_info(&format!(
+                            "[RUNIDBG_TRACE_DIR] {dir} (mode=app_cache_fallback pkg={proc_name})"
+                        ));
+                    }
                     match write_rtrace_atomically(
                         Path::new(dir),
                         &filename,
@@ -1256,7 +1396,7 @@ unsafe extern "C" fn on_post_app_specialize(
                     ) {
                         Ok(()) => {
                             log_info(&format!(
-                                "saved trace to app cache fallback: {dir}/{filename} ({} B)",
+                                "saved trace to app cache fallback: {dir}/{filename} ({} B){absorbed_log}",
                                 ev.rtrace_bytes.len()
                             ));
                         }
@@ -1275,6 +1415,8 @@ unsafe extern "C" fn on_post_app_specialize(
             let armed = crate::android::linker::runtime::scan_and_arm_hooks();
             crate::android::linker::runtime::install_dlopen_hooks();
             crate::android::linker::runtime::install_register_natives_hook(state.env);
+            // 初始挂载完成后再次同步一次控制文件，确保预置的 `probe`/`trace`/`enable`/`disable` 立即生效于已挂载 Hook
+            rt.poll_recording_switch_now();
             log_info(&format!(
                 "postAppSpecialize ready: initially armed {armed} hook(s)"
             ));
@@ -1321,6 +1463,7 @@ pub unsafe extern "C" fn zygisk_module_entry(api: *mut ApiTable, env: *mut c_voi
             process_name: Mutex::new(String::new()),
             fallback_cache_dir: Mutex::new(None),
             companion_fd: Arc::new(Mutex::new(None)),
+            companion_fd_ident: Mutex::new(None),
             pending_config: Mutex::new(None),
         });
         let state_ptr = Box::into_raw(state_box);

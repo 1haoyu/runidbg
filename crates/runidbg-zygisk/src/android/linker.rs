@@ -920,13 +920,16 @@ pub mod runtime {
                 continue;
             }
 
-            match rt.install_hook_with_backend(
+            let hook_filter = spec.filter_spec().clone();
+            let hook_max_hits = hook_filter.max_hits.map(|m| m as u64);
+            match rt.install_hook_with_options(
                 &hook_label,
                 target_pc,
                 m.base,
-                None,
+                hook_max_hits,
                 false,
                 backend_override,
+                hook_filter,
             ) {
                 Ok(hid) => {
                     newly_armed += 1;
@@ -1229,14 +1232,16 @@ pub mod runtime {
                         lib,
                         symbol,
                         backend,
+                        filter,
                     } = h
                     {
                         let lib_ok = lib == "*" || lib == &mod_name || mod_name.ends_with(lib);
                         let sym_ok = symbol == "*" || symbol == mname;
                         if lib_ok && sym_ok {
-                            let score = (u8::from(symbol != "*") << 2)
-                                | (u8::from(lib != "*") << 1)
-                                | u8::from(backend.is_some());
+                            let score = (u8::from(symbol != "*") << 3)
+                                | (u8::from(lib != "*") << 2)
+                                | (u8::from(backend.is_some()) << 1)
+                                | u8::from(!filter.is_empty());
                             if matched_hook.is_none_or(|(_, best)| score > best) {
                                 matched_hook = Some((h, score));
                             }
@@ -1249,13 +1254,16 @@ pub mod runtime {
                         .map(|mut g| g.insert(fn_va))
                         .unwrap_or(false);
                     if claimed {
-                        match rt.install_hook_with_backend(
+                        let hook_filter = matched.filter_spec().clone();
+                        let hook_max_hits = hook_filter.max_hits.map(|m| m as u64);
+                        match rt.install_hook_with_options(
                             format!("jni:{mname}"),
                             fn_va,
                             base,
-                            None,
+                            hook_max_hits,
                             false,
                             matched.backend_override(),
+                            hook_filter,
                         ) {
                             Ok(hid) => log_info(&format!(
                                 "armed dynamic JNI hook #{hid}: {mod_name}!{mname} @ 0x{fn_va:016x}"

@@ -121,6 +121,10 @@ pub struct DecompileReport {
     pub evaluated_output_bytes_hex: Option<String>,
     /// `Some(true)` = 化简后表达式在 Trace 真实输入上与真实输出逐 bit 一致
     pub verified: Option<bool>,
+    /// 经由多样本参考轨迹拦截而避免被 `--fold-rodata` 误折成常量的动态字节数
+    pub ref_dynamic_prevented: usize,
+    /// 多样本参考轨迹交叉校验说明
+    pub ref_trace_notes: Vec<String>,
     pub c_code: String,
     pub smt2: Option<String>,
     pub taint_steps: Vec<TaintStep>,
@@ -144,6 +148,13 @@ impl DecompileReport {
             self.simplified_nodes,
             verify_str
         ));
+        if !self.ref_trace_notes.is_empty() {
+            out.push_str("/* Multi-sample reference trace validation:\n");
+            for note in &self.ref_trace_notes {
+                out.push_str(&format!(" *   {note}\n"));
+            }
+            out.push_str(" */\n");
+        }
         if !self.origin_annotations.is_empty() {
             out.push_str("/* External entropy/time origins:\n");
             for note in &self.origin_annotations {
@@ -305,6 +316,81 @@ impl BvNode {
             Self::AesOp { .. } => 64,
             Self::SymMemByte { .. } => 8,
         }
+    }
+}
+
+/// 位级 Known-Bits（已知零位 / 已知一位）抽象域
+///
+/// 不变量（宽度 `w`、`m = width_mask(w)`）：
+/// - `zero` 的第 `i` 位为 1 表示该位恒为 0（且所有 `>= w` 的高位恒置 1）；
+/// - `one` 的第 `i` 位为 1 表示该位恒为 1（且所有 `>= w` 的高位恒置 0）；
+/// - `zero & one == 0`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KnownBits {
+    zero: u64,
+    one: u64,
+}
+
+impl KnownBits {
+    #[inline]
+    fn unknown(width: u8) -> Self {
+        Self {
+            zero: !width_mask(width),
+            one: 0,
+        }
+    }
+
+    #[inline]
+    fn constant(val: u64, width: u8) -> Self {
+        let m = width_mask(width);
+        let v = val & m;
+        Self {
+            zero: (!v) | !m,
+            one: v,
+        }
+    }
+
+    #[inline]
+    fn as_const(self, width: u8) -> Option<u64> {
+        let m = width_mask(width);
+        (((self.zero | self.one) & m) == m).then_some(self.one & m)
+    }
+
+    #[inline]
+    fn is_zero_in_range(self, lsb: u8, width: u8) -> bool {
+        if width == 0 || lsb >= 64 {
+            return true;
+        }
+        let eff_w = width.min(64 - lsb);
+        let rmask = width_mask(eff_w) << lsb;
+        (self.zero & rmask) == rmask
+    }
+
+    /// 若每一位至少在 `self` 或 `other` 之一恒为 0，则无进位/无位冲突（`a + b == a | b == a ^ b`）
+    #[inline]
+    fn is_disjoint_nonzero(self, other: Self) -> bool {
+        (self.zero | other.zero) == u64::MAX
+    }
+}
+
+fn bswap_within_width(v: u64, width: u8) -> u64 {
+    match width {
+        16 => (v as u16).swap_bytes() as u64,
+        32 => (v as u32).swap_bytes() as u64,
+        64 => v.swap_bytes(),
+        _ => v & width_mask(width),
+    }
+}
+
+fn ror_within_width(v: u64, k: u64, width: u8) -> u64 {
+    let w = u32::from(width.max(1));
+    let m = width_mask(width);
+    let x = v & m;
+    let r = (k % u64::from(w)) as u32;
+    if r == 0 {
+        x
+    } else {
+        ((x >> r) | (x << (w - r))) & m
     }
 }
 
@@ -641,12 +727,252 @@ impl BvArena {
         Some(base)
     }
 
-    /// 执行不动点代数 / 密码模式 / MBA 反混淆化简，返回化简后的新根节点
+    /// 递归计算并缓存节点的 Known-Bits（已知零位 / 已知一位）
+    fn known_bits(&self, id: NodeId, cache: &mut HashMap<NodeId, KnownBits>) -> KnownBits {
+        if let Some(&kb) = cache.get(&id) {
+            return kb;
+        }
+        let kb = match self.get(id) {
+            BvNode::Const { val, width } => KnownBits::constant(*val, *width),
+            BvNode::SymReg { width, .. }
+            | BvNode::TableLoad { width, .. }
+            | BvNode::Opaque { width, .. } => KnownBits::unknown(*width),
+            BvNode::SymMemByte { .. } => KnownBits::unknown(8),
+            BvNode::AesOp { .. } => KnownBits::unknown(64),
+            BvNode::Extract { x, lsb, width } => {
+                let xkb = self.known_bits(*x, cache);
+                let l = *lsb;
+                let w = *width;
+                let m = width_mask(w);
+                if l >= 64 {
+                    KnownBits::constant(0, w)
+                } else {
+                    let hi_z = if l == 0 {
+                        0
+                    } else {
+                        !((1u64 << (64 - l)) - 1)
+                    };
+                    KnownBits {
+                        zero: ((xkb.zero >> l) | hi_z) | !m,
+                        one: (xkb.one >> l) & m,
+                    }
+                }
+            }
+            BvNode::UnOp { op, x, width } => {
+                let xw = self.width(*x);
+                let xkb = self.known_bits(*x, cache);
+                let w = *width;
+                let m = width_mask(w);
+                match op {
+                    BvUnOp::Not => KnownBits {
+                        zero: xkb.one | !m,
+                        one: xkb.zero & m,
+                    },
+                    BvUnOp::ZExt | BvUnOp::Trunc => KnownBits {
+                        zero: xkb.zero | !m,
+                        one: xkb.one & m,
+                    },
+                    BvUnOp::SExt => {
+                        let am = width_mask(xw);
+                        let sb = 1u64 << xw.saturating_sub(1);
+                        let ext = m & !am;
+                        let mut z = xkb.zero & am;
+                        let mut o = xkb.one & am;
+                        if (xkb.zero & sb) != 0 {
+                            z |= ext;
+                        } else if (xkb.one & sb) != 0 {
+                            o |= ext;
+                        }
+                        KnownBits {
+                            zero: z | !m,
+                            one: o & m,
+                        }
+                    }
+                    BvUnOp::Bswap => KnownBits {
+                        zero: bswap_within_width(xkb.zero & m, w) | !m,
+                        one: bswap_within_width(xkb.one & m, w) & m,
+                    },
+                    BvUnOp::Rbit => {
+                        if w == 0 || w > 64 {
+                            KnownBits::unknown(w)
+                        } else {
+                            let rev_z = (xkb.zero & m).reverse_bits() >> (64 - u32::from(w));
+                            let rev_o = (xkb.one & m).reverse_bits() >> (64 - u32::from(w));
+                            KnownBits {
+                                zero: rev_z | !m,
+                                one: rev_o & m,
+                            }
+                        }
+                    }
+                    BvUnOp::Neg => {
+                        // 低位连续已知 0 位在取负后仍恒为 0
+                        let tz = xkb.zero.trailing_ones().min(u32::from(w));
+                        let low_z = if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+                        KnownBits {
+                            zero: low_z | !m,
+                            one: 0,
+                        }
+                    }
+                    BvUnOp::Clz => {
+                        // 结果范围为 0..=w（与 eval_unop / CCodeEmitter / SMT2 一致）
+                        let max_val = u64::from(w);
+                        let keep_bits = (64 - max_val.leading_zeros()).min(u32::from(w));
+                        let keep_mask = if keep_bits >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << keep_bits) - 1
+                        };
+                        KnownBits {
+                            zero: (!keep_mask) | !m,
+                            one: 0,
+                        }
+                    }
+                }
+            }
+            BvNode::BinOp { op, a, b, width } => {
+                let akb = self.known_bits(*a, cache);
+                let bkb = self.known_bits(*b, cache);
+                let w = *width;
+                let m = width_mask(w);
+                match op {
+                    BvBinOp::And => KnownBits {
+                        zero: akb.zero | bkb.zero | !m,
+                        one: (akb.one & bkb.one) & m,
+                    },
+                    BvBinOp::Or => KnownBits {
+                        zero: (akb.zero & bkb.zero) | !m,
+                        one: (akb.one | bkb.one) & m,
+                    },
+                    BvBinOp::Xor => KnownBits {
+                        zero: ((akb.zero & bkb.zero) | (akb.one & bkb.one)) | !m,
+                        one: ((akb.zero & bkb.one) | (akb.one & bkb.zero)) & m,
+                    },
+                    BvBinOp::Shl => {
+                        if let Some(k) = self.as_const(*b) {
+                            let eff = k % u64::from(w.max(1));
+                            let low_z = if eff == 0 {
+                                0
+                            } else if eff >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << eff) - 1
+                            };
+                            KnownBits {
+                                zero: ((akb.zero << eff) | low_z) | !m,
+                                one: (akb.one << eff) & m,
+                            }
+                        } else {
+                            KnownBits::unknown(w)
+                        }
+                    }
+                    BvBinOp::Lshr => {
+                        if let Some(k) = self.as_const(*b) {
+                            let eff = k % u64::from(w.max(1));
+                            let hi_z = if eff == 0 {
+                                0
+                            } else if eff >= 64 {
+                                u64::MAX
+                            } else {
+                                !((1u64 << (64 - eff)) - 1)
+                            };
+                            KnownBits {
+                                zero: ((akb.zero >> eff) | hi_z) | !m,
+                                one: (akb.one >> eff) & m,
+                            }
+                        } else {
+                            KnownBits::unknown(w)
+                        }
+                    }
+                    BvBinOp::Ashr => {
+                        if let Some(k) = self.as_const(*b) {
+                            let eff = (k % u64::from(w.max(1))) as u8;
+                            let sb = 1u64 << w.saturating_sub(1);
+                            let mut z = (akb.zero & m) >> eff;
+                            let mut o = (akb.one & m) >> eff;
+                            if eff > 0 {
+                                let fill = m & !width_mask(w.saturating_sub(eff));
+                                if (akb.zero & sb) != 0 {
+                                    z |= fill;
+                                } else if (akb.one & sb) != 0 {
+                                    o |= fill;
+                                }
+                            }
+                            KnownBits {
+                                zero: z | !m,
+                                one: o & m,
+                            }
+                        } else {
+                            KnownBits::unknown(w)
+                        }
+                    }
+                    BvBinOp::Ror => {
+                        if let Some(k) = self.as_const(*b) {
+                            KnownBits {
+                                zero: ror_within_width(akb.zero & m, k, w) | !m,
+                                one: ror_within_width(akb.one & m, k, w) & m,
+                            }
+                        } else {
+                            KnownBits::unknown(w)
+                        }
+                    }
+                    BvBinOp::Add => {
+                        if akb.is_disjoint_nonzero(bkb) {
+                            KnownBits {
+                                zero: (akb.zero & bkb.zero) | !m,
+                                one: (akb.one | bkb.one) & m,
+                            }
+                        } else {
+                            let tz = akb
+                                .zero
+                                .trailing_ones()
+                                .min(bkb.zero.trailing_ones())
+                                .min(u32::from(w));
+                            let low_z = if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+                            KnownBits {
+                                zero: low_z | !m,
+                                one: 0,
+                            }
+                        }
+                    }
+                    BvBinOp::Sub => {
+                        let tz = akb
+                            .zero
+                            .trailing_ones()
+                            .min(bkb.zero.trailing_ones())
+                            .min(u32::from(w));
+                        let low_z = if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+                        KnownBits {
+                            zero: low_z | !m,
+                            one: 0,
+                        }
+                    }
+                    BvBinOp::Mul => {
+                        let tz = akb
+                            .zero
+                            .trailing_ones()
+                            .saturating_add(bkb.zero.trailing_ones())
+                            .min(u32::from(w));
+                        let low_z = if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+                        KnownBits {
+                            zero: low_z | !m,
+                            one: 0,
+                        }
+                    }
+                    _ => KnownBits::unknown(w),
+                }
+            }
+        };
+        cache.insert(id, kb);
+        kb
+    }
+
+    /// 执行不动点代数 / Known-Bits / 密码模式 / MBA 反混淆化简，返回化简后的新根节点
     fn simplify_root(&mut self, root: NodeId) -> NodeId {
         let mut cur = root;
         for _ in 0..8 {
             let mut memo = HashMap::new();
-            let next = self.simplify_rec(cur, &mut memo);
+            let mut kb_cache = HashMap::new();
+            let next = self.simplify_rec(cur, &mut memo, &mut kb_cache);
             if next == cur {
                 break;
             }
@@ -655,7 +981,131 @@ impl BvArena {
         cur
     }
 
-    fn simplify_rec(&mut self, id: NodeId, memo: &mut HashMap<NodeId, NodeId>) -> NodeId {
+    /// 使用 Known-Bits 尝试穿透 `Extract(x, lsb, width)`（涵盖 `Trunc` = `Extract(..., 0, width)`）
+    fn simplify_extract_with_kb(
+        &mut self,
+        x: NodeId,
+        lsb: u8,
+        width: u8,
+        kb_cache: &mut HashMap<NodeId, KnownBits>,
+    ) -> NodeId {
+        let xkb = self.known_bits(x, kb_cache);
+        if xkb.is_zero_in_range(lsb, width) {
+            return self.c(0, width);
+        }
+        let extracted = self.extract(x, lsb, width);
+        if let Some(c) = self.known_bits(extracted, kb_cache).as_const(width) {
+            return self.c(c, width);
+        }
+        match self.get(x).clone() {
+            // 穿透 Or / Xor：若某一分支在 [lsb, lsb+width) 已知全为 0，直接提取另一分支
+            BvNode::BinOp {
+                op: BvBinOp::Or | BvBinOp::Xor,
+                a,
+                b,
+                ..
+            } => {
+                if self.known_bits(b, kb_cache).is_zero_in_range(lsb, width) {
+                    return self.simplify_extract_with_kb(a, lsb, width, kb_cache);
+                }
+                if self.known_bits(a, kb_cache).is_zero_in_range(lsb, width) {
+                    return self.simplify_extract_with_kb(b, lsb, width, kb_cache);
+                }
+            }
+            // 穿透无进位 Add：若两操作数位不重叠且其一在目标片区已知为 0，直接提取另一侧
+            BvNode::BinOp {
+                op: BvBinOp::Add,
+                a,
+                b,
+                ..
+            } => {
+                let akb = self.known_bits(a, kb_cache);
+                let bkb = self.known_bits(b, kb_cache);
+                if akb.is_disjoint_nonzero(bkb) {
+                    if bkb.is_zero_in_range(lsb, width) {
+                        return self.simplify_extract_with_kb(a, lsb, width, kb_cache);
+                    }
+                    if akb.is_zero_in_range(lsb, width) {
+                        return self.simplify_extract_with_kb(b, lsb, width, kb_cache);
+                    }
+                } else if lsb == 0 {
+                    // 若一侧在 [0, width) 全为 0，不可能对低 width 位产生任何和/进位影响
+                    if bkb.is_zero_in_range(0, width) {
+                        return self.simplify_extract_with_kb(a, 0, width, kb_cache);
+                    }
+                    if akb.is_zero_in_range(0, width) {
+                        return self.simplify_extract_with_kb(b, 0, width, kb_cache);
+                    }
+                }
+            }
+            // 穿透常量左移：`Extract(a << k, lsb, w)`
+            BvNode::BinOp {
+                op: BvBinOp::Shl,
+                a,
+                b,
+                width: bw,
+            } => {
+                if let Some(k_raw) = self.as_const(b) {
+                    let k = (k_raw % u64::from(bw.max(1))) as u8;
+                    if u16::from(lsb) + u16::from(width) <= u16::from(k) {
+                        return self.c(0, width);
+                    }
+                    if lsb >= k && u16::from(lsb) + u16::from(width) <= u16::from(bw) {
+                        return self.simplify_extract_with_kb(a, lsb - k, width, kb_cache);
+                    }
+                }
+            }
+            // 穿透常量逻辑右移：`Extract(a >> k, lsb, w)` -> `Extract(a, lsb + k, w)`
+            BvNode::BinOp {
+                op: BvBinOp::Lshr,
+                a,
+                b,
+                width: bw,
+            } => {
+                if let Some(k_raw) = self.as_const(b) {
+                    let k = (k_raw % u64::from(bw.max(1))) as u8;
+                    if u16::from(lsb) + u16::from(k) + u16::from(width) <= u16::from(self.width(a)) {
+                        return self.simplify_extract_with_kb(a, lsb + k, width, kb_cache);
+                    }
+                }
+            }
+            // 穿透常量掩码：`Extract(a & mask, lsb, w)` 若 mask 覆盖了整个目标片区 -> `Extract(a, lsb, w)`
+            BvNode::BinOp {
+                op: BvBinOp::And,
+                a,
+                b,
+                ..
+            } => {
+                if let Some(m) = self.as_const(b) {
+                    let sm = width_mask(width);
+                    let shifted_m = if lsb >= 64 { 0 } else { (m >> lsb) & sm };
+                    if shifted_m == sm {
+                        return self.simplify_extract_with_kb(a, lsb, width, kb_cache);
+                    }
+                    if shifted_m == 0 {
+                        return self.c(0, width);
+                    }
+                }
+            }
+            // 穿透嵌套 Extract
+            BvNode::Extract {
+                x: inner,
+                lsb: ilsb,
+                width: iw,
+            } if u16::from(lsb) + u16::from(width) <= u16::from(iw) => {
+                return self.simplify_extract_with_kb(inner, ilsb + lsb, width, kb_cache);
+            }
+            _ => {}
+        }
+        extracted
+    }
+
+    fn simplify_rec(
+        &mut self,
+        id: NodeId,
+        memo: &mut HashMap<NodeId, NodeId>,
+        kb_cache: &mut HashMap<NodeId, KnownBits>,
+    ) -> NodeId {
         if let Some(&res) = memo.get(&id) {
             return res;
         }
@@ -663,8 +1113,8 @@ impl BvArena {
         let out = match node {
             BvNode::Const { .. } | BvNode::SymReg { .. } | BvNode::SymMemByte { .. } => id,
             BvNode::Extract { x, lsb, width } => {
-                let sx = self.simplify_rec(x, memo);
-                self.extract(sx, lsb, width)
+                let sx = self.simplify_rec(x, memo, kb_cache);
+                self.simplify_extract_with_kb(sx, lsb, width, kb_cache)
             }
             BvNode::TableLoad {
                 table_id,
@@ -674,7 +1124,7 @@ impl BvArena {
                 sample_idx,
                 sample_out,
             } => {
-                let sidx = self.simplify_rec(idx, memo);
+                let sidx = self.simplify_rec(idx, memo, kb_cache);
                 self.intern_node(BvNode::TableLoad {
                     table_id,
                     idx: sidx,
@@ -692,10 +1142,10 @@ impl BvArena {
                 key_hi,
                 hi_half,
             } => {
-                let slo = self.simplify_rec(state_lo, memo);
-                let shi = self.simplify_rec(state_hi, memo);
-                let klo = key_lo.map(|k| self.simplify_rec(k, memo));
-                let khi = key_hi.map(|k| self.simplify_rec(k, memo));
+                let slo = self.simplify_rec(state_lo, memo, kb_cache);
+                let shi = self.simplify_rec(state_hi, memo, kb_cache);
+                let klo = key_lo.map(|k| self.simplify_rec(k, memo, kb_cache));
+                let khi = key_hi.map(|k| self.simplify_rec(k, memo, kb_cache));
                 // 若全部输入为编译期常量，直接常量折叠为精确 64-bit 结果
                 if let (Some(vslo), Some(vshi)) = (self.as_const(slo), self.as_const(shi)) {
                     let key_consts = match (klo, khi) {
@@ -729,7 +1179,10 @@ impl BvArena {
                 width,
                 sample,
             } => {
-                let sargs = args.into_iter().map(|a| self.simplify_rec(a, memo)).collect();
+                let sargs = args
+                    .into_iter()
+                    .map(|a| self.simplify_rec(a, memo, kb_cache))
+                    .collect();
                 self.intern_node(BvNode::Opaque {
                     asm,
                     args: sargs,
@@ -738,7 +1191,12 @@ impl BvArena {
                 })
             }
             BvNode::UnOp { op, x, width } => {
-                let sx = self.simplify_rec(x, memo);
+                let sx = self.simplify_rec(x, memo, kb_cache);
+                if op == BvUnOp::Trunc {
+                    let out = self.simplify_extract_with_kb(sx, 0, width, kb_cache);
+                    memo.insert(id, out);
+                    return out;
+                }
                 // De Morgan 化简：~(~a & ~b) -> a | b；~(~a | ~b) -> a & b
                 if op == BvUnOp::Not {
                     if let BvNode::BinOp {
@@ -764,17 +1222,123 @@ impl BvArena {
                         }
                     }
                 }
-                self.unop(op, sx, width)
+                let rebuilt = self.unop(op, sx, width);
+                if let Some(c) = self.known_bits(rebuilt, kb_cache).as_const(width) {
+                    self.c(c, width)
+                } else {
+                    rebuilt
+                }
             }
             BvNode::BinOp { op, a, b, width } => {
-                let sa = self.simplify_rec(a, memo);
-                let sb = self.simplify_rec(b, memo);
+                let sa = self.simplify_rec(a, memo, kb_cache);
+                let sb = self.simplify_rec(b, memo, kb_cache);
                 let rebuilt = self.binop(op, sa, sb, width);
-                self.simplify_binop_rules(rebuilt)
+                let after_kb = self.simplify_binop_known_bits(rebuilt, kb_cache);
+                self.simplify_binop_rules(after_kb)
             }
         };
         memo.insert(id, out);
         out
+    }
+
+    /// 基于 Known-Bits 的二元运算化简（消除 VMP 零位右移、多跳冗余掩码、零位字节槽拼接噪声）
+    fn simplify_binop_known_bits(
+        &mut self,
+        id: NodeId,
+        kb_cache: &mut HashMap<NodeId, KnownBits>,
+    ) -> NodeId {
+        let BvNode::BinOp { op, a, b, width } = self.get(id).clone() else {
+            return id;
+        };
+        let kb_self = self.known_bits(id, kb_cache);
+        if let Some(c) = kb_self.as_const(width) {
+            return self.c(c, width);
+        }
+        match op {
+            BvBinOp::And => {
+                if let Some(mask) = self.as_const(b) {
+                    let akb = self.known_bits(a, kb_cache);
+                    // 多跳冗余掩码消除：若 mask 清除的所有位在 a 中已恒为 0 -> 直接返回 a
+                    if (akb.zero | mask) == u64::MAX {
+                        return a;
+                    }
+                    // 穿透 Or / Xor 过滤无交集分支：`(x | y) & mask` 若 `y & mask == 0` -> `x & mask`
+                    if let BvNode::BinOp {
+                        op: bop @ (BvBinOp::Or | BvBinOp::Xor),
+                        a: x,
+                        b: y,
+                        ..
+                    } = self.get(a).clone()
+                    {
+                        let xkb = self.known_bits(x, kb_cache);
+                        let ykb = self.known_bits(y, kb_cache);
+                        if (ykb.zero | !mask) == u64::MAX {
+                            return self.binop(BvBinOp::And, x, b, width);
+                        }
+                        if (xkb.zero | !mask) == u64::MAX {
+                            return self.binop(BvBinOp::And, y, b, width);
+                        }
+                        // 若 mask 已完整保留 x 或 y 且另一支无关，继续留给下一轮化简
+                        let _ = bop;
+                    }
+                }
+            }
+            BvBinOp::Lshr => {
+                if let Some(k_raw) = self.as_const(b) {
+                    let k = (k_raw % u64::from(width.max(1))) as u8;
+                    if k > 0 {
+                        match self.get(a).clone() {
+                            // `((x | y) >> k)` 当一侧高 [k, width) 位恒为 0 -> 丢弃该侧
+                            BvNode::BinOp {
+                                op: BvBinOp::Or | BvBinOp::Xor,
+                                a: x,
+                                b: y,
+                                ..
+                            } => {
+                                let rem = width.saturating_sub(k);
+                                if self.known_bits(x, kb_cache).is_zero_in_range(k, rem) {
+                                    return self.binop(BvBinOp::Lshr, y, b, width);
+                                }
+                                if self.known_bits(y, kb_cache).is_zero_in_range(k, rem) {
+                                    return self.binop(BvBinOp::Lshr, x, b, width);
+                                }
+                            }
+                            // `(x << k) >> k` -> `x & mask(width - k)`（若 x 高 k 位已为 0 则再直接消掩码成 x）
+                            BvNode::BinOp {
+                                op: BvBinOp::Shl,
+                                a: x,
+                                b: sh2,
+                                ..
+                            } if self.as_const(sh2) == Some(u64::from(k)) => {
+                                let keep = self.c(width_mask(width.saturating_sub(k)), width);
+                                let masked = self.binop(BvBinOp::And, x, keep, width);
+                                return self.simplify_binop_known_bits(masked, kb_cache);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            BvBinOp::Add => {
+                // 当无进位字节槽加法出现 `lo + (hi << 8*k)` 时规范为 `Or`，解锁字节重装与 Extract 穿透
+                let is_byte_shift = |n: NodeId| {
+                    matches!(
+                        self.get(n),
+                        BvNode::BinOp { op: BvBinOp::Shl, b: sh, .. }
+                            if self.as_const(*sh).is_some_and(|v| v > 0 && v % 8 == 0)
+                    )
+                };
+                if (is_byte_shift(a) || is_byte_shift(b))
+                    && self
+                        .known_bits(a, kb_cache)
+                        .is_disjoint_nonzero(self.known_bits(b, kb_cache))
+                {
+                    return self.binop(BvBinOp::Or, a, b, width);
+                }
+            }
+            _ => {}
+        }
+        id
     }
 
     /// 识别是否是 `2 * t`（覆盖 `t << 1`、`t * 2`、`t + t`）
@@ -789,6 +1353,106 @@ impl BvArena {
             BvNode::BinOp { op: BvBinOp::Add, a, b, .. } if a == b => Some(*a),
             _ => None,
         }
+    }
+
+    /// 判断节点是否为「多字节按 8-bit 槽位左移 `|` 拼装而成的打包字」（排除纯连续 `SymMemByte` 载荷 `LOAD_LE`），
+    /// 若命中则适合展开为逐字节 `out[i] = ...` 赋值以消除 VMP 字节拼装噪声。
+    fn is_byte_packed_or_tree(&self, root: NodeId, byte_len: usize) -> bool {
+        if !matches!(byte_len, 2 | 4 | 8) {
+            return false;
+        }
+        let width = (byte_len * 8) as u8;
+        if self.width(root) != width {
+            return false;
+        }
+        let mut terms = Vec::with_capacity(byte_len);
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let BvNode::BinOp {
+                op: BvBinOp::Or,
+                a,
+                b,
+                width: w,
+            } = self.get(cur)
+            {
+                if *w == width {
+                    stack.push(*b);
+                    stack.push(*a);
+                    continue;
+                }
+            }
+            terms.push(cur);
+            if terms.len() > byte_len {
+                return false;
+            }
+        }
+        if terms.len() < 2 {
+            return false;
+        }
+        // 排除纯连续 SymMemByte（已有更紧凑的 LOAD16/32/64_LE 表达式）
+        let mut mem_addrs: Vec<Option<u64>> = vec![None; byte_len];
+        let mut all_sym_mem = terms.len() == byte_len;
+        let mut kb_cache = HashMap::new();
+        let mut used_lanes = 0u16;
+        for &t in &terms {
+            if self.as_const(t).is_some() {
+                all_sym_mem = false;
+                continue;
+            }
+            let kb = self.known_bits(t, &mut kb_cache);
+            let mut matched_lane = None;
+            for lane in 0..byte_len {
+                let lane_mask = 0xFFu64 << (lane * 8);
+                if (kb.zero | lane_mask) == u64::MAX {
+                    matched_lane = Some(lane);
+                    break;
+                }
+            }
+            let Some(lane) = matched_lane else {
+                return false;
+            };
+            if (used_lanes & (1u16 << lane)) != 0 {
+                return false;
+            }
+            used_lanes |= 1u16 << lane;
+            if all_sym_mem {
+                // 检查是否为单纯的 `ZExt(SymMemByte) << (lane*8)`
+                let inner = match self.get(t) {
+                    BvNode::BinOp {
+                        op: BvBinOp::Shl,
+                        a,
+                        b,
+                        ..
+                    } if self.as_const(*b) == Some((lane * 8) as u64) => *a,
+                    _ if lane == 0 => t,
+                    _ => {
+                        all_sym_mem = false;
+                        continue;
+                    }
+                };
+                let leaf = match self.get(inner) {
+                    BvNode::UnOp {
+                        op: BvUnOp::ZExt,
+                        x,
+                        ..
+                    } => *x,
+                    _ => inner,
+                };
+                if let BvNode::SymMemByte { addr, .. } = self.get(leaf) {
+                    mem_addrs[lane] = Some(*addr);
+                } else {
+                    all_sym_mem = false;
+                }
+            }
+        }
+        if all_sym_mem {
+            if let Some(base) = mem_addrs[0] {
+                if (0..byte_len).all(|i| mem_addrs[i] == Some(base.wrapping_add(i as u64))) {
+                    return false;
+                }
+            }
+        }
+        used_lanes.count_ones() >= 2
     }
 
     fn simplify_binop_rules(&mut self, id: NodeId) -> NodeId {
@@ -3521,6 +4185,8 @@ struct EmitMeta<'a> {
     expected_bytes_hex: Option<&'a str>,
     eval_bytes_hex: Option<&'a str>,
     verified: Option<bool>,
+    /// 单块（2/4/8B）按字节拼装 `Or` 树展开的逐字节根节点，用于生成 `uint8_t out[N]; out[i] = ...;`
+    single_packed_bytes: Option<&'a [NodeId]>,
 }
 
 struct CCodeEmitter<'a> {
@@ -3578,9 +4244,14 @@ impl<'a> CCodeEmitter<'a> {
         let eval_bytes_hex = meta.eval_bytes_hex;
         let verified = meta.verified;
         // 1. 收集从全部输出根可达的符号输入与查找表
+        let emit_roots: Vec<NodeId> = if let Some(pbytes) = meta.single_packed_bytes {
+            pbytes.to_vec()
+        } else {
+            chunks.iter().map(|c| c.root).collect()
+        };
         let mut reachable = HashSet::new();
-        for ch in chunks {
-            arena.visit_reachable(ch.root, &mut reachable);
+        for &r in &emit_roots {
+            arena.visit_reachable(r, &mut reachable);
         }
 
         let mut raw_mem_addrs: BTreeMap<u64, Option<u8>> = BTreeMap::new();
@@ -3659,10 +4330,10 @@ impl<'a> CCodeEmitter<'a> {
         let mut ref_count: HashMap<NodeId, usize> = HashMap::new();
         let mut order: Vec<NodeId> = Vec::new();
         let mut visited = HashSet::new();
-        for ch in chunks {
-            collect_postorder(arena, ch.root, &mut visited, &mut ref_count, &mut order);
+        for &r in &emit_roots {
+            collect_postorder(arena, r, &mut visited, &mut ref_count, &mut order);
         }
-        let root_set: HashSet<NodeId> = chunks.iter().map(|c| c.root).collect();
+        let root_set: HashSet<NodeId> = emit_roots.iter().copied().collect();
 
         let mut emitter = Self {
             arena,
@@ -3748,6 +4419,30 @@ impl<'a> CCodeEmitter<'a> {
                 }
             }
             "void"
+        } else if let Some(pbytes) = meta.single_packed_bytes {
+            let n = pbytes.len();
+            body_tail.push_str(&format!("    uint8_t out[{n}];\n"));
+            for (i, &bid) in pbytes.iter().enumerate() {
+                let expr = emitter.fmt_expr(bid, 0);
+                body_tail.push_str(&format!("    out[{i}] = {expr};\n"));
+            }
+            match n {
+                2 => {
+                    emitter.need_load16 = true;
+                    body_tail.push_str("    return LOAD16_LE(out);\n");
+                    "uint16_t"
+                }
+                4 => {
+                    emitter.need_load32 = true;
+                    body_tail.push_str("    return LOAD32_LE(out);\n");
+                    "uint32_t"
+                }
+                _ => {
+                    emitter.need_load64 = true;
+                    body_tail.push_str("    return LOAD64_LE(out);\n");
+                    "uint64_t"
+                }
+            }
         } else {
             let root = chunks[0].root;
             let root_expr = emitter.fmt_expr(root, 0);
@@ -4932,8 +5627,19 @@ fn smt_clz(sx: &str, width: u8) -> String {
 // ============================================================================
 
 impl TraceReader {
-    /// 动态污点切片 → 单路径符号提升 → 代数/MBA 化简 → 自校验精简伪 C（及可选 SMT-LIB2）
+    /// 动态污点切片 → 单路径符号提升 → 代数/MBA/Known-Bits 化简 → 自校验精简伪 C（及可选 SMT-LIB2）
     pub fn decompile_slice(&self, seed: &TaintSeed, opts: &DecompileOptions) -> DecompileReport {
+        self.decompile_slice_with_refs(seed, opts, &[])
+    }
+
+    /// 多样本联合反编译：传入一份或多份同入口参考轨迹，跨 ASLR 对比模块相对地址与指令 PC 读值，
+    /// 防止单样本中未写入的动态变量（如自增 `seq` 或 `xor_mask`）被 `--fold-rodata` 误折为常量。
+    pub fn decompile_slice_with_refs(
+        &self,
+        seed: &TaintSeed,
+        opts: &DecompileOptions,
+        ref_traces: &[(&str, &TraceReader)],
+    ) -> DecompileReport {
         // 内部使用 max_steps: usize::MAX 避免截断因果链导致中段指令静默常量折叠；返回前再按 opts.max_steps 截取展示步数
         let taint_opts = TaintOptions {
             anchor_idx: opts.anchor_idx,
@@ -5011,6 +5717,100 @@ impl TraceReader {
                     }
                 }
             }
+        }
+
+        // 多样本参考轨迹交叉对比（跨 ASLR）：仅在启用 `--fold-rodata` 时识别单样本只读但在参考轨迹中
+        // 发生变化的字节，将其加入 ever_written_mem 防止被误折成编译期常量。
+        let mut ref_dynamic_prevented = 0usize;
+        let mut ref_trace_notes: Vec<String> = Vec::new();
+        if opts.fold_rodata && !ref_traces.is_empty() {
+            let resolve_mod_rel = |r: &TraceReader, addr: u64| -> Option<(String, u64)> {
+                for m in r.modules() {
+                    if addr >= m.base && addr < m.base.saturating_add(m.size) {
+                        return Some((m.basename().to_string(), addr - m.base));
+                    }
+                }
+                None
+            };
+            let mut ref_mod_bytes: HashMap<(String, u64), HashSet<u8>> = HashMap::new();
+            let mut ref_pc_vals: HashMap<(String, u64), HashSet<u64>> = HashMap::new();
+            let mut ref_abs_bytes: HashMap<u64, HashSet<u8>> = HashMap::new();
+            for &(_, rr) in ref_traces {
+                for i in 0..rr.ext_len() {
+                    let Some(ev) = rr.get_ext(i) else {
+                        break;
+                    };
+                    if ev.kind == ExtKind::MemRead as u8 {
+                        let sz = (ev.size_or_reg as usize).clamp(1, 8);
+                        let masked_val = ev.value & width_mask((sz * 8) as u8);
+                        let raw = ev.value.to_le_bytes();
+                        // 仅对非模块（堆/栈）读取记录 (module, rel_pc) 值集合，防止共享读指令上的 .rodata 常量污染堆动态判定
+                        if resolve_mod_rel(rr, ev.addr).is_none() {
+                            if let Some((mname, rel_pc)) = resolve_mod_rel(rr, ev.pc) {
+                                ref_pc_vals
+                                    .entry((mname, rel_pc))
+                                    .or_default()
+                                    .insert(masked_val);
+                            }
+                        }
+                        for (b, &bv) in raw[..sz].iter().enumerate() {
+                            let a = ev.addr.wrapping_add(b as u64);
+                            if let Some((mname, rel_a)) = resolve_mod_rel(rr, a) {
+                                ref_mod_bytes.entry((mname, rel_a)).or_default().insert(bv);
+                            } else if rr.modules().is_empty() {
+                                ref_abs_bytes.entry(a).or_default().insert(bv);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut rescued_addrs: HashSet<u64> = HashSet::new();
+            for i in 0..self.ext_len() {
+                let Some(ev) = self.get_ext(i) else {
+                    break;
+                };
+                if ev.kind != ExtKind::MemRead as u8 {
+                    continue;
+                }
+                let sz = (ev.size_or_reg as usize).clamp(1, 8);
+                let masked_val = ev.value & width_mask((sz * 8) as u8);
+                let raw = ev.value.to_le_bytes();
+                // 仅对无法映射到固定模块偏移的堆/栈动态地址回退使用 (module, rel_pc) 集合包含检查，
+                // 避免循环/查表读取多个 .rodata 常量值时误伤常量折叠！
+                let pc_val_unseen = resolve_mod_rel(self, ev.pc)
+                    .and_then(|k| ref_pc_vals.get(&k))
+                    .is_some_and(|vals| !vals.contains(&masked_val));
+                for (b, &bv) in raw[..sz].iter().enumerate() {
+                    let a = ev.addr.wrapping_add(b as u64);
+                    if lifter.ever_written_mem.contains(&a) {
+                        continue;
+                    }
+                    let mod_key = resolve_mod_rel(self, a);
+                    let is_dynamic = if let Some(ref k) = mod_key {
+                        ref_mod_bytes
+                            .get(k)
+                            .is_some_and(|vals| vals.iter().any(|&v| v != bv))
+                    } else {
+                        let abs_differs = self.modules().is_empty()
+                            && ref_abs_bytes
+                                .get(&a)
+                                .is_some_and(|vals| vals.iter().any(|&v| v != bv));
+                        abs_differs || pc_val_unseen
+                    };
+                    if is_dynamic {
+                        lifter.ever_written_mem.insert(a);
+                        rescued_addrs.insert(a);
+                    }
+                }
+            }
+            ref_dynamic_prevented = rescued_addrs.len();
+            let labels: Vec<&str> = ref_traces.iter().map(|&(l, _)| l).collect();
+            ref_trace_notes.push(format!(
+                "refs=[{}] | prevented {} dynamic byte(s) from constant folding",
+                labels.join(", "),
+                ref_dynamic_prevented
+            ));
         }
 
         if !self.is_empty() {
@@ -5355,23 +6155,100 @@ impl TraceReader {
             for ch in &mut chunks {
                 ch.root = lifter.arena.simplify_root(ch.root);
             }
+            // 将多字节打包的 `Or` 字节拼装块拆成逐字节 `out[off + i] = ...`（在 CSE 与 verify 之前完成，保持 100% 位精确）
+            if is_multi_buf {
+                let mut expanded = Vec::with_capacity(chunks.len() * 2);
+                for ch in chunks {
+                    if lifter.arena.is_byte_packed_or_tree(ch.root, ch.byte_len) {
+                        for b in 0..ch.byte_len {
+                            let byte_node = lifter.arena.extract(ch.root, (b * 8) as u8, 8);
+                            let simp_byte = lifter.arena.simplify_root(byte_node);
+                            let exp_b = ch.expected.map(|v| (v >> (b * 8)) & 0xFF);
+                            expanded.push(OutputChunkSpec {
+                                byte_offset: ch.byte_offset + b,
+                                byte_len: 1,
+                                root: simp_byte,
+                                expected: exp_b,
+                                evaluated: None,
+                            });
+                        }
+                    } else {
+                        expanded.push(ch);
+                    }
+                }
+                chunks = expanded;
+            }
         }
-        let final_roots: Vec<NodeId> = chunks.iter().map(|c| c.root).collect();
+        // 标量模式下若是字节拼装 Or 树，同样在统计 simplified_nodes 与 verify 之前展开并逐字节自校验，
+        // 确保最终输出的 `out[i] = ...` 表达式 100% 经过 bit-exact 验证。
+        let single_packed_bytes: Option<Vec<NodeId>> = if !is_multi_buf
+            && opts.simplify
+            && chunks.len() == 1
+            && lifter
+                .arena
+                .is_byte_packed_or_tree(chunks[0].root, chunks[0].byte_len)
+        {
+            let root = chunks[0].root;
+            let n = chunks[0].byte_len;
+            let mut bytes = Vec::with_capacity(n);
+            for b in 0..n {
+                let bn = lifter.arena.extract(root, (b * 8) as u8, 8);
+                bytes.push(lifter.arena.simplify_root(bn));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+
+        let final_roots: Vec<NodeId> = if let Some(ref sb) = single_packed_bytes {
+            sb.clone()
+        } else {
+            chunks.iter().map(|c| c.root).collect()
+        };
         let simplified_nodes = lifter.arena.count_reachable_many(&final_roots);
 
         let mut any_mismatch = false;
         let mut all_verified = !chunks.is_empty();
-        for ch in &mut chunks {
-            ch.evaluated = lifter.arena.eval_sample(ch.root);
-            match (ch.expected, ch.evaluated) {
-                (Some(exp), Some(ev)) => {
-                    let m = width_mask(lifter.arena.width(ch.root));
-                    if (exp & m) != (ev & m) {
-                        any_mismatch = true;
+        if let Some(ref sb) = single_packed_bytes {
+            // 标量字节拼装展开模式：直接由逐字节 sb 驱动 evaluated_output / verified / smt2，保证 C 代码、自校验与 SMT2 严格一致
+            let exp_opt = chunks.first().and_then(|c| c.expected);
+            let mut packed_val = 0u64;
+            let mut all_bytes_eval = !sb.is_empty();
+            for (b, &bn) in sb.iter().enumerate() {
+                match (exp_opt, lifter.arena.eval_sample(bn)) {
+                    (Some(exp), Some(ev)) => {
+                        let eb = ev & 0xFF;
+                        packed_val |= eb << (b * 8);
+                        if ((exp >> (b * 8)) & 0xFF) != eb {
+                            any_mismatch = true;
+                        }
+                    }
+                    (None, Some(ev)) => {
+                        packed_val |= (ev & 0xFF) << (b * 8);
+                        all_verified = false;
+                    }
+                    _ => {
+                        all_bytes_eval = false;
+                        all_verified = false;
                     }
                 }
-                _ => {
-                    all_verified = false;
+            }
+            if let Some(ch0) = chunks.first_mut() {
+                ch0.evaluated = all_bytes_eval.then_some(packed_val);
+            }
+        } else {
+            for ch in &mut chunks {
+                ch.evaluated = lifter.arena.eval_sample(ch.root);
+                match (ch.expected, ch.evaluated) {
+                    (Some(exp), Some(ev)) => {
+                        let m = width_mask(lifter.arena.width(ch.root));
+                        if (exp & m) != (ev & m) {
+                            any_mismatch = true;
+                        }
+                    }
+                    _ => {
+                        all_verified = false;
+                    }
                 }
             }
         }
@@ -5441,11 +6318,28 @@ impl TraceReader {
                 expected_bytes_hex: expected_output_bytes_hex.as_deref(),
                 eval_bytes_hex: evaluated_output_bytes_hex.as_deref(),
                 verified,
+                single_packed_bytes: single_packed_bytes.as_deref(),
             },
         );
-        let smt2 = opts
-            .emit_smt2
-            .then(|| emit_smt2_multi(&lifter.arena, &chunks));
+        let smt2 = opts.emit_smt2.then(|| {
+            if let Some(ref sb) = single_packed_bytes {
+                let exp0 = chunks.first().and_then(|c| c.expected);
+                let byte_chunks: Vec<OutputChunkSpec> = sb
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &bn)| OutputChunkSpec {
+                        byte_offset: b,
+                        byte_len: 1,
+                        root: bn,
+                        expected: exp0.map(|v| (v >> (b * 8)) & 0xFF),
+                        evaluated: lifter.arena.eval_sample(bn),
+                    })
+                    .collect();
+                emit_smt2_multi(&lifter.arena, &byte_chunks)
+            } else {
+                emit_smt2_multi(&lifter.arena, &chunks)
+            }
+        });
 
         let slice_insns = bwd.steps.len();
         let taint_steps = if opts.max_steps > 0 && bwd.steps.len() > opts.max_steps {
@@ -5471,6 +6365,8 @@ impl TraceReader {
             expected_output_bytes_hex,
             evaluated_output_bytes_hex,
             verified,
+            ref_dynamic_prevented,
+            ref_trace_notes,
             c_code,
             smt2,
             taint_steps,
@@ -5529,6 +6425,72 @@ mod tests {
         assert_eq!(
             arena.eval_sample(rot_simp),
             Some(u64::from(0x1234_5678u32.rotate_right(7)))
+        );
+    }
+
+    #[test]
+    fn test_known_bits_and_vmp_byte_packing_simplification() {
+        let mut arena = BvArena::default();
+        // 模拟 VMP 把 1 字节存进 64 位虚拟寄存器后产生的典型零位噪声：
+        // (uint8_t)(((uint32_t)t0 | (((t1 >> 8) & 0xff) << 8)) | ((t2 & 0xff) << 16))
+        let b0 = arena.sym_mem_byte(0x1000, Some(0xAB));
+        let b1 = arena.sym_mem_byte(0x1001, Some(0xCD));
+        let t0 = arena.unop(BvUnOp::ZExt, b0, 64);
+        let t1 = arena.unop(BvUnOp::ZExt, b1, 64);
+
+        // 1. (uint64_t)(uint8_t)b1 >> 8 必须经 Known-Bits 直接折叠为 0
+        let c8 = arena.c(8, 64);
+        let sh8 = arena.binop(BvBinOp::Lshr, t1, c8, 64);
+        assert_eq!(arena.simplify_root(sh8), arena.c(0, 64));
+
+        // 2. ((t0 ^ 0x55) | (((t1 >> 8) & 0xff) << 8)) & 0xff 必须穿透消除冗余高位与掩码
+        let c55 = arena.c(0x55, 64);
+        let x0 = arena.binop(BvBinOp::Xor, t0, c55, 64);
+        let cff = arena.c(0xFF, 64);
+        let sh8_masked = arena.binop(BvBinOp::And, sh8, cff, 64);
+        let noise = arena.binop(BvBinOp::Shl, sh8_masked, c8, 64);
+        let or_noisy = arena.binop(BvBinOp::Or, x0, noise, 64);
+        let masked = arena.binop(BvBinOp::And, or_noisy, cff, 64);
+        let simp = arena.simplify_root(masked);
+        assert_eq!(simp, x0);
+        assert_eq!(arena.eval_sample(simp), Some(0xAB ^ 0x55));
+
+        // 3. 连续 8 字节打包 Or 树识别与逐字节穿透展开（out[0..7]）
+        let mut packed = arena.c(0, 64);
+        let mut expected_u64 = 0u64;
+        for i in 0..8usize {
+            let bi = arena.sym_mem_byte(0x2000 + i as u64, Some(0x10 + i as u8));
+            let bi_ext = arena.unop(BvUnOp::ZExt, bi, 64);
+            let k = arena.c((0xA0 + i) as u64, 64);
+            let lane = arena.binop(BvBinOp::Xor, bi_ext, k, 64);
+            let sh = arena.c((i * 8) as u64, 64);
+            let shifted = arena.binop(BvBinOp::Shl, lane, sh, 64);
+            packed = arena.binop(BvBinOp::Or, packed, shifted, 64);
+            expected_u64 |= u64::from((0x10 + i as u8) ^ (0xA0 + i as u8)) << (i * 8);
+        }
+        let packed_simp = arena.simplify_root(packed);
+        assert!(
+            arena.is_byte_packed_or_tree(packed_simp, 8),
+            "8 字节异或打包字必须被识别为 byte_packed_or_tree"
+        );
+        assert_eq!(arena.eval_sample(packed_simp), Some(expected_u64));
+        for i in 0..8usize {
+            let ex = arena.extract(packed_simp, (i * 8) as u8, 8);
+            let ex_simp = arena.simplify_root(ex);
+            let exp_b = (expected_u64 >> (i * 8)) & 0xFF;
+            assert_eq!(arena.eval_sample(ex_simp), Some(exp_b));
+        }
+
+        // 4. 回归测试：Extract(Shl(a, 8, bw=32), lsb=28, width=8) 不得泄露已被左移移出的高位
+        let a32 = arena.sym_reg(0, 32, Some(0x1234_5678));
+        let k8_32 = arena.c(8, 32);
+        let shl32 = arena.binop(BvBinOp::Shl, a32, k8_32, 32); // 0x3456_7800
+        let ext_hi = arena.extract(shl32, 28, 8); // (0x3456_7800 >> 28) & 0xff == 0x03
+        let ext_hi_simp = arena.simplify_root(ext_hi);
+        assert_eq!(
+            arena.eval_sample(ext_hi_simp),
+            Some(0x03),
+            "Extract(Shl) 越界高位不得泄露原值高位字节"
         );
     }
 }

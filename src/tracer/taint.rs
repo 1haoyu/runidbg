@@ -1468,6 +1468,8 @@ impl TraceReader {
         let mut wanted_mem: BTreeSet<u64> = BTreeSet::new();
         let mut pinned_origin_mem: BTreeSet<u64> = BTreeSet::new();
         let mut origin_annotations: Vec<String> = Vec::new();
+        // 懒加载缓存全部 srand 事件，避免每次命中 rand() 重复全表扫描 .ext
+        let mut cached_srand_events: Option<Vec<crate::tracer::record::HleTraceEvent>> = None;
 
         match *target {
             TaintSeed::Mem { addr, len } => {
@@ -1569,6 +1571,28 @@ impl TraceReader {
                         let vstr = ret_val.map(|v| format!(" -> 0x{v:x}")).unwrap_or_default();
                         let note = format!("[ORIGIN: HLE {}() #{seq} @ 0x{:016x}{vstr}]", hle.op, hle.pc);
                         origin_annotations.push(note.clone());
+                        // 若命中 rand/random 起源，自动回溯最近一次 srand(seed) 调用并一并标注（lrand48 由 srand48 独立播种，不误关联 srand）
+                        if matches!(hle.op, "rand" | "random") {
+                            let srands = cached_srand_events.get_or_insert_with(|| {
+                                self.hle_events()
+                                    .into_iter()
+                                    .filter(|e| e.op == "srand")
+                                    .collect()
+                            });
+                            if let Some(seed_ev) = srands
+                                .iter()
+                                .filter(|e| e.seq_low32 <= seq)
+                                .max_by_key(|e| e.seq_low32)
+                            {
+                                let snote = format!(
+                                    "[ORIGIN: HLE srand(seed=0x{:x}) #{} @ 0x{:016x} (seeded {})]",
+                                    seed_ev.src, seed_ev.seq_low32, seed_ev.pc, hle.op
+                                );
+                                if !origin_annotations.contains(&snote) {
+                                    origin_annotations.push(snote);
+                                }
+                            }
+                        }
                         note
                     } else {
                         format!("HLE {}(len={})", hle.op, hle.len)

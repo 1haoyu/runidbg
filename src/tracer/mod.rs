@@ -8,11 +8,12 @@ pub mod taint;
 pub mod vm;
 
 pub use analysis::{
-    decode_modules_meta, encode_modules_meta, format_strings_report, identify_trace_functions,
-    jni_method_name_by_offset, parse_elf_source_spec, resolve_addr_in_modules,
-    resolve_sibling_modules_path, scan_trace_strings, write_modules_sidecar, ElfSymbolSource,
-    ExternalCallStat, FuncIdentifyOptions, FuncIdentifyReport, FuncSortBy, IdentifiedFunction,
-    ResolvedAddr, StringScanOptions, StringSortBy, SymbolResolver, TraceModuleInfo, TraceStringHit,
+    arm64_linux_syscall_name, decode_modules_meta, encode_modules_meta, format_strings_report,
+    format_svc_inline, identify_trace_functions, jni_method_name_by_offset, parse_elf_source_spec,
+    resolve_addr_in_modules, resolve_sibling_modules_path, scan_trace_strings,
+    write_modules_sidecar, ElfSymbolSource, ExternalCallStat, FuncIdentifyOptions,
+    FuncIdentifyReport, FuncSortBy, IdentifiedFunction, ResolvedAddr, StringScanOptions,
+    StringSortBy, SymbolResolver, TraceModuleInfo, TraceStringHit,
 };
 pub use archive::{
     TraceArchive, TraceArchiveInfo, TraceArchivePackOptions, TraceArchiveUnpackResult,
@@ -25,8 +26,9 @@ pub use engine::{
     MAX_HLE_MEM_WRITE_PAYLOAD_BYTES,
 };
 pub use reader::{
-    resolve_sibling_ext_path, CallTreeNode, CryptoHitGroup, DiffTaintByteSpan, DiffTaintReport,
-    MemPatternHit, TraceDiffEntry, TraceDiffSummary, TraceQueryHit, TraceReader,
+    batch_diff_traces, resolve_sibling_ext_path, BatchDiffByteClass, BatchDiffByteStat,
+    BatchDiffOptions, BatchDiffReport, CallTreeNode, CryptoHitGroup, DiffTaintByteSpan,
+    DiffTaintReport, MemPatternHit, TraceDiffEntry, TraceDiffSummary, TraceQueryHit, TraceReader,
 };
 pub use record::{
     decode_instruction_with_options, decode_instruction_with_reg, format_ascii_hint, ExtKind,
@@ -36,5 +38,6 @@ pub use record::{
 pub use taint::{format_reg_slot, parse_reg_slot, TaintOptions, TaintReport, TaintSeed, TaintStep};
 pub use vm::{
     parse_gpr_slot, VmAnalysisOptions, VmAnalysisReport, VmBitField, VmDecodedWord,
-    VmDispatcherCandidate, VmHandlerStat, VmRegDiff, VmRegfileConfig, VmStep, VmWordLayout,
+    VmDispatcherCandidate, VmExitCall, VmHandlerStat, VmRegDiff, VmRegfileConfig, VmStep,
+    VmWordLayout,
 };

@@ -1,6 +1,6 @@
 id=runidbg_zygisk
 name=runidbg Zygisk Hybrid Tracer
-version=v0.5.4
-versionCode=504
+version=v0.6.0
+versionCode=600
 author=tiwe0
 description=In-process 1:1 zero-copy ARM64 Unicorn / optional QBDI hybrid tracer for Android (Magisk / KernelSU / APatch Zygisk API v4).

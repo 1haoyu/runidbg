@@ -329,9 +329,9 @@ struct PooledQbdiVm {
     trace_capacity: usize,
     tracer: BinaryTracer,
     router_epoch: u64,
-    /// 与 `router_epoch` 同步的活跃 Hook 快照、回退跳板包围盒、双 64-bit Bloom 位图与扁平跳转表
+    /// 与 `router_epoch` 同步的活跃 Hook 快照、回退跳板包围盒、双 64-bit Bloom 位图与扁平跳转表 `(target_pc, fallback_addr, hook_idx)`
     cached_active_hooks: Vec<Arc<HookEntry>>,
-    cached_target_redirects: Vec<(u64, u64)>,
+    cached_target_redirects: Vec<(u64, u64, usize)>,
     fb_min: u64,
     fb_max: u64,
     target_bloom0: u64,
@@ -346,13 +346,16 @@ struct PooledQbdiVm {
 }
 
 #[cfg(feature = "qbdi")]
-fn compute_hook_filters(hooks: &[Arc<HookEntry>]) -> (u64, u64, u64, u64, Vec<(u64, u64)>) {
+#[allow(clippy::type_complexity)]
+fn compute_hook_filters(
+    hooks: &[Arc<HookEntry>],
+) -> (u64, u64, u64, u64, Vec<(u64, u64, usize)>) {
     let mut fb_min = u64::MAX;
     let mut fb_max = 0u64;
     let mut target_bloom0 = 0u64;
     let mut target_bloom1 = 0u64;
     let mut target_redirects = Vec::with_capacity(hooks.len());
-    for h in hooks {
+    for (idx, h) in hooks.iter().enumerate() {
         let s = h.fallback_addr;
         let e = s.saturating_add(h.fallback_len as u64);
         if s < e {
@@ -364,7 +367,7 @@ fn compute_hook_filters(hooks: &[Arc<HookEntry>]) -> (u64, u64, u64, u64, Vec<(u
             let (b0, b1) = target_bloom_bits(t);
             target_bloom0 |= b0;
             target_bloom1 |= b1;
-            target_redirects.push((t, h.fallback_addr));
+            target_redirects.push((t, h.fallback_addr, idx));
         }
     }
     if fb_min == u64::MAX {
@@ -750,6 +753,8 @@ struct ActiveCallState<'a> {
     fatal_error: Option<String>,
     pending_transfers: Vec<PendingTransfer>,
     cxa_guards: CxaGuardTracker,
+    /// 按 `pooled.cached_active_hooks` 下标统计被外层 QBDI 执行吸收的内层兄弟 Hook 命中次数
+    absorbed_counts: Vec<u64>,
 }
 
 #[cfg(feature = "qbdi")]
@@ -934,12 +939,17 @@ extern "C" fn qbdi_on_preinst(
         let canonical_pc = untag_tbi(pc);
         let (b0, b1) = target_bloom_bits(canonical_pc);
         if (state.target_bloom0 & b0) != 0 && (state.target_bloom1 & b1) != 0 {
-            if let Some(&(_, fallback_addr)) = state
+            if let Some(&(_, fallback_addr, hook_idx)) = state
                 .pooled
                 .cached_target_redirects
                 .iter()
-                .find(|&&(t, _)| t == canonical_pc)
+                .find(|&&(t, _, _)| t == canonical_pc)
             {
+                if canonical_pc != untag_tbi(state.entry_target_pc) {
+                    if let Some(slot) = state.absorbed_counts.get_mut(hook_idx) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
                 // SAFETY: inout_pc 由 shim 传入有效栈指针
                 unsafe {
                     if !inout_pc.is_null() {
@@ -1262,6 +1272,7 @@ pub(crate) fn run_qbdi_call(
     let target_bloom1 = pooled.target_bloom1;
 
     let svc_handler = rt.svc_handler();
+    let absorbed_len = pooled.cached_active_hooks.len();
     let has_svc_handler = u8::from(svc_handler.is_some());
     let mut call_state = ActiveCallState {
         pooled,
@@ -1283,6 +1294,7 @@ pub(crate) fn run_qbdi_call(
         fatal_error: None,
         pending_transfers: Vec::with_capacity(8),
         cxa_guards: CxaGuardTracker::new(),
+        absorbed_counts: vec![0; absorbed_len],
     };
 
     let cbs = ffi::RunidbgQbdiCallbacks {
@@ -1367,6 +1379,14 @@ pub(crate) fn run_qbdi_call(
     let fatal_error = call_state.fatal_error.take();
     let recorded_insns = call_state.pooled.tracer.stats.recorded_insns;
     let total_insns = call_state.pooled.tracer.stats.total_insns;
+    let absorbed_hooks: Vec<(String, u64)> = call_state
+        .pooled
+        .cached_active_hooks
+        .iter()
+        .zip(call_state.absorbed_counts.iter())
+        .filter(|(_, &cnt)| cnt > 0)
+        .map(|(h, &cnt)| (h.name.clone(), cnt))
+        .collect();
 
     if let Some(err_msg) = fatal_error {
         if recorded_insns > 0 {
@@ -1378,6 +1398,7 @@ pub(crate) fn run_qbdi_call(
                 escapes,
                 svc_count,
                 TraceFlushStatus::Error(&err_msg),
+                &absorbed_hooks,
             );
         }
         return Err(EmulateError {
@@ -1407,6 +1428,7 @@ pub(crate) fn run_qbdi_call(
                 escapes,
                 svc_count,
                 TraceFlushStatus::Error(&msg),
+                &absorbed_hooks,
             );
         }
         return Err(EmulateError {
@@ -1448,6 +1470,7 @@ pub(crate) fn run_qbdi_call(
         escapes,
         svc_count,
         flush_status,
+        &absorbed_hooks,
     );
 
     if terminated_by_exit {

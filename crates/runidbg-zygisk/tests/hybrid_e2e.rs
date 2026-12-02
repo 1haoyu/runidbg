@@ -2363,3 +2363,312 @@ fn test_hybrid_nonlocal_native_return_via_svc_and_escape() {
 fn test_qbdi_nonlocal_native_return_via_svc_and_escape() {
     run_nonlocal_native_return_case(runidbg_zygisk::config::TraceBackend::Qbdi);
 }
+
+fn run_hook_filter_dedup_and_nested_absorption_case(
+    backend: runidbg_zygisk::config::TraceBackend,
+) {
+    use runidbg_zygisk::config::{parse_filter_expr, parse_reg_spec, HookFilterSpec};
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 同一页放置 outer(x0, x1, w2) 与 inner(x0)：outer 内部直接调用 inner 两次！
+    let page = JitCodePage::from_asm(
+        r#"
+    outer:
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        stp x19, x20, [sp, #16]
+        mov x19, x0
+        mov x20, x2
+        bl inner
+        add x0, x0, x20
+        bl inner
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #32
+        ret
+        nop
+        nop
+        nop
+    inner:
+        stp x29, x30, [sp, #-16]!
+        mov x29, sp
+        add x0, x0, #5
+        ldp x29, x30, [sp], #16
+        ret
+        "#,
+    );
+    let outer_va = page.base_va();
+    let inner_va = page.base_va() + 14 * 4;
+
+    let events = Arc::new(Mutex::new(Vec::<(String, Vec<(String, u64)>, String)>::new()));
+    let ev_clone = Arc::clone(&events);
+    rt.set_config(HybridConfig {
+        backend,
+        trace_level: TraceLevel::Fast,
+        max_insns: 100_000,
+        max_hits: 8,
+        stealth: false,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        ev_clone.lock().unwrap().push((
+            ev.hook_name,
+            ev.absorbed_hooks,
+            ev.info.note.unwrap_or_default(),
+        ));
+    })));
+    rt.register_emulated_module(
+        "libfilter_nested.so",
+        page.base_va(),
+        page.end_va(),
+        vec![(page.base_va(), page.end_va())],
+    );
+
+    let filter = HookFilterSpec {
+        clauses: parse_filter_expr("w2 != 0x01000003").unwrap(),
+        unique_reg: Some(parse_reg_spec("w2").unwrap()),
+        max_hits: Some(8),
+        ..Default::default()
+    };
+    let h_outer = rt
+        .install_hook_with_options(
+            "outer",
+            outer_va,
+            page.base_va(),
+            Some(8),
+            page.is_jit,
+            Some(backend),
+            filter,
+        )
+        .expect("install outer");
+    let h_inner = rt
+        .install_hook_with_backend(
+            "inner",
+            inner_va,
+            page.base_va(),
+            Some(8),
+            page.is_jit,
+            Some(backend),
+        )
+        .expect("install inner");
+
+    type OuterFn = extern "C" fn(u64, u64, u64) -> u64;
+    let f_outer: OuterFn = unsafe { std::mem::transmute(outer_va as usize) };
+
+    // 1) w2 == 0x01000003 被 filter 直接放行原生执行：不产 outer trace（原生 outer 调用的 inner 自身独立命中 2 次）
+    assert_eq!(f_outer(10, 0, 0x01000003), 10 + 5 + 0x01000003 + 5);
+    {
+        let mut evs = events.lock().unwrap();
+        assert_eq!(
+            evs.iter().filter(|(n, _, _)| n == "outer").count(),
+            0,
+            "filter 拦截时不得产出 outer trace"
+        );
+        assert_eq!(
+            evs.iter().filter(|(n, _, _)| n == "inner").count(),
+            2,
+            "outer 原生直通时 inner 应正常独立命中 2 次"
+        );
+        evs.clear();
+    }
+
+    // 2) w2 == 0x20 首次命中 -> 录制 1 份 outer trace，且记录吸收 inner 2 次（不单独产出 inner trace）！
+    assert_eq!(f_outer(10, 0, 0x20), 10 + 5 + 0x20 + 5);
+    // 3) w2 == 0x20 第二次命中 -> 被 unique_reg 去重直接放行（不产 outer trace）
+    assert_eq!(f_outer(10, 0, 0x20), 10 + 5 + 0x20 + 5);
+    // 4) w2 == 0x21 新取值 -> 录制第 2 份 outer trace
+    assert_eq!(f_outer(10, 0, 0x21), 10 + 5 + 0x21 + 5);
+
+    // 5) reset_hit_counts() 清空去重集合后，w2 == 0x20 可再次录制
+    rt.reset_hit_counts();
+    assert_eq!(f_outer(10, 0, 0x20), 10 + 5 + 0x20 + 5);
+
+    {
+        let evs = events.lock().unwrap();
+        let outer_evs: Vec<_> = evs.iter().filter(|(n, _, _)| n == "outer").collect();
+        assert_eq!(outer_evs.len(), 3, "outer 应精确录制 3 份 trace ({backend:?})");
+        for (_, absorbed, note) in outer_evs {
+            assert_eq!(
+                absorbed,
+                &vec![("inner".to_string(), 2u64)],
+                "外层 trace 必须透明记录内层 Hook 被吸收 2 次 ({backend:?})"
+            );
+            assert!(
+                note.contains("absorbed=inner:2"),
+                "note 元数据必须包含 absorbed=inner:2: {note}"
+            );
+        }
+    }
+
+    rt.uninstall_hook(h_outer).unwrap();
+    rt.uninstall_hook(h_inner).unwrap();
+    rt.reset_for_tests().unwrap();
+}
+
+#[test]
+fn test_hybrid_filter_dedup_and_nested_absorption() {
+    run_hook_filter_dedup_and_nested_absorption_case(runidbg_zygisk::config::TraceBackend::Unicorn);
+}
+
+#[cfg(feature = "qbdi")]
+#[test]
+fn test_qbdi_filter_dedup_and_nested_absorption() {
+    run_hook_filter_dedup_and_nested_absorption_case(runidbg_zygisk::config::TraceBackend::Qbdi);
+}
+
+#[test]
+fn test_hybrid_probe_mode_str_mem_filter_and_hot_control() {
+    use runidbg_zygisk::config::{
+        parse_mem_filter_expr, parse_str_filter_expr, HookFilterSpec, TraceBackend,
+    };
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 简单函数：f(ptr_x0, buf_x1) -> ldrb w2, [x1]; add x0, x2, #7; ret
+    let page = JitCodePage::from_asm(
+        r#"
+            ldrb w2, [x1]
+            add x0, x2, #7
+            nop
+            nop
+            ret
+        "#,
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ev_clone = Arc::clone(&events);
+    let ctrl_path = std::env::temp_dir().join(format!(
+        "runidbg_hot_ctrl_{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&ctrl_path);
+
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Unicorn,
+        trace_level: TraceLevel::Fast,
+        max_insns: 100_000,
+        max_hits: 8,
+        stealth: false,
+        control_file: ctrl_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        ev_clone.lock().unwrap().push(ev.hook_name);
+    })));
+    rt.register_emulated_module(
+        "libprobe_test.so",
+        page.base_va(),
+        page.end_va(),
+        vec![(page.base_va(), page.end_va())],
+    );
+
+    // 初始以 probe 模式挂载，带字符串子串与内存字节触发过滤
+    let filter = HookFilterSpec {
+        probe_only: true,
+        str_contains: Some(parse_str_filter_expr("x0 contains /api/order").unwrap()),
+        mem_clauses: parse_mem_filter_expr("[x1+0] != 0x30").unwrap(),
+        max_hits: Some(4),
+        ..Default::default()
+    };
+    let h = rt
+        .install_hook_with_options(
+            "libprobe_test.so+0x0",
+            page.base_va(),
+            page.base_va(),
+            Some(4),
+            page.is_jit,
+            Some(TraceBackend::Unicorn),
+            filter,
+        )
+        .expect("install probe hook");
+
+    type CheckFn = extern "C" fn(*const u8, *const u8) -> u64;
+    let f: CheckFn = unsafe { std::mem::transmute(page.base_va() as usize) };
+
+    let url_other = b"/api/feed\0";
+    let url_order = b"/api/order/create\0";
+    let flag_zero = [0x30u8; 4]; // '0' -> 被 mem_filter 拦截
+    let flag_one = [0x31u8; 4];  // '1' -> 放行
+
+    // 1) 不满足 str_contains 或 mem_filter 或非法指针：均安全原生返回且不触发 probe/trace
+    assert_eq!(f(url_other.as_ptr(), flag_one.as_ptr()), 0x31 + 7);
+    assert_eq!(f(url_order.as_ptr(), flag_zero.as_ptr()), 0x30 + 7);
+    assert_eq!(f(0x10 as *const u8, flag_one.as_ptr()), 0x31 + 7);
+    assert_eq!(rt.hook_probe_hits(h), 0);
+    assert_eq!(events.lock().unwrap().len(), 0);
+
+    // 2) 同时满足 str_contains 与 mem_filter，但处于 probe 模式：仅递增 probe_hits，不产 .rtrace！
+    assert_eq!(f(url_order.as_ptr(), flag_one.as_ptr()), 0x31 + 7);
+    assert_eq!(rt.hook_probe_hits(h), 1);
+    assert_eq!(events.lock().unwrap().len(), 0);
+
+    // 3) 通过控制文件热切换为 trace 模式（无需卸载/重启）：立刻产出完整 .rtrace
+    std::fs::write(&ctrl_path, "trace +0x0\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert_eq!(f(url_order.as_ptr(), flag_one.as_ptr()), 0x31 + 7);
+    assert_eq!(rt.hook_probe_hits(h), 1);
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // 4) 通过控制文件热停用该 Hook：直接原生返回不再录制
+    std::fs::write(&ctrl_path, "disable libprobe_test\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert_eq!(f(url_order.as_ptr(), flag_one.as_ptr()), 0x31 + 7);
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // 5) 通过控制文件热重新启用该 Hook：恢复录制
+    std::fs::write(&ctrl_path, "enable *\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert_eq!(f(url_order.as_ptr(), flag_one.as_ptr()), 0x31 + 7);
+    assert_eq!(events.lock().unwrap().len(), 2);
+
+    // 6) 回归测试：活跃的 `probe *` 热控制指令必须自动重放给之后延迟挂载（如 dlopen/RegisterNatives）的新 Hook，
+    //    且未显式设置单 Hook max_hits 时不受全局 max_hits=4 截断！
+    std::fs::write(&ctrl_path, "probe *\n").unwrap();
+    rt.poll_recording_switch_now();
+    let page2 = JitCodePage::from_asm(
+        r#"
+            add x0, x0, #1
+            nop
+            nop
+            nop
+            ret
+        "#,
+    );
+    rt.register_emulated_module(
+        "liblate_dlopen.so",
+        page2.base_va(),
+        page2.end_va(),
+        vec![(page2.base_va(), page2.end_va())],
+    );
+    let h_late = rt
+        .install_hook_with_options(
+            "liblate_dlopen.so+0x0",
+            page2.base_va(),
+            page2.base_va(),
+            None,
+            page2.is_jit,
+            Some(TraceBackend::Unicorn),
+            HookFilterSpec::default(),
+        )
+        .expect("install late hook");
+    type IncFn = extern "C" fn(u64) -> u64;
+    let f2: IncFn = unsafe { std::mem::transmute(page2.base_va() as usize) };
+    for i in 0..10u64 {
+        assert_eq!(f2(i), i + 1);
+    }
+    assert_eq!(
+        rt.hook_probe_hits(h_late),
+        10,
+        "延迟挂载 Hook 必须继承活跃 `probe *` 且不受默认 max_hits 截断"
+    );
+    assert_eq!(events.lock().unwrap().len(), 2, "probe 模式不得产出新 trace");
+
+    let _ = std::fs::remove_file(&ctrl_path);
+    rt.uninstall_hook(h_late).unwrap();
+    rt.uninstall_hook(h).unwrap();
+    rt.reset_for_tests().unwrap();
+}
