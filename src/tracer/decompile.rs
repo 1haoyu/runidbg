@@ -366,6 +366,16 @@ impl KnownBits {
         (self.zero & rmask) == rmask
     }
 
+    #[inline]
+    fn is_one_in_range(self, lsb: u8, width: u8) -> bool {
+        if width == 0 || lsb >= 64 {
+            return true;
+        }
+        let eff_w = width.min(64 - lsb);
+        let rmask = width_mask(eff_w) << lsb;
+        (self.one & rmask) == rmask
+    }
+
     /// 若每一位至少在 `self` 或 `other` 之一恒为 0，则无进位/无位冲突（`a + b == a | b == a ^ b`）
     #[inline]
     fn is_disjoint_nonzero(self, other: Self) -> bool {
@@ -1234,7 +1244,7 @@ impl BvArena {
                 let sb = self.simplify_rec(b, memo, kb_cache);
                 let rebuilt = self.binop(op, sa, sb, width);
                 let after_kb = self.simplify_binop_known_bits(rebuilt, kb_cache);
-                self.simplify_binop_rules(after_kb)
+                self.simplify_binop_rules(after_kb, kb_cache)
             }
         };
         memo.insert(id, out);
@@ -1264,7 +1274,7 @@ impl BvArena {
                     }
                     // 穿透 Or / Xor 过滤无交集分支：`(x | y) & mask` 若 `y & mask == 0` -> `x & mask`
                     if let BvNode::BinOp {
-                        op: bop @ (BvBinOp::Or | BvBinOp::Xor),
+                        op: BvBinOp::Or | BvBinOp::Xor,
                         a: x,
                         b: y,
                         ..
@@ -1273,13 +1283,57 @@ impl BvArena {
                         let xkb = self.known_bits(x, kb_cache);
                         let ykb = self.known_bits(y, kb_cache);
                         if (ykb.zero | !mask) == u64::MAX {
-                            return self.binop(BvBinOp::And, x, b, width);
+                            let next = self.binop(BvBinOp::And, x, b, width);
+                            return self.simplify_binop_known_bits(next, kb_cache);
                         }
                         if (xkb.zero | !mask) == u64::MAX {
-                            return self.binop(BvBinOp::And, y, b, width);
+                            let next = self.binop(BvBinOp::And, y, b, width);
+                            return self.simplify_binop_known_bits(next, kb_cache);
                         }
-                        // 若 mask 已完整保留 x 或 y 且另一支无关，继续留给下一轮化简
-                        let _ = bop;
+                    }
+                    // 穿透 Lshr + (Or / Xor)：`((x | y) >> k) & mask`
+                    // 若一侧在 `eff_mask = (mask << k)` 覆盖的位区间上已知全为 0，直接剔除该侧（解开 VMP 64-bit 中间字节提取）
+                    if let BvNode::BinOp {
+                        op: BvBinOp::Lshr,
+                        a: inner,
+                        b: sh_id,
+                        ..
+                    } = self.get(a).clone()
+                    {
+                        if let Some(k_raw) = self.as_const(sh_id) {
+                            let k = (k_raw % u64::from(width.max(1))) as u8;
+                            let wm = width_mask(width);
+                            let eff_mask = if k >= 64 {
+                                0
+                            } else {
+                                (mask & wm).wrapping_shl(u32::from(k)) & wm
+                            };
+                            if eff_mask == 0 {
+                                return self.c(0, width);
+                            }
+                            if let BvNode::BinOp {
+                                op: BvBinOp::Or | BvBinOp::Xor,
+                                a: x,
+                                b: y,
+                                ..
+                            } = self.get(inner).clone()
+                            {
+                                let xkb = self.known_bits(x, kb_cache);
+                                let ykb = self.known_bits(y, kb_cache);
+                                if (ykb.zero | !eff_mask) == u64::MAX {
+                                    let shifted = self.binop(BvBinOp::Lshr, x, sh_id, width);
+                                    let shifted = self.simplify_binop_known_bits(shifted, kb_cache);
+                                    let next = self.binop(BvBinOp::And, shifted, b, width);
+                                    return self.simplify_binop_known_bits(next, kb_cache);
+                                }
+                                if (xkb.zero | !eff_mask) == u64::MAX {
+                                    let shifted = self.binop(BvBinOp::Lshr, y, sh_id, width);
+                                    let shifted = self.simplify_binop_known_bits(shifted, kb_cache);
+                                    let next = self.binop(BvBinOp::And, shifted, b, width);
+                                    return self.simplify_binop_known_bits(next, kb_cache);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1455,7 +1509,11 @@ impl BvArena {
         used_lanes.count_ones() >= 2
     }
 
-    fn simplify_binop_rules(&mut self, id: NodeId) -> NodeId {
+    fn simplify_binop_rules(
+        &mut self,
+        id: NodeId,
+        kb_cache: &mut HashMap<NodeId, KnownBits>,
+    ) -> NodeId {
         let BvNode::BinOp { op, a, b, width } = self.get(id).clone() else {
             return id;
         };
@@ -1565,8 +1623,9 @@ impl BvArena {
 
         // 3. 循环移位识别（密码学核心模式）：(x >> k) | (x << (w - k)) 或 ^ -> ROTR(x, k)
         if matches!(op, BvBinOp::Or | BvBinOp::Xor) && matches!(width, 32 | 64) {
-            if let Some((x, rot)) = self.match_rotate(&na, &nb, width)
-                .or_else(|| self.match_rotate(&nb, &na, width))
+            if let Some((x, rot)) = self
+                .match_rotate(&na, &nb, width, kb_cache)
+                .or_else(|| self.match_rotate(&nb, &na, width, kb_cache))
             {
                 let c = self.c(rot, width);
                 return self.binop(BvBinOp::Ror, x, c, width);
@@ -1863,16 +1922,73 @@ impl BvArena {
         }
     }
 
-    fn match_rotate(&self, rshift: &BvNode, lshift: &BvNode, width: u8) -> Option<(NodeId, u64)> {
+    /// 判断 `sup` 在位区间 `[lsb, lsb + len)` 上是否与 `sub` 恒等（支持穿透 Known-Bits 无关的 Or/Xor/And）。
+    fn equiv_on_bit_range(
+        &self,
+        sub: NodeId,
+        sup: NodeId,
+        lsb: u8,
+        len: u8,
+        depth: u8,
+        kb_cache: &mut HashMap<NodeId, KnownBits>,
+    ) -> bool {
+        if sub == sup {
+            return true;
+        }
+        if depth == 0 || self.width(sub) != self.width(sup) {
+            return false;
+        }
+        match self.get(sup) {
+            BvNode::BinOp {
+                op: BvBinOp::Or | BvBinOp::Xor,
+                a,
+                b,
+                ..
+            } => {
+                (self.known_bits(*b, kb_cache).is_zero_in_range(lsb, len)
+                    && self.equiv_on_bit_range(sub, *a, lsb, len, depth - 1, kb_cache))
+                    || (self.known_bits(*a, kb_cache).is_zero_in_range(lsb, len)
+                        && self.equiv_on_bit_range(sub, *b, lsb, len, depth - 1, kb_cache))
+            }
+            BvNode::BinOp {
+                op: BvBinOp::And,
+                a,
+                b,
+                ..
+            } => {
+                (self.known_bits(*b, kb_cache).is_one_in_range(lsb, len)
+                    && self.equiv_on_bit_range(sub, *a, lsb, len, depth - 1, kb_cache))
+                    || (self.known_bits(*a, kb_cache).is_one_in_range(lsb, len)
+                        && self.equiv_on_bit_range(sub, *b, lsb, len, depth - 1, kb_cache))
+            }
+            _ => false,
+        }
+    }
+
+    fn match_rotate(
+        &self,
+        rshift: &BvNode,
+        lshift: &BvNode,
+        width: u8,
+        kb_cache: &mut HashMap<NodeId, KnownBits>,
+    ) -> Option<(NodeId, u64)> {
         if let (
             BvNode::BinOp { op: BvBinOp::Lshr, a: x1, b: k1, .. },
             BvNode::BinOp { op: BvBinOp::Shl, a: x2, b: k2, .. },
         ) = (rshift, lshift)
         {
-            if x1 == x2 {
-                if let (Some(rk), Some(lk)) = (self.as_const(*k1), self.as_const(*k2)) {
-                    let w = u64::from(width);
-                    if rk > 0 && lk > 0 && rk < w && lk < w && rk + lk == w {
+            if let (Some(rk), Some(lk)) = (self.as_const(*k1), self.as_const(*k2)) {
+                let w = u64::from(width);
+                if rk > 0 && lk > 0 && rk < w && lk < w && rk + lk == w {
+                    if x1 == x2 {
+                        return Some((*x1, rk));
+                    }
+                    // 若 Known-Bits 将 (x2 >> rk) 化简成了 (x1 >> rk)（x2 与 x1 在高 [rk, w) 位恒等），仍可还原 ROTR(x2, rk)
+                    if self.equiv_on_bit_range(*x1, *x2, rk as u8, lk as u8, 4, kb_cache) {
+                        return Some((*x2, rk));
+                    }
+                    // 对称情况：若 (x1 << lk) 化简成了 (x2 << lk)（x1 与 x2 在低 [0, rk) 位恒等），仍可还原 ROTR(x1, rk)
+                    if self.equiv_on_bit_range(*x2, *x1, 0, rk as u8, 4, kb_cache) {
                         return Some((*x1, rk));
                     }
                 }
