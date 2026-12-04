@@ -70,6 +70,8 @@ pub(crate) struct VfsTapeState {
     /// libc `rand()`/`random()`/`srand()`/`srandom()` 独立用户态 PRNG 状态（与 OS 熵源 `rng_state` 严格隔离）
     pub libc_rand_state: u64,
     pub mono_clock_ns: u64,
+    /// 可选虚拟开机时间戳（纳秒，由 `.rtape` 尾部块 `"BCLK"` 持久化；旧版磁带解码为 `None`）
+    pub boot_clock_ns: Option<u64>,
     pub use_real_clock: bool,
     pub net: crate::os::net::NetTapeState,
     pub popen_outputs: Vec<(String, Vec<u8>)>,
@@ -108,6 +110,8 @@ pub struct VirtualFs {
     libc_rand_state: u64,
     /// 虚拟单调时钟（纳秒），每次调用递增 1ms，防止时间差反调试
     pub mono_clock_ns: u64,
+    /// 虚拟开机时间戳（纳秒），用于 `SYS_sysinfo` 计算合理相对 `uptime`（避免返回 ~53.9 年与负 `boot_time`）
+    pub boot_clock_ns: u64,
     /// 为 true 时直接读取宿主机真实时间（适用于需要当前 Unix 时间戳的实签场景）
     pub use_real_clock: bool,
     /// 缺环境自动诊断器（关闭时零开销）
@@ -201,6 +205,7 @@ impl VirtualFs {
             rng_state: 0x2026_1119_CAFE_BABE,
             libc_rand_state: 1,
             mono_clock_ns: 1_700_000_000_000_000_000,
+            boot_clock_ns: 1_700_000_000_000_000_000 - 3600 * 1_000_000_000,
             use_real_clock: false,
             diag: EnvDiag::new(),
             breadcrumbs: BreadcrumbRing::new(),
@@ -314,6 +319,7 @@ impl VirtualFs {
             rng_state: self.rng_state,
             libc_rand_state: self.libc_rand_state,
             mono_clock_ns: self.mono_clock_ns,
+            boot_clock_ns: Some(self.boot_clock_ns),
             use_real_clock: self.use_real_clock,
             net: self.net.export_tape_state(),
             popen_outputs: self
@@ -363,6 +369,17 @@ impl VirtualFs {
         };
         self.mono_clock_ns = state.mono_clock_ns;
         self.use_real_clock = state.use_real_clock;
+        if state.use_real_clock && !self.is_tt_replaying() {
+            let boot_anchor_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(state.mono_clock_ns);
+            self.boot_clock_ns = boot_anchor_ns.saturating_sub(3600 * 1_000_000_000);
+        } else {
+            self.boot_clock_ns = state
+                .boot_clock_ns
+                .unwrap_or_else(|| state.mono_clock_ns.saturating_sub(3600 * 1_000_000_000));
+        }
         self.net.restore_tape_state(state.net);
         self.popen_outputs = state.popen_outputs.into_iter().collect();
         self.auxv_overrides = state.auxv_overrides.into_iter().collect();
@@ -388,12 +405,45 @@ impl VirtualFs {
     /// 切换是否使用宿主机真实时间戳（默认关闭，使用确定性虚拟时钟）
     pub fn set_use_real_clock(&mut self, enabled: bool) {
         self.use_real_clock = enabled;
+        if enabled {
+            if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                let now_ns = d.as_nanos() as u64;
+                self.mono_clock_ns = now_ns;
+                self.boot_clock_ns = now_ns.saturating_sub(3600 * 1_000_000_000);
+            }
+        } else {
+            self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
+        }
     }
 
     /// 手动设置虚拟时钟基准（Unix 秒），同时切回确定性虚拟时钟模式
     pub fn set_clock_secs(&mut self, unix_secs: u64) {
         self.use_real_clock = false;
         self.mono_clock_ns = unix_secs.saturating_mul(1_000_000_000);
+        self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
+    }
+
+    /// 返回相对虚拟开机时刻的运行秒数（只读查询）
+    pub fn uptime_secs(&self) -> i64 {
+        let cur_ns = if self.use_real_clock && !self.is_tt_replaying() {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(self.mono_clock_ns)
+        } else {
+            self.mono_clock_ns
+        };
+        (cur_ns.saturating_sub(self.boot_clock_ns) / 1_000_000_000).max(1) as i64
+    }
+
+    /// 返回相对虚拟开机时刻的运行秒数，并在 `use_real_clock` 开启时经由 `current_clock_ns()` 走 `tt_bus` 记录/回放以保证时间旅行确定性
+    pub fn uptime_secs_recorded(&mut self) -> i64 {
+        let cur_ns = if self.use_real_clock {
+            self.current_clock_ns()
+        } else {
+            self.mono_clock_ns
+        };
+        (cur_ns.saturating_sub(self.boot_clock_ns) / 1_000_000_000).max(1) as i64
     }
 
     /// 获取当前仿真时钟（纳秒）：时间旅行回放时严格按 `use_real_clock` 返回录制时间戳且绝不回退宿主机实时时钟；否则按 `use_real_clock` 读取实时或确定性递增 1ms
@@ -1084,6 +1134,9 @@ impl VirtualFs {
                 }
             }
         }
+        if matches!(path.as_str(), "/dev/null" | "/dev/ashmem") || path.starts_with("/dev/log/") {
+            return Ok((0o100666, 0));
+        }
         if matches!(
             path.as_str(),
             "/proc/self/status"
@@ -1096,10 +1149,7 @@ impl VirtualFs {
                 | "/sys/devices/system/cpu/possible"
                 | "/dev/urandom"
                 | "/dev/random"
-                | "/dev/null"
-                | "/dev/ashmem"
-        ) || path.starts_with("/dev/log/")
-            || path == format!("/proc/self/task/{}/comm", self.pid)
+        ) || path == format!("/proc/self/task/{}/comm", self.pid)
             || path == format!("/proc/self/task/{}/status", self.pid)
             || path == format!("/proc/self/task/{}/comm", self.tid)
             || path == format!("/proc/self/task/{}/status", self.tid)
@@ -1171,6 +1221,53 @@ impl VirtualFs {
             0
         } else {
             ENOENT
+        }
+    }
+
+    /// 完整 `faccessat` / `faccessat2` 检查：校验 `mode` (`F_OK`/`R_OK`/`W_OK`/`X_OK`) 与 `flags` (`AT_SYMLINK_NOFOLLOW`/`AT_EACCESS`/`AT_EMPTY_PATH`)
+    pub fn faccessat(
+        &self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: u32,
+        flags: u32,
+        mem: &MemoryManager,
+    ) -> i64 {
+        const AT_FDCWD: i32 = -100;
+        const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+        const AT_EACCESS: u32 = 0x200;
+        const AT_EMPTY_PATH: u32 = 0x1000;
+        const EACCES: i64 = -13;
+
+        if (mode & !0x7) != 0 || (flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH)) != 0
+        {
+            return EINVAL;
+        }
+        let stat_res = if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+            if dirfd == AT_FDCWD {
+                self.stat_path("/", mem)
+            } else {
+                self.fstat_fd(dirfd)
+            }
+        } else {
+            let path = match self.resolve_at_path(dirfd, raw_path) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            self.stat_path_with_follow(&path, mem, (flags & AT_SYMLINK_NOFOLLOW) == 0)
+        };
+        let (st_mode, _) = match stat_res {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if mode == 0 {
+            return 0;
+        }
+        let perm = (st_mode >> 6) & 0x7;
+        if (mode & !perm) != 0 {
+            EACCES
+        } else {
+            0
         }
     }
 

@@ -794,6 +794,10 @@ pub struct StringScanOptions {
     pub include_reads: bool,
     pub include_hle: bool,
     pub include_utf16: bool,
+    /// 仅扫描 Trace 结束（或 `max_seq` 截止）时的最终内存态，跳过覆写前的中间态（过滤 RC4 S-Box swap 等刷屏噪声）
+    pub final_only: bool,
+    /// 按 `(addr, encoding)` 去重，每个地址仅保留最后一次写入/观测到的最终字符串态（并累加命中次数）
+    pub dedup_addr: bool,
     pub filter: Option<String>,
     pub sort_by: StringSortBy,
     pub limit: usize,
@@ -810,6 +814,8 @@ impl Default for StringScanOptions {
             include_reads: true,
             include_hle: true,
             include_utf16: false,
+            final_only: false,
+            dedup_addr: false,
             filter: None,
             sort_by: StringSortBy::FirstSeq,
             limit: 200,
@@ -1043,9 +1049,14 @@ fn is_meaningful_string(s: &str) -> bool {
     non_space >= 2 && has_alnum_or_path
 }
 
+enum StringAcc {
+    ByValue(HashMap<(String, &'static str), TraceStringHit>),
+    ByAddr(HashMap<(u64, &'static str), TraceStringHit>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_string_hit(
-    acc: &mut HashMap<(String, &'static str), TraceStringHit>,
+    acc: &mut StringAcc,
     value: String,
     encoding: &'static str,
     byte_len: usize,
@@ -1069,37 +1080,87 @@ fn record_string_hit(
             return;
         }
     }
-    let key = (value.clone(), encoding);
-    if let Some(existing) = acc.get_mut(&key) {
-        existing.hit_count += 1;
-        existing.truncated |= truncated;
-        if span_meta.first_seq < existing.first_seq {
-            existing.first_seq = span_meta.first_seq;
-            existing.first_pc = span_meta.first_pc;
-            existing.addr = addr;
-            existing.source = span_meta.source_str();
+    match acc {
+        StringAcc::ByValue(map) => {
+            let key = (value.clone(), encoding);
+            if let Some(existing) = map.get_mut(&key) {
+                existing.hit_count += 1;
+                existing.truncated |= truncated;
+                if span_meta.first_seq < existing.first_seq {
+                    existing.first_seq = span_meta.first_seq;
+                    existing.first_pc = span_meta.first_pc;
+                    existing.addr = addr;
+                    existing.source = span_meta.source_str();
+                }
+                if span_meta.last_seq > existing.last_seq {
+                    existing.last_seq = span_meta.last_seq;
+                    existing.last_pc = span_meta.last_pc;
+                }
+            } else if map.len() < MAX_UNIQUE_STRING_HITS {
+                map.insert(
+                    key,
+                    TraceStringHit {
+                        value,
+                        encoding,
+                        byte_len,
+                        truncated,
+                        addr,
+                        first_seq: span_meta.first_seq,
+                        last_seq: span_meta.last_seq,
+                        first_pc: span_meta.first_pc,
+                        last_pc: span_meta.last_pc,
+                        source: span_meta.source_str(),
+                        hit_count: 1,
+                    },
+                );
+            }
         }
-        if span_meta.last_seq > existing.last_seq {
-            existing.last_seq = span_meta.last_seq;
-            existing.last_pc = span_meta.last_pc;
+        StringAcc::ByAddr(map) => {
+            // ascii 与 utf8 源自同一单遍扫描器且不可能在同一快照重叠，合并到同一分组防止 RC4 S-Box 交换中间态逃逸去重
+            let enc_group = if encoding == "utf16le" { "utf16le" } else { "utf8" };
+            let key = (addr, enc_group);
+            if let Some(existing) = map.get_mut(&key) {
+                let total_hits = existing.hit_count.saturating_add(1);
+                let replace = span_meta.last_seq > existing.last_seq
+                    || (span_meta.last_seq == existing.last_seq
+                        && (byte_len > existing.byte_len
+                            || (byte_len == existing.byte_len && value > existing.value)));
+                if replace {
+                    *existing = TraceStringHit {
+                        value,
+                        encoding,
+                        byte_len,
+                        truncated,
+                        addr,
+                        first_seq: span_meta.first_seq,
+                        last_seq: span_meta.last_seq,
+                        first_pc: span_meta.first_pc,
+                        last_pc: span_meta.last_pc,
+                        source: span_meta.source_str(),
+                        hit_count: total_hits,
+                    };
+                } else {
+                    existing.hit_count = total_hits;
+                }
+            } else if map.len() < MAX_UNIQUE_STRING_HITS {
+                map.insert(
+                    key,
+                    TraceStringHit {
+                        value,
+                        encoding,
+                        byte_len,
+                        truncated,
+                        addr,
+                        first_seq: span_meta.first_seq,
+                        last_seq: span_meta.last_seq,
+                        first_pc: span_meta.first_pc,
+                        last_pc: span_meta.last_pc,
+                        source: span_meta.source_str(),
+                        hit_count: 1,
+                    },
+                );
+            }
         }
-    } else if acc.len() < MAX_UNIQUE_STRING_HITS {
-        acc.insert(
-            key,
-            TraceStringHit {
-                value,
-                encoding,
-                byte_len,
-                truncated,
-                addr,
-                first_seq: span_meta.first_seq,
-                last_seq: span_meta.last_seq,
-                first_pc: span_meta.first_pc,
-                last_pc: span_meta.last_pc,
-                source: span_meta.source_str(),
-                hit_count: 1,
-            },
-        );
     }
 }
 
@@ -1127,7 +1188,7 @@ fn scan_contiguous_segment(
     metas: &[SlotMeta],
     opts: &StringScanOptions,
     filter_lc: Option<&str>,
-    acc: &mut HashMap<(String, &'static str), TraceStringHit>,
+    acc: &mut StringAcc,
 ) {
     let min_len = opts.min_len.clamp(2, 64);
     let max_len = opts.max_len.clamp(min_len, 4096);
@@ -1258,8 +1319,12 @@ fn harvest_range_before_overwrite(
     len: usize,
     opts: &StringScanOptions,
     filter_lc: Option<&str>,
-    acc: &mut HashMap<(String, &'static str), TraceStringHit>,
+    acc: &mut StringAcc,
+    force_harvest: bool,
 ) {
+    if opts.final_only && !force_harvest {
+        return;
+    }
     let min_len = opts.min_len.clamp(2, 64);
     let max_len = opts.max_len.clamp(min_len, 4096);
     let cap = len.min(256 * 1024);
@@ -1341,7 +1406,11 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
 
     let mut mem = StringShadowMem::new();
     let mut alloc_sizes: HashMap<u64, usize> = HashMap::new();
-    let mut acc: HashMap<(String, &'static str), TraceStringHit> = HashMap::new();
+    let mut acc = if opts.dedup_addr {
+        StringAcc::ByAddr(HashMap::new())
+    } else {
+        StringAcc::ByValue(HashMap::new())
+    };
 
     let ext_end = reader.ext_len_up_to(opts.max_seq);
     let mut i = 0usize;
@@ -1375,6 +1444,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
                         opts,
                         filter_lc.as_deref(),
                         &mut acc,
+                        false,
                     );
                 }
                 for (k, &nb) in bytes[..sz].iter().enumerate() {
@@ -1402,6 +1472,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
                         opts,
                         filter_lc.as_deref(),
                         &mut acc,
+                        false,
                     );
                 }
                 for (k, &nb) in bytes[..sz].iter().enumerate() {
@@ -1460,6 +1531,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
                         opts,
                         filter_lc.as_deref(),
                         &mut acc,
+                        false,
                     );
                     let mut copied: Vec<Option<u8>> = Vec::with_capacity(len);
                     for k in 0..len {
@@ -1513,6 +1585,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
                         opts,
                         filter_lc.as_deref(),
                         &mut acc,
+                        false,
                     );
                 }
                 for k in 0..len {
@@ -1522,6 +1595,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
             Some(ExtKind::HleFree) if opts.include_hle => {
                 let free_addr = rec.addr;
                 let free_len = alloc_sizes.remove(&free_addr).unwrap_or(64);
+                // 即使开启 --final-only，也在 free() 释放销毁前强制收割一次该堆块的最终内容，避免丢失已释放的堆解密串
                 harvest_range_before_overwrite(
                     reader,
                     &mem,
@@ -1530,6 +1604,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
                     opts,
                     filter_lc.as_deref(),
                     &mut acc,
+                    true,
                 );
                 mem.invalidate_range(free_addr, free_len);
             }
@@ -1547,7 +1622,7 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
     let flush_segment = |seg_start: &mut Option<u64>,
                          seg_bytes: &mut Vec<u8>,
                          seg_metas: &mut Vec<SlotMeta>,
-                         acc: &mut HashMap<(String, &'static str), TraceStringHit>| {
+                         acc: &mut StringAcc| {
         if let Some(sa) = seg_start.take() {
             if seg_bytes.len() >= min_len {
                 scan_contiguous_segment(reader, sa, seg_bytes, seg_metas, opts, filter_lc.as_deref(), acc);
@@ -1585,7 +1660,42 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
     }
     flush_segment(&mut seg_start, &mut seg_bytes, &mut seg_metas, &mut acc);
 
-    let mut hits: Vec<TraceStringHit> = acc.into_values().collect();
+    let mut hits: Vec<TraceStringHit> = match acc {
+        StringAcc::ByValue(map) => map.into_values().collect(),
+        StringAcc::ByAddr(map) => {
+            // 按最终写入顺序（last_seq DESC, byte_len DESC, addr ASC, value DESC）做 O(N log N) 重叠区间吞并：
+            // 彻底折叠同缓冲区原地改写与 RC4 S-Box swap 滑动起始地址产生的中间态碎片。
+            let mut raw: Vec<TraceStringHit> = map.into_values().collect();
+            raw.sort_by(|a, b| {
+                b.last_seq
+                    .cmp(&a.last_seq)
+                    .then_with(|| b.byte_len.cmp(&a.byte_len))
+                    .then_with(|| a.addr.cmp(&b.addr))
+                    .then_with(|| b.value.cmp(&a.value))
+            });
+            let mut accepted_by_enc: HashMap<&'static str, BTreeMap<u64, u64>> = HashMap::new();
+            let mut kept = Vec::with_capacity(raw.len());
+            for hit in raw {
+                let start = hit.addr;
+                let end = start.saturating_add(hit.byte_len.max(1) as u64);
+                let enc_group = if hit.encoding == "utf16le" {
+                    "utf16le"
+                } else {
+                    "utf8"
+                };
+                let intervals = accepted_by_enc.entry(enc_group).or_default();
+                let overlaps = intervals
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(_, &prev_end)| prev_end > start);
+                if !overlaps {
+                    intervals.insert(start, end);
+                    kept.push(hit);
+                }
+            }
+            kept
+        }
+    };
     match opts.sort_by {
         StringSortBy::FirstSeq => {
             hits.sort_by_key(|h| (h.first_seq, h.addr));

@@ -15,29 +15,33 @@ use crate::tracer::analysis::{
 use crate::tracer::archive::TraceArchive;
 use crate::tracer::record::{format_ext_record, ExtKind, ExtRecord, HleTraceEvent, TraceRecord};
 
-/// 按约定自动定位与 `trace.idx` 同目录伴生的 `.ext` 扩展流文件：
-/// 若输入为 `.rtrace` 单文件归档则直接返回 `None`（优先使用归档内置 `.ext`）；
-/// 否则优先匹配替换扩展名后的 `<stem>.ext`，若不存在则回退 `<idx_path>.ext`。
+/// 按约定自动定位与 raw `.idx` 轨迹同目录伴生的 `.ext` 扩展流文件：
+/// 严格按文件头魔数 (`RTRC`) 判断是否为 `.rtrace` 压缩归档（而非仅看扩展名，兼容 `emu.trace.start({ output: "foo.rtrace" })` 产出的 raw `.idx` + `foo.rtrace.ext`）。
+/// 若为 `.idx` 扩展名，优先匹配 `<stem>.ext` 再回退 `<path>.ext`；其他扩展名（如 `.trace` / raw `.rtrace`）优先匹配 `<path>.ext` 再回退 `<stem>.ext`。
 pub fn resolve_sibling_ext_path(idx_path: &Path) -> Option<PathBuf> {
-    if idx_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("rtrace"))
-        || TraceArchive::is_rtrace_file(idx_path)
-    {
+    if TraceArchive::is_rtrace_file(idx_path) {
         return None;
     }
+    let is_idx_ext = idx_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("idx"));
     let replaced = idx_path.with_extension("ext");
-    if replaced != idx_path && replaced.is_file() {
-        return Some(replaced);
-    }
     let mut appended = idx_path.as_os_str().to_os_string();
     appended.push(".ext");
     let appended_path = PathBuf::from(appended);
-    if appended_path.is_file() {
-        return Some(appended_path);
-    }
-    None
+
+    let candidates = if is_idx_ext {
+        [Some(replaced), Some(appended_path)]
+    } else {
+        // 若同目录已存在 `<stem>.idx`，则 `<stem>.ext` 属于该 `.idx`，不应错配给无伴生 `.ext` 的 `.trace`/raw `.rtrace`
+        let fallback_replaced = (!idx_path.with_extension("idx").is_file()).then_some(replaced);
+        [Some(appended_path), fallback_replaced]
+    };
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|cand| cand != idx_path && cand.is_file())
 }
 
 /// 内存写入字节流匹配命中项

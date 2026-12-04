@@ -2,6 +2,33 @@
 
 All notable changes to `runidbg` and `runidbg-zygisk` are documented in this file.
 
+## [v0.6.1] - 2026-12-04
+
+### Offline Emulation & Dynamic Linker (`src/loader/*`, `src/os/*`, `src/tape.rs`)
+- **Built-in libc Data Symbols & `STT_OBJECT` RW Fallback (No More Executable Trampoline Dereference)**:
+  - Added a dedicated RW HLE data region (`HLE_DATA_BASE = 0x1020_0000`, `[emu:hle_data]`) pre-populated with Android-realistic `environ`/`__environ`/`_environ` (`char*[]` + `NULL`), `__sF` (3×152B `FILE` synced with `stdio_streams`), `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`/`opterr`/`optopt`/`optarg`/`optreset`, `tzname`/`timezone`/`daylight`, and `__progname` — exposed to ELF relocations, `dlsym()`, and raw-byte `getenv()`.
+  - Unimplemented `STT_OBJECT`/`STT_COMMON` relocations now allocate RW zeroed memory (sized by `max(st_size, addend + 64)`) with a `WARN` instead of filling executable `RET`/`SVC` trampoline addresses; cross-module reuse checks requested size growth and logs a `WARN`.
+  - Added backward-compatible `.rtape` trailing extension chunks `"HLED"` (`0x484C_4544`, persisting HLE data symbol metadata with full bounds & VMA page verification plus lazy re-init for legacy `.rtape` on `dlsym()`/`getenv()`) and `"BCLK"` (`0x4243_4C4B`, persisting `boot_clock_ns` for deterministic Time-Travel `sysinfo().uptime`).
+- **Anti-Tamper Syscalls & libc HLE (`faccessat` / `faccessat2` / `sysinfo` / `getppid` / `getenv`)**:
+  - Implemented `SYS_faccessat` (48), `SYS_faccessat2` (439), `SYS_sysinfo` (179, LP64 AArch64 112B `struct sysinfo` with realistic relative `uptime` and `tt_bus`-recorded clock reads), plus libc HLE `faccessat`, `sysinfo`, `getppid`, `getenv`, and `syscall(48|439|173|179)`.
+  - Fixed `VirtualFs::set_use_real_clock(true -> false)` and `restore_tape_state` boot-clock anchoring so `time(NULL) - sysinfo.uptime` always stays realistic.
+
+### Offline Trace Analysis, `decompile`, `strings`, `vm` & JS/MCP Parity
+- **Magic-Based `.rtrace` / Raw `.idx` Detection & Unified `triage` Scanning**:
+  - `TraceReader` / `resolve_sibling_ext_path` now detects compressed `.rtrace` archives strictly by `RTRC` header magic rather than filename extension, automatically loading `<path>.ext` / `.modules` even when JS `emu.trace.start({ output: "foo.rtrace" })` writes a raw `.idx` stream.
+  - `runidbg-cli triage <dir>` and `batch-diff <dir>` now scan `.rtrace`, `.trace`, and `.idx` while automatically deduplicating raw `<stem>.idx`/`.trace` against packed `RTRC` `<stem>.rtrace`.
+- **`decompile --fold-rodata` Backfill, `--elf` Folding, Epoch Isolation & Exact Odd-Length Buffers**:
+  - Added `--elf <lib.so>[@base]` / `--base` (and JS `Trace.taintToC({ elf, base })` with strict type validation) to fold and verify static ELF `.rodata` segments directly.
+  - Sequentialized per-event HLE application and `MEM_READ` / HLE `synth_writes` sample backfill; added per-address write-epoch isolation (`SymMemByte { addr, epoch, sample }`, SMT2 `mem_{addr:x}_v{epoch}`) so repeated writes to the same buffer (e.g. consecutive `gettimeofday`/`getrandom`) never alias (`tv2 - tv1 != 0`).
+  - Restricted scalar `TaintSeed::Mem` output to exact `{1, 2, 4, 8}` byte widths so `3/5/6/7`-byte buffers use exact-length buffer mode without phantom unwritten tail bytes (`verify=UNCHECKED`).
+- **`strings --final-only` & `--dedup-addr`, `vm` Nested/Re-entrant VMP Annotations & `emu.jni.registeredNatives()`**:
+  - Added `--final-only` (preserving pre-`free()` heap strings via `HleFree` force-harvest) and `--dedup-addr` (O(N log N) overlapping-interval subsumption unifying `ascii`/`utf8` to collapse RC4 S-Box swap churn) across CLI, JS `Trace.scanStrings`, and MCP `trace_strings`.
+  - Upgraded `vm --merge-by-bcmem` with `[re-entrant VMP]` / `[nested VMP]` annotations on VM-Exit calls, short `[target_pc, target_pc+0x20]` tail-jump trampoline filtering, `initial_reg_snapshot()` seeding, and SP-guarded `reentrant_exit_watch` preserving exact `ret_x0` across shared-`BLR` re-entrant VMP + inner leaf calls.
+  - Upgraded JS `emu.jni.registeredNatives()` to include resolved `{ module, offset }` alongside `{ className, name, sig, fnPtr }`.
+
+### AI Agent Skill Package (`skills/runidbg/`)
+- Added modular [`skills/runidbg/`](./skills/runidbg/SKILL.md) skill package compatible with `npx skills add tiwe0/runidbg`, Antigravity, Claude Code, Codex, and Cursor (`SKILL.md` + `references/{cli-reference,js-emulation,zygisk-ondevice,reversing-playbooks}.md`).
+
 ## [v0.6.0] - 2026-12-02
 
 ### Offline Analysis Engine (`runidbg-cli` / `src/tracer/*`)

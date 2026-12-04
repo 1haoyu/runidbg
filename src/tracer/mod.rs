@@ -19,7 +19,10 @@ pub use archive::{
     TraceArchive, TraceArchiveInfo, TraceArchivePackOptions, TraceArchiveUnpackResult,
     RTRACE_MAGIC, RTRACE_VERSION,
 };
-pub use decompile::{DecompileOptions, DecompileReport, DecompiledInput, DecompiledTable};
+pub use decompile::{
+    load_elf_rodata_segments, resolve_elf_rodata_base, DecompileOptions, DecompileReport,
+    DecompiledInput, DecompiledTable, RodataSegment,
+};
 
 pub use engine::{
     attach_code_hook, attach_mem_trace_hook, BinaryTracer, TraceSwitch,

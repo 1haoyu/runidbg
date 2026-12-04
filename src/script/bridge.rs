@@ -1055,7 +1055,7 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // jniRegisteredNatives(emuId) -> [{ className, name, sig, fnPtr }]
+    // jniRegisteredNatives(emuId) -> [{ className, name, sig, fnPtr, module, offset }]
     {
         let host = Rc::clone(host);
         native.set(
@@ -1063,11 +1063,14 @@ pub(super) fn register_native_bridge<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
-                    let h = host.borrow();
+                    let h = host.try_borrow().map_err(|_| {
+                        throw_err(&ctx, "重入调用受限：请在回调外查询 emu.jni.registeredNatives()")
+                    })?;
                     let entry = h
                         .emus
                         .get(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let modules = entry.emu.linker().all_modules();
                     let arr = Array::new(ctx.clone())?;
                     for (i, reg) in entry.emu.jni().registered_natives.iter().enumerate() {
                         let o = Object::new(ctx.clone())?;
@@ -1075,6 +1078,16 @@ pub(super) fn register_native_bridge<'js>(
                         o.set("name", reg.name.as_str())?;
                         o.set("sig", reg.sig.as_str())?;
                         o.set("fnPtr", reg.fn_ptr as f64)?;
+                        if let Some(m) = modules.iter().find(|m| {
+                            reg.fn_ptr >= m.base_addr
+                                && reg.fn_ptr < m.base_addr.saturating_add(m.image_size)
+                        }) {
+                            o.set("module", m.name.as_str())?;
+                            o.set("offset", (reg.fn_ptr - m.base_addr) as f64)?;
+                        } else {
+                            o.set("module", rquickjs::Null)?;
+                            o.set("offset", rquickjs::Null)?;
+                        }
                         arr.set(i, o)?;
                     }
                     Ok(arr)
@@ -5560,6 +5573,12 @@ pub(super) fn register_native_bridge<'js>(
                     if let Ok(v) = opts.get::<_, bool>("utf16") {
                         scan_opts.include_utf16 = v;
                     }
+                    if let Ok(v) = opts.get::<_, bool>("finalOnly") {
+                        scan_opts.final_only = v;
+                    }
+                    if let Ok(v) = opts.get::<_, bool>("dedupAddr") {
+                        scan_opts.dedup_addr = v;
+                    }
                     if let Ok(s) = opts.get::<_, String>("filter") {
                         if !s.trim().is_empty() {
                             scan_opts.filter = Some(s);
@@ -6209,7 +6228,42 @@ pub(super) fn register_native_bridge<'js>(
                         }
                     }
 
-                    let decomp_opts = crate::tracer::DecompileOptions {
+                    let explicit_base: Option<u64> =
+                        if let Ok(bv) = opts.get::<_, Value<'js>>("base") {
+                            if !bv.is_undefined() && !bv.is_null() {
+                                Some(js_addr_to_u64_strict(&ctx, &bv)?)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let mut elf_specs: Vec<String> = Vec::new();
+                    if let Ok(ev) = opts.get::<_, Value<'js>>("elf") {
+                        if !ev.is_undefined() && !ev.is_null() {
+                            if let Some(s) = ev.as_string().and_then(|s| s.to_string().ok()) {
+                                if !s.trim().is_empty() {
+                                    elf_specs.push(s);
+                                }
+                            } else if let Some(arr) = ev.as_array() {
+                                for item in arr.iter::<String>() {
+                                    let s = item.map_err(|_| {
+                                        throw_err(&ctx, "taintToC elf 数组元素必须为字符串")
+                                    })?;
+                                    if !s.trim().is_empty() {
+                                        elf_specs.push(s);
+                                    }
+                                }
+                            } else {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "taintToC 参数 elf 必须为字符串或字符串数组",
+                                ));
+                            }
+                        }
+                    }
+
+                    let mut decomp_opts = crate::tracer::DecompileOptions {
                         anchor_idx,
                         from_idx,
                         stop_at_pcs,
@@ -6223,6 +6277,7 @@ pub(super) fn register_native_bridge<'js>(
                         simplify,
                         emit_smt2,
                         initial_regs,
+                        rodata_segments: Vec::new(),
                     };
 
                     let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
@@ -6231,6 +6286,28 @@ pub(super) fn register_native_bridge<'js>(
                         .get(trace_id)
                         .and_then(Option::as_ref)
                         .ok_or_else(|| throw_err(&ctx, "无效或已关闭的 traceId"))?;
+                    for spec in &elf_specs {
+                        let parsed = crate::tracer::parse_elf_source_spec(spec)
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        let base = crate::tracer::resolve_elf_rodata_base(
+                            &parsed.path,
+                            parsed.base_override,
+                            explicit_base,
+                            reader,
+                        )
+                        .ok_or_else(|| {
+                            throw_err(
+                                &ctx,
+                                format!(
+                                    "taintToC 无法确定 elf `{}` 的运行时基址，请附加 @0x<base> 或传入 base",
+                                    parsed.path.display()
+                                ),
+                            )
+                        })?;
+                        let segs = crate::tracer::load_elf_rodata_segments(&parsed.path, base)
+                            .map_err(|e| throw_err(&ctx, format!("读取 ELF 只读段失败: {e}")))?;
+                        decomp_opts.rodata_segments.extend(segs);
+                    }
                     let report = reader.decompile_slice(&seed, &decomp_opts);
 
                     let out = Object::new(ctx.clone())?;

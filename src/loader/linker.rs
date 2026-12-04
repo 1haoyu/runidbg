@@ -339,6 +339,12 @@ impl DynamicLinker {
                             if let Some(sym) = elf.dynsyms.get(reloc.r_sym) {
                                 let sym_name = elf.dynstrtab.get_at(sym.st_name).unwrap_or("");
                                 let is_weak = sym.st_bind() == goblin::elf::sym::STB_WEAK;
+                                let sym_type = sym.st_type();
+                                let min_obj_size = if addend > 0 {
+                                    sym.st_size.max((addend as u64).saturating_add(64))
+                                } else {
+                                    sym.st_size
+                                };
                                 let resolved = self.resolve_symbol(
                                     uc,
                                     mem,
@@ -350,6 +356,9 @@ impl DynamicLinker {
                                         None
                                     },
                                     is_weak,
+                                    sym_type,
+                                    min_obj_size,
+                                    reloc.r_type,
                                 )?;
                                 let target = resolved.wrapping_add_signed(addend);
                                 mem.write_u64(uc, patch_addr, target)?;
@@ -553,11 +562,15 @@ impl DynamicLinker {
     }
 
     /// 符号解析优先级：
-    /// 1) 若在 `hle_overrides` 加速白名单中 -> 强制路由到内置 HLE 跳板
+    /// 1) 若非数据符号且在 `hle_overrides` 加速白名单中 -> 强制路由到内置 HLE 函数跳板
     /// 2) 本模块内部定义符号 (`local_addr`)
     /// 3) 已加载依赖模块的全局导出符号
-    /// 4) 若有内置 HLE 实现 -> 路由到内置 HLE 跳板
-    /// 5) 兜底分配 `UnimplementedStub` 跳板桩
+    /// 4) 内置 libc/Bionic 全局数据符号（`environ`/`stdin`/`__sF`/`__stack_chk_guard` 等，RW 数据区）
+    /// 5) 若非数据符号且有内置 HLE 函数实现 -> 路由到内置 HLE 跳板
+    /// 6) 弱符号未定义 -> `0`
+    /// 7) 数据符号 (`STT_OBJECT` / `STT_COMMON`) 未实现 -> 分配 RW 零内存并打 WARN（绝不填可执行跳板）
+    /// 8) 其余函数/未标注符号兜底 -> 分配 `UnimplementedStub` 跳板桩
+    #[allow(clippy::too_many_arguments)]
     fn resolve_symbol<B: CpuBackend + ?Sized>(
         &self,
         uc: &mut B,
@@ -566,8 +579,17 @@ impl DynamicLinker {
         sym_name: &str,
         local_addr: Option<u64>,
         is_weak: bool,
+        sym_type: u8,
+        sym_size: u64,
+        reloc_type: u32,
     ) -> EmuResult<u64> {
-        if self.hle_overrides.contains(sym_name) {
+        let is_data_sym = matches!(
+            sym_type,
+            goblin::elf::sym::STT_OBJECT | goblin::elf::sym::STT_COMMON
+        );
+        let is_func_sym = sym_type == goblin::elf::sym::STT_FUNC;
+
+        if !is_data_sym && self.hle_overrides.contains(sym_name) {
             if let Some(builtin) = HleBuiltin::from_symbol(sym_name) {
                 return trampolines.register(uc, mem, sym_name, builtin);
             }
@@ -585,12 +607,30 @@ impl DynamicLinker {
             }
         }
 
-        if let Some(builtin) = HleBuiltin::from_symbol(sym_name) {
-            return trampolines.register(uc, mem, sym_name, builtin);
+        if !is_func_sym && TrampolineTable::is_builtin_data_symbol(sym_name) {
+            if let Some(addr) = trampolines.resolve_builtin_data_symbol(uc, mem, sym_name)? {
+                return Ok(addr);
+            }
+        }
+        // 跨模块一致性：若先前已有模块以 STT_OBJECT 分配过该数据符号，后续 STT_NOTYPE/STT_OBJECT 非 PLT 重定位直接复用同一 RW 地址并在尺寸超出时打 WARN
+        if !is_func_sym && reloc_type != R_AARCH64_JUMP_SLOT {
+            if let Some(addr) = trampolines.get_data_symbol_checked(sym_name, sym_size) {
+                return Ok(addr);
+            }
+        }
+
+        if !is_data_sym {
+            if let Some(builtin) = HleBuiltin::from_symbol(sym_name) {
+                return trampolines.register(uc, mem, sym_name, builtin);
+            }
         }
 
         if is_weak {
             return Ok(0);
+        }
+
+        if is_data_sym && reloc_type != R_AARCH64_JUMP_SLOT {
+            return trampolines.alloc_unimplemented_data_symbol(uc, mem, sym_name, sym_size);
         }
 
         trampolines.register(

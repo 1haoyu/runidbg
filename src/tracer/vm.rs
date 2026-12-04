@@ -287,6 +287,10 @@ pub struct VmExitCall {
     pub detail: Option<String>,
     pub args: [Option<u64>; 4],
     pub ret_x0: Option<u64>,
+    /// 若该 VM-Exit 外部调用期间命中了已知 VM 派发器（嵌套 VMP 或同解释器重入），记录命中的派发器 PC 列表
+    pub nested_vmp_dispatchers: Vec<u64>,
+    /// 是否重入当前已选/已合并的同一套 VMP 解释器
+    pub nested_vmp_reentrant: bool,
 }
 
 /// 单条恢复出的 VM 字节码执行步
@@ -539,8 +543,24 @@ impl VmAnalysisReport {
                                 .map(|v| format!(" = 0x{v:x}"))
                                 .unwrap_or_default();
                             let tgt = fmt_pc(ex.target_pc);
+                            let nested_tag = if ex.nested_vmp_dispatchers.is_empty() {
+                                String::new()
+                            } else {
+                                let label = if ex.nested_vmp_reentrant {
+                                    "re-entrant VMP"
+                                } else {
+                                    "nested VMP"
+                                };
+                                let ds: Vec<String> = ex
+                                    .nested_vmp_dispatchers
+                                    .iter()
+                                    .take(4)
+                                    .map(|&d| fmt_pc(d))
+                                    .collect();
+                                format!(" [{label}: {}]", ds.join(", "))
+                            };
                             out.push_str(&format!(
-                                "      VM_EXIT(#{}) -> {}({}){ret_s}\n",
+                                "      VM_EXIT(#{}) -> {}({}){ret_s}{nested_tag}\n",
                                 ex.trace_idx,
                                 tgt,
                                 arg_s.join(", ")
@@ -553,7 +573,8 @@ impl VmAnalysisReport {
 
         // Section 4: 汇总全量 VM 轨迹（覆盖全部 total_vm_steps，不受 --limit 截断）触发的外部原生调用 / HLE / SVC
         if !self.vm_exit_totals.is_empty() {
-            let mut exit_summary: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
+            let mut exit_summary: BTreeMap<String, (usize, Option<String>, bool, BTreeSet<u64>)> =
+                BTreeMap::new();
             for (ex, cnt) in &self.vm_exit_totals {
                 let key = match ex.kind {
                     "hle" | "svc" => ex
@@ -577,11 +598,15 @@ impl VmAnalysisReport {
                         Some(format!("({}){ret_s}", args_s.join(", ")))
                     }
                 };
-                let ent = exit_summary.entry(key).or_insert((0, None));
+                let ent = exit_summary
+                    .entry(key)
+                    .or_insert_with(|| (0, None, false, BTreeSet::new()));
                 ent.0 += *cnt;
                 if ent.1.is_none() {
                     ent.1 = sample;
                 }
+                ent.2 |= ex.nested_vmp_reentrant;
+                ent.3.extend(ex.nested_vmp_dispatchers.iter().copied());
             }
             out.push_str(&format!(
                 "\n## 4. VM-Exit 外部原生调用汇总（共 {} 类目标，覆盖全部 {} 步）\n",
@@ -590,9 +615,20 @@ impl VmAnalysisReport {
             ));
             let mut rows: Vec<_> = exit_summary.into_iter().collect();
             rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
-            for (target, (cnt, sample)) in rows {
+            for (target, (cnt, sample, is_reentrant, nested_disps)) in rows {
                 let s = sample.map(|x| format!(" | sample: {x}")).unwrap_or_default();
-                out.push_str(&format!("  {target}  x{cnt}{s}\n"));
+                let nested_tag = if nested_disps.is_empty() {
+                    String::new()
+                } else {
+                    let label = if is_reentrant {
+                        "re-entrant VMP"
+                    } else {
+                        "nested VMP"
+                    };
+                    let ds: Vec<String> = nested_disps.iter().take(4).map(|&d| fmt_pc(d)).collect();
+                    format!(" [{label}: {}]", ds.join(", "))
+                };
+                out.push_str(&format!("  {target}  x{cnt}{nested_tag}{s}\n"));
             }
         }
 
@@ -971,7 +1007,17 @@ impl TraceReader {
         }
         scored_pcs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        // 仅对 Top-8（启用 --merge-by-bcmem 时扩至 Top-24 以覆盖分布式 8+ br 派发点）候选执行跳转表与字节码 PC 深度启发式
+        // 仅对 Top-8（启用 --merge-by-bcmem 时扩至 Top-24 以覆盖分布式 8+ br 派发点）候选执行跳转表与字节码 PC 深度启发式；
+        // 同时保留全量达标 `br` 派发点（不受 top_k 截断），供嵌套 VMP 标注使用。
+        let all_scored_br_pcs: Vec<u64> = scored_pcs
+            .iter()
+            .filter_map(|&(_, pc)| {
+                raw_disps
+                    .get(&pc)
+                    .filter(|rd| rd.kind == "br" && rd.targets.len() >= min_h)
+                    .map(|_| pc)
+            })
+            .collect();
         let top_k = if opts.merge_by_bcmem { 24 } else { 8 };
         let mut top_pcs: Vec<(u64, u64)> = scored_pcs.into_iter().take(top_k).collect();
         if let Some(forced_pc) = opts.dispatcher_pc {
@@ -1114,9 +1160,33 @@ impl TraceReader {
             active_bc_mem = m;
         }
 
-        // 收集已知 VM 内部 PC 集合（派发点 + 全部跳转目标），用于区分 VM 内部调用与外部 VM-Exit 调用
+        // 收集已知 VM 内部 PC 集合（派发点 + 全部跳转目标），用于区分 VM 内部调用与外部 VM-Exit 调用；
+        // 同时构建高置信度嵌套 VMP 派发器集合：
+        // - 若轨迹中已有候选具备真实解释器特征（bc_reg / bc_mem / jump_table），非合并候选仅保留同样具备这些特征的派发点，
+        //   避免普通间接跳转跳板（如 `adrp; add; br x2` 尾调用桩）被误标为 `[nested VMP]`；
+        // - 若整份轨迹不含寄存器/内存扩展信息（如精简合成轨迹），则回退到全量达标 `br` 候选（不受 top_k 截断）。
         let mut known_vm_pcs: HashSet<u64> = HashSet::new();
         let merged_disp_set: HashSet<u64> = merged_dispatchers.iter().copied().collect();
+        let any_rich_vm_candidate = candidates.iter().any(|c| {
+            c.kind == "br"
+                && (c.detected_bc_mem_addr.is_some()
+                    || c.detected_bc_reg.is_some()
+                    || c.jump_table_base.is_some())
+        });
+        let mut all_disp_pcs: HashSet<u64> = merged_disp_set.iter().copied().collect();
+        if any_rich_vm_candidate {
+            for c in &candidates {
+                if c.kind == "br"
+                    && (c.detected_bc_mem_addr.is_some()
+                        || c.detected_bc_reg.is_some()
+                        || c.jump_table_base.is_some())
+                {
+                    all_disp_pcs.insert(c.pc);
+                }
+            }
+        } else {
+            all_disp_pcs.extend(all_scored_br_pcs.iter().copied());
+        }
         for &dpc in &merged_dispatchers {
             known_vm_pcs.insert(dpc);
             if let Some(rd) = raw_disps.get(&dpc) {
@@ -1139,12 +1209,23 @@ impl TraceReader {
 
         // ── Phase 2: 单遍时间轴前向追踪寄存器状态 + 字节码指针 + 字节级分桶虚拟寄存器堆差分 + VM-Exit 标注 ──
         let mut live_regs: [Option<u64>; 32] = [None; 32];
+        for (reg_id, val) in self.initial_reg_snapshot() {
+            if (reg_id as usize) < 32 {
+                live_regs[reg_id as usize] = Some(val);
+            }
+        }
         let mut live_bc_mem_val: Option<u64> = None;
         let mut live_mem_bytes: HashMap<u64, u8> = HashMap::new();
 
         // 按基址分桶的虚拟寄存器堆影子状态（完美隔离跨帧写入并支持嵌套 CALL/RET 返回原帧！）
         let mut shadow_rfs: HashMap<u64, Vec<ShadowSlot>> = HashMap::new();
-        let mut current_rf_base: Option<u64> = None;
+        let mut current_rf_base: Option<u64> = safe_regfile.as_ref().and_then(|cfg| {
+            live_regs
+                .get(cfg.base_reg as usize)
+                .copied()
+                .flatten()
+                .filter(|&v| v >= 0x1000)
+        });
 
         let num_steps = hit_indices.len();
         let mut step_bc_pcs: Vec<Option<u64>> = vec![None; num_steps];
@@ -1162,8 +1243,10 @@ impl TraceReader {
         // 自动推断所需的 Handler 统计：`(base_reg, elem_size) -> hits` 与 `(lsb, width) -> hits`
         let mut indexed_mem_hist: HashMap<(u8, u8), usize> = HashMap::new();
         let mut bitfield_hist: HashMap<(u8, u8), usize> = HashMap::new();
-        // 待匹配返回值的挂起外部调用栈 `(expected_ret_pc, step_idx, exit_vec_idx)`
-        let mut pending_exit_calls: Vec<(u64, usize, usize)> = Vec::new();
+        // 待匹配返回值的挂起外部调用栈 `(expected_ret_pc, caller_sp, step_idx, exit_vec_idx)`
+        let mut pending_exit_calls: Vec<(u64, Option<u64>, usize, usize)> = Vec::new();
+        // 已重入主 VMP 的外层 VM-Exit 观察栈：既不阻塞内层 VM 步统计，也能在返回 ret_pc 时准确回填 ret_x0
+        let mut reentrant_exit_watch: Vec<(u64, Option<u64>, usize, usize)> = Vec::new();
 
         let mut disp_cursor = 0usize;
         let mut recent_reads: Vec<(usize, ExtRecord)> = Vec::with_capacity(64);
@@ -1295,6 +1378,8 @@ impl TraceReader {
                                 detail: Some(desc),
                                 args: [Some(hle.dst), Some(hle.src), Some(hle.len), None],
                                 ret_x0: hle_ret,
+                                nested_vmp_dispatchers: Vec::new(),
+                                nested_vmp_reentrant: false,
                             });
                         }
                     }
@@ -1352,12 +1437,74 @@ impl TraceReader {
             // 2.5. 在活跃 VM 步内：统计 Handler 索引访存/位域指令，并捕获外部 BL/BLR 与 SVC #0 VM-Exit
             if let Some(rec) = self.get(idx) {
                 let op = rec.opcode;
-                // 回填挂起 BL/BLR 返回值
-                if let Some(&(ret_pc, s_idx, ex_idx)) = pending_exit_calls.last() {
-                    if rec.pc == ret_pc {
+                let rec_pc = rec.pc;
+                let cur_sp = live_regs[31];
+                // 判断是否为目标函数首部短跳板（如 `[target_pc, target_pc + 0x20]` 内的尾跳转 `br x2`），避免误标 [nested VMP]
+                let is_short_trampoline_br = |target_pc: u64, pc: u64, is_merged: bool| -> bool {
+                    !is_merged && target_pc != 0 && pc >= target_pc && pc <= target_pc.saturating_add(0x20)
+                };
+
+                // 先回填最内层挂起 BL/BLR 返回值，并在挂起期间检测是否命中已知 VM 派发器（嵌套 VMP / 同解释器重入）
+                let mut ret_consumed = false;
+                if let Some(&(ret_pc, caller_sp, s_idx, ex_idx)) = pending_exit_calls.last() {
+                    if rec_pc == ret_pc
+                        && caller_sp.zip(cur_sp).is_none_or(|(csp, sp)| sp >= csp)
+                    {
                         pending_exit_calls.pop();
+                        ret_consumed = true;
                         if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
                             ex.ret_x0 = live_regs[0];
+                        }
+                    } else if merged_disp_set.contains(&rec_pc)
+                        && caller_sp.zip(cur_sp).is_some_and(|(csp, sp)| sp >= csp)
+                    {
+                        // 非标准尾调用/异常跳回外层解释器且栈帧已退回外层：兜底清理，避免卡死 pending_exit_calls
+                        pending_exit_calls.pop();
+                    } else if all_disp_pcs.contains(&rec_pc) {
+                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                            let is_merged = merged_disp_set.contains(&rec_pc);
+                            if !is_short_trampoline_br(ex.target_pc, rec_pc, is_merged) {
+                                if is_merged {
+                                    ex.nested_vmp_reentrant = true;
+                                }
+                                if !ex.nested_vmp_dispatchers.contains(&rec_pc) {
+                                    ex.nested_vmp_dispatchers.push(rec_pc);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 再检查已重入外层 VM-Exit 的观察栈（从最内层向外层）：
+                // 仅在未消费返回且 SP 精确回到 caller_sp 时回填 ret_x0，防止共享 BLR 的内层叶调用或深层重入返回误覆写外层 ret_x0
+                let mut w_idx = reentrant_exit_watch.len();
+                while w_idx > 0 {
+                    w_idx -= 1;
+                    let (ret_pc, caller_sp, s_idx, ex_idx) = reentrant_exit_watch[w_idx];
+                    if caller_sp.zip(cur_sp).is_some_and(|(csp, sp)| sp > csp) {
+                        reentrant_exit_watch.remove(w_idx);
+                    } else if !ret_consumed
+                        && rec_pc == ret_pc
+                        && caller_sp.zip(cur_sp).is_none_or(|(csp, sp)| sp == csp)
+                    {
+                        reentrant_exit_watch.remove(w_idx);
+                        ret_consumed = true;
+                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                            ex.ret_x0 = live_regs[0];
+                        }
+                    } else if merged_disp_set.contains(&rec_pc)
+                        && caller_sp.zip(cur_sp).is_some_and(|(csp, sp)| sp >= csp)
+                    {
+                        reentrant_exit_watch.remove(w_idx);
+                    } else if all_disp_pcs.contains(&rec_pc) {
+                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                            let is_merged = merged_disp_set.contains(&rec_pc);
+                            if !is_short_trampoline_br(ex.target_pc, rec_pc, is_merged) {
+                                ex.nested_vmp_reentrant |= is_merged;
+                                if !ex.nested_vmp_dispatchers.contains(&rec_pc) {
+                                    ex.nested_vmp_dispatchers.push(rec_pc);
+                                }
+                            }
                         }
                     }
                 }
@@ -1382,21 +1529,28 @@ impl TraceReader {
                         if let Some(next_rec) = self.get(idx + 1) {
                             let next_pc = next_rec.pc;
                             if next_rec.seq_low32 == rec.seq_low32.wrapping_add(1)
-                                && next_pc != rec.pc.wrapping_add(4)
+                                && next_pc != rec_pc.wrapping_add(4)
                                 && !known_vm_pcs.contains(&next_pc)
                                 && step_vm_exits[cur_s].len() < 16
                             {
                                 let ex_idx = step_vm_exits[cur_s].len();
                                 step_vm_exits[cur_s].push(VmExitCall {
                                     trace_idx: idx,
-                                    call_pc: rec.pc,
+                                    call_pc: rec_pc,
                                     target_pc: next_pc,
                                     kind: "call",
                                     detail: None,
                                     args: [live_regs[0], live_regs[1], live_regs[2], live_regs[3]],
                                     ret_x0: None,
+                                    nested_vmp_dispatchers: Vec::new(),
+                                    nested_vmp_reentrant: false,
                                 });
-                                pending_exit_calls.push((rec.pc.wrapping_add(4), cur_s, ex_idx));
+                                pending_exit_calls.push((
+                                    rec_pc.wrapping_add(4),
+                                    cur_sp,
+                                    cur_s,
+                                    ex_idx,
+                                ));
                             }
                         }
                     }
@@ -1432,6 +1586,8 @@ impl TraceReader {
                                 detail: Some(desc),
                                 args: [live_regs[0], live_regs[1], live_regs[2], Some(nr)],
                                 ret_x0,
+                                nested_vmp_dispatchers: Vec::new(),
+                                nested_vmp_reentrant: false,
                             });
                         }
                     }
@@ -1455,8 +1611,18 @@ impl TraceReader {
 
             // 4. 检查是否到达下一个 dispatch 点
             if disp_cursor < num_steps && hit_indices[disp_cursor] == idx {
-                // 新 VM 步开始时清空未归位的外部调用栈，防止尾调用/混淆 BL/longjmp 永久锁死后续步统计
-                pending_exit_calls.clear();
+                // 若外层 VM-Exit 刚重入主解释器，将其迁入 reentrant_exit_watch 以便返回 ret_pc 时准确回填 ret_x0，
+                // 同时清空 pending_exit_calls 防止尾调用/混淆 BL/longjmp 永久锁死内层步统计
+                for (ret_pc, caller_sp, s_idx, ex_idx) in pending_exit_calls.drain(..) {
+                    if step_vm_exits
+                        .get(s_idx)
+                        .and_then(|v| v.get(ex_idx))
+                        .is_some_and(|ex| ex.nested_vmp_reentrant)
+                        && reentrant_exit_watch.len() < 8
+                    {
+                        reentrant_exit_watch.push((ret_pc, caller_sp, s_idx, ex_idx));
+                    }
+                }
                 // 结算上一步的 regfile diff 与基址搬家标记
                 if let Some(prev_s) = active_step {
                     let diffs: Vec<VmRegDiff> = cur_step_rf_writes
@@ -1652,7 +1818,15 @@ impl TraceReader {
                 let key = (ex.kind, ex.target_pc, tag);
                 exit_agg
                     .entry(key)
-                    .and_modify(|(_, c)| *c += 1)
+                    .and_modify(|(rep, c)| {
+                        *c += 1;
+                        rep.nested_vmp_reentrant |= ex.nested_vmp_reentrant;
+                        for &d in &ex.nested_vmp_dispatchers {
+                            if !rep.nested_vmp_dispatchers.contains(&d) {
+                                rep.nested_vmp_dispatchers.push(d);
+                            }
+                        }
+                    })
                     .or_insert_with(|| (ex.clone(), 1));
             }
             let bc_pc = step_bc_pcs[s];

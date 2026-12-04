@@ -16,6 +16,10 @@ use crate::os::vfs::VirtualFs;
 pub const TRAMPOLINE_BASE: u64 = 0x1000_0000;
 pub const TRAMPOLINE_SIZE: u64 = 0x0010_0000;
 
+/// HLE 数据符号区基址与大小（1MB，可读可写，专供 libc 数据符号与未实现 `STT_OBJECT` 兜底，与 RX 跳板区严格隔离）
+pub const HLE_DATA_BASE: u64 = 0x1020_0000;
+pub const HLE_DATA_SIZE: u64 = 0x0010_0000;
+
 /// ARM64 `RET` 指令机器码（所有跳板槽位均填充此指令，Hook 执行完原生逻辑后直接返回调用方）
 const ARM64_RET_INSN: u32 = 0xD65F_03C0;
 
@@ -105,8 +109,12 @@ pub enum HleBuiltin {
     Rand,
     Srand,
     Getpid,
+    Getppid,
     Gettid,
     Getuid,
+    Faccessat,
+    Sysinfo,
+    Getenv,
     Time,
     ClockGettime,
     Gettimeofday,
@@ -322,6 +330,9 @@ impl HleBuiltin {
             "lstat" | "lstat64" => Some(Self::Lstat),
             "ftruncate" | "ftruncate64" => Some(Self::Ftruncate),
             "access" => Some(Self::Access),
+            "faccessat" => Some(Self::Faccessat),
+            "sysinfo" => Some(Self::Sysinfo),
+            "getenv" => Some(Self::Getenv),
             "mkdir" => Some(Self::Mkdir),
             "unlink" => Some(Self::Unlink),
             "rename" => Some(Self::Rename),
@@ -340,6 +351,7 @@ impl HleBuiltin {
             "rand" | "random" => Some(Self::Rand),
             "srand" | "srandom" => Some(Self::Srand),
             "getpid" => Some(Self::Getpid),
+            "getppid" => Some(Self::Getppid),
             "gettid" => Some(Self::Gettid),
             "getuid" | "geteuid" | "getgid" | "getegid" => Some(Self::Getuid),
             "time" => Some(Self::Time),
@@ -521,7 +533,6 @@ impl HleBuiltin {
             | "fchmod"
             | "fsync"
             | "fdatasync"
-            | "getenv"
             | "alarm"
             | "prctl"
             | "eglGetProcAddress"
@@ -645,6 +656,10 @@ pub struct DlModuleEntry {
 pub struct TrampolineTable {
     slots: Vec<HleBuiltin>,
     name_to_addr: HashMap<String, u64>,
+    /// 已分配的 HLE 数据符号：`name -> (addr, alloc_size)`（内置 libc 数据符号 + 未实现 `STT_OBJECT` RW 零内存）
+    data_symbols: HashMap<String, (u64, u64)>,
+    next_data_addr: u64,
+    data_mapped_end: u64,
     pthread_keys: HashMap<u32, u64>,
     next_pthread_key: u32,
     next_pthread_tid: u64,
@@ -706,6 +721,9 @@ impl TrampolineTable {
         Self {
             slots: Vec::new(),
             name_to_addr: HashMap::new(),
+            data_symbols: HashMap::new(),
+            next_data_addr: HLE_DATA_BASE,
+            data_mapped_end: HLE_DATA_BASE,
             pthread_keys: HashMap::new(),
             next_pthread_key: 1,
             next_pthread_tid: 0x1001,
@@ -918,8 +936,264 @@ impl TrampolineTable {
         for (i, insn) in dl_iter_insns.iter().enumerate() {
             mem.write_u32(uc, DL_ITERATE_STUB_ADDR + (i as u64) * 4, *insn)?;
         }
+        self.init_builtin_data_symbols(uc, mem)?;
         self.initialized = true;
         Ok(())
+    }
+
+    /// 判断符号名是否属于内置 libc/Bionic 全局数据符号（即使 `.dynsym` 为 `STT_NOTYPE` 也不得落入可执行跳板）
+    pub fn is_builtin_data_symbol(name: &str) -> bool {
+        matches!(
+            name,
+            "environ"
+                | "__environ"
+                | "_environ"
+                | "__sF"
+                | "stdin"
+                | "stdout"
+                | "stderr"
+                | "__stack_chk_guard"
+                | "optind"
+                | "opterr"
+                | "optopt"
+                | "optarg"
+                | "optreset"
+                | "tzname"
+                | "timezone"
+                | "daylight"
+                | "__progname"
+                | "program_invocation_name"
+                | "program_invocation_short_name"
+        )
+    }
+
+    /// 在 `HLE_DATA_BASE` 可读可写区按对齐分配一段清零内存（按页增量映射，避免与 RX 跳板区混用）
+    fn alloc_hle_data<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+        size: u64,
+        align: u64,
+    ) -> EmuResult<u64> {
+        let eff_align = align.max(8);
+        let addr = align_up(self.next_data_addr, eff_align);
+        let alloc_len = align_up(size.max(8), 8);
+        let end = addr
+            .checked_add(alloc_len)
+            .ok_or_else(|| crate::error::EmuError::Backend("HLE 数据区地址溢出".into()))?;
+        let limit = HLE_DATA_BASE + HLE_DATA_SIZE;
+        if end > limit {
+            return Err(crate::error::EmuError::Backend(format!(
+                "HLE 数据区容量不足: need {end:#x} > limit {limit:#x}"
+            )));
+        }
+        if end > self.data_mapped_end {
+            let map_start = self.data_mapped_end;
+            let min_chunk = if map_start == HLE_DATA_BASE {
+                PAGE_SIZE * 4
+            } else {
+                PAGE_SIZE
+            };
+            let map_end = align_up(end.max(map_start + min_chunk), PAGE_SIZE).min(limit);
+            let map_size = map_end - map_start;
+            mem.map_labeled(
+                uc,
+                map_start,
+                map_size,
+                Prot::READ | Prot::WRITE,
+                "[emu:hle_data]",
+                0,
+            )?;
+            self.data_mapped_end = map_end;
+        }
+        self.next_data_addr = end;
+        Ok(addr)
+    }
+
+    /// 写入 NUL 结尾的常量 C 字符串到 HLE 数据区并返回其地址
+    fn alloc_hle_cstr<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+        s: &str,
+    ) -> EmuResult<u64> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let addr = self.alloc_hle_data(uc, mem, bytes.len() as u64, 8)?;
+        uc.mem_write(addr, &bytes)?;
+        Ok(addr)
+    }
+
+    /// 预初始化常用 libc / Bionic 全局数据符号（`environ` / `__sF` / `stdin`/`stdout`/`stderr` / `__stack_chk_guard` / `getopt` / `tzname` / `__progname`）
+    fn init_builtin_data_symbols<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+    ) -> EmuResult<()> {
+        if self.data_symbols.contains_key("environ") {
+            return Ok(());
+        }
+        // 1. environ (`char **environ`)：GOT 存 `&environ`，解引用一次得到合法 Android `char*[]`（NULL 结尾）
+        const DEFAULT_ANDROID_ENV: &[&str] = &[
+            "ANDROID_ROOT=/system",
+            "ANDROID_DATA=/data",
+            "ANDROID_ART_ROOT=/apex/com.android.art",
+            "ANDROID_I18N_ROOT=/apex/com.android.i18n",
+            "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
+            "ANDROID_STORAGE=/storage",
+            "EXTERNAL_STORAGE=/sdcard",
+            "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin",
+        ];
+        let mut env_ptrs = Vec::with_capacity(DEFAULT_ANDROID_ENV.len() + 1);
+        for &entry in DEFAULT_ANDROID_ENV {
+            env_ptrs.push(self.alloc_hle_cstr(uc, mem, entry)?);
+        }
+        env_ptrs.push(0u64);
+        let env_array_addr = self.alloc_hle_data(uc, mem, (env_ptrs.len() as u64) * 8, 16)?;
+        for (i, ptr) in env_ptrs.iter().enumerate() {
+            mem.write_u64(uc, env_array_addr + (i as u64) * 8, *ptr)?;
+        }
+        let environ_var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+        mem.write_u64(uc, environ_var_addr, env_array_addr)?;
+        for alias in ["environ", "__environ", "_environ"] {
+            self.data_symbols
+                .insert(alias.to_string(), (environ_var_addr, 8));
+        }
+
+        // 2. __sF (`FILE __sF[3]`) 与 `stdin` / `stdout` / `stderr` (`FILE *`)
+        const BIONIC_FILE_SIZE: u64 = 152;
+        let sf_base = self.alloc_hle_data(uc, mem, BIONIC_FILE_SIZE * 3, 16)?;
+        for fd in 0..3i32 {
+            let fp = sf_base + (fd as u64) * BIONIC_FILE_SIZE;
+            write_bionic_file_struct(uc, fp, fd);
+            self.stdio_streams.entry(fp).or_insert(StdioStream {
+                fd,
+                eof: false,
+                err: false,
+                ungetc_buf: None,
+                is_popen: false,
+                exit_status: 0,
+            });
+        }
+        self.data_symbols
+            .insert("__sF".to_string(), (sf_base, BIONIC_FILE_SIZE * 3));
+        for (i, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
+            let var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+            mem.write_u64(uc, var_addr, sf_base + (i as u64) * BIONIC_FILE_SIZE)?;
+            self.data_symbols.insert((*name).to_string(), (var_addr, 8));
+        }
+
+        // 3. __stack_chk_guard（与 TLS_SLOT_STACK_GUARD 保持一致）
+        let guard_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+        mem.write_u64(uc, guard_addr, crate::cpu::DEFAULT_STACK_GUARD)?;
+        self.data_symbols
+            .insert("__stack_chk_guard".to_string(), (guard_addr, 8));
+
+        // 4. getopt / 时区 / __progname 等高频 libc 数据符号
+        for name in ["optind", "opterr"] {
+            let addr = self.alloc_hle_data(uc, mem, 8, 8)?;
+            mem.write_u32(uc, addr, 1)?;
+            self.data_symbols.insert(name.to_string(), (addr, 8));
+        }
+        for name in ["optopt", "optarg", "optreset", "timezone", "daylight"] {
+            let addr = self.alloc_hle_data(uc, mem, 8, 8)?;
+            self.data_symbols.insert(name.to_string(), (addr, 8));
+        }
+        let utc_str = self.alloc_hle_cstr(uc, mem, "UTC")?;
+        let tzname_addr = self.alloc_hle_data(uc, mem, 16, 16)?;
+        mem.write_u64(uc, tzname_addr, utc_str)?;
+        mem.write_u64(uc, tzname_addr + 8, utc_str)?;
+        self.data_symbols
+            .insert("tzname".to_string(), (tzname_addr, 16));
+
+        let prog_str = self.alloc_hle_cstr(uc, mem, "app_process64")?;
+        let prog_var = self.alloc_hle_data(uc, mem, 8, 16)?;
+        mem.write_u64(uc, prog_var, prog_str)?;
+        for alias in [
+            "__progname",
+            "program_invocation_name",
+            "program_invocation_short_name",
+        ] {
+            self.data_symbols.insert(alias.to_string(), (prog_var, 8));
+        }
+        Ok(())
+    }
+
+    /// 解析内置 libc 数据符号（必要时自动初始化或按旧 `.rtape` 延迟重建 HLE 数据区）
+    pub fn resolve_builtin_data_symbol<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+        name: &str,
+    ) -> EmuResult<Option<u64>> {
+        if !self.initialized {
+            self.init(uc, mem)?;
+        } else if self.data_mapped_end == HLE_DATA_BASE {
+            self.init_builtin_data_symbols(uc, mem)?;
+        }
+        Ok(self.data_symbols.get(name).map(|&(addr, _)| addr))
+    }
+
+    /// 通用 `STT_OBJECT` 兜底：为未实现的外部数据符号分配一段可读可写零内存并打 WARN，绝不填入可执行跳板地址
+    pub fn alloc_unimplemented_data_symbol<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+        name: &str,
+        sym_size: u64,
+    ) -> EmuResult<u64> {
+        if !self.initialized {
+            self.init(uc, mem)?;
+        } else if self.data_mapped_end == HLE_DATA_BASE {
+            self.init_builtin_data_symbols(uc, mem)?;
+        }
+        if let Some(&(addr, alloc_size)) = self.data_symbols.get(name) {
+            if sym_size > alloc_size {
+                tracing::warn!(
+                    target: "runidbg::linker",
+                    symbol = name,
+                    requested_size = sym_size,
+                    allocated_size = alloc_size,
+                    addr = format_args!("{addr:#x}"),
+                    "跨模块复用同名未实现数据符号 (STT_OBJECT)，新请求尺寸大于已分配槽位"
+                );
+            }
+            return Ok(addr);
+        }
+        let alloc_size = sym_size.clamp(64, 64 * 1024);
+        let addr = self.alloc_hle_data(uc, mem, alloc_size, 16)?;
+        tracing::warn!(
+            target: "runidbg::linker",
+            symbol = name,
+            sym_size,
+            alloc_size,
+            addr = format_args!("{addr:#x}"),
+            "未实现的数据符号 (STT_OBJECT)，已分配 RW 零内存替代可执行 HLE 跳板"
+        );
+        self.data_symbols
+            .insert(name.to_string(), (addr, alloc_size));
+        Ok(addr)
+    }
+
+    /// 查询已分配的 HLE 数据符号地址（供 `dlsym` / 跨模块 `STT_NOTYPE` 共享调用）
+    pub fn get_data_symbol(&self, name: &str) -> Option<u64> {
+        self.data_symbols.get(name).map(|&(addr, _)| addr)
+    }
+
+    /// 查询已分配的 HLE 数据符号地址并在新请求尺寸超出已分配槽位时发出 WARN
+    pub fn get_data_symbol_checked(&self, name: &str, requested_size: u64) -> Option<u64> {
+        let &(addr, alloc_size) = self.data_symbols.get(name)?;
+        if requested_size > alloc_size {
+            tracing::warn!(
+                target: "runidbg::linker",
+                symbol = name,
+                requested_size,
+                allocated_size = alloc_size,
+                addr = format_args!("{addr:#x}"),
+                "跨模块复用同名数据符号 (STT_OBJECT/STT_NOTYPE)，新请求尺寸大于已分配槽位"
+            );
+        }
+        Some(addr)
     }
 
     /// 注册一个符号到跳板槽位，并写入 `RET`（Unicorn）或 `SVC #0x1001`（非 Unicorn）
@@ -1021,6 +1295,15 @@ impl TrampolineTable {
             loaded_modules: self.loaded_modules.clone(),
             lcg48_state: self.lcg48_state,
             errno_addr: self.errno_addr,
+            hle_data: (self.data_mapped_end > HLE_DATA_BASE).then(|| HleDataTapeState {
+                data_symbols: self
+                    .data_symbols
+                    .iter()
+                    .map(|(k, &(a, sz))| (k.clone(), a, sz))
+                    .collect(),
+                next_data_addr: self.next_data_addr,
+                data_mapped_end: self.data_mapped_end,
+            }),
         }
     }
 
@@ -1078,6 +1361,31 @@ impl TrampolineTable {
         self.loaded_modules = state.loaded_modules;
         self.lcg48_state = state.lcg48_state;
         self.errno_addr = state.errno_addr;
+        if let Some(hd) = state.hle_data {
+            let mapped = mem.mapped_pages();
+            let mut page = HLE_DATA_BASE;
+            while page < hd.data_mapped_end {
+                if !mapped.contains(&page) {
+                    return Err(crate::error::EmuError::Backend(format!(
+                        "磁带 HLE 数据区页 0x{page:x} 缺失（data_mapped_end=0x{:x}）",
+                        hd.data_mapped_end
+                    )));
+                }
+                page += PAGE_SIZE;
+            }
+            self.data_symbols = hd
+                .data_symbols
+                .into_iter()
+                .map(|(k, a, sz)| (k, (a, sz)))
+                .collect();
+            self.next_data_addr = hd.next_data_addr;
+            self.data_mapped_end = hd.data_mapped_end;
+        } else {
+            // 兼容旧版未含 [emu:hle_data] 的 .rtape：清空旧元数据，后续按需延迟重建映射
+            self.data_symbols.clear();
+            self.next_data_addr = HLE_DATA_BASE;
+            self.data_mapped_end = HLE_DATA_BASE;
+        }
         self.initialized = true;
         Ok(())
     }
@@ -1103,6 +1411,14 @@ pub(crate) struct TrampolineSnapshot {
     lcg48_state: u64,
 }
 
+/// HLE 数据符号区可序列化状态（供 `.rtape` 尾部扩展块 `"HLED"` 持久化，向后兼容旧磁带）
+#[derive(Debug, Clone)]
+pub(crate) struct HleDataTapeState {
+    pub data_symbols: Vec<(String, u64, u64)>,
+    pub next_data_addr: u64,
+    pub data_mapped_end: u64,
+}
+
 /// HLE 跳板表可序列化状态（供 `.rtape` 磁带持久化与跨后端重写）
 #[derive(Debug, Clone)]
 pub(crate) struct TrampolineTapeState {
@@ -1124,6 +1440,7 @@ pub(crate) struct TrampolineTapeState {
     pub loaded_modules: Vec<DlModuleEntry>,
     pub lcg48_state: u64,
     pub errno_addr: u64,
+    pub hle_data: Option<HleDataTapeState>,
 }
 
 /// 清零 152 字节 Guest `FILE` 结构体并同步写入 Bionic/简化偏移的 `_file` fd 字段（`+0x00` 与 `+0x12`）
@@ -1724,6 +2041,30 @@ fn linux_prot_to_uc(prot: u64) -> Prot {
     } else {
         p
     }
+}
+
+/// 在 HLE 回调上下文中查询已分配数据符号；若为内置数据符号且尚未延迟重建（例如从旧版 `.rtape` 恢复），按需触发初始化
+fn lookup_or_init_data_symbol<B, D, F>(uc: &mut B, get_state: &mut F, name: &str) -> Option<u64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
+{
+    if let Some(addr) = get_state(uc.get_data_mut()).0.get_data_symbol(name) {
+        return Some(addr);
+    }
+    if !TrampolineTable::is_builtin_data_symbol(name) {
+        return None;
+    }
+    let mut tmp_table = std::mem::take(get_state(uc.get_data_mut()).0);
+    let mut tmp_mem = std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
+    let res = tmp_table
+        .resolve_builtin_data_symbol(uc, &mut tmp_mem, name)
+        .ok()
+        .flatten();
+    let (table_ref, mem_ref, _) = get_state(uc.get_data_mut());
+    *table_ref = tmp_table;
+    *mem_ref = tmp_mem;
+    res
 }
 
 /// 执行具体的原生 Rust HLE 逻辑，并按 AAPCS64 将返回值写入 X0
@@ -2496,6 +2837,75 @@ where
             };
             c_errno_ret(uc, errno_addr, res)
         }
+        HleBuiltin::Faccessat => {
+            // int faccessat(int dirfd, const char *pathname, int mode, int flags)
+            let dirfd = x0 as i32;
+            let mode = x2 as u32;
+            let flags = x3 as u32;
+            let mut probe = [0u8; 1];
+            let valid_ptr = x1 != 0 && uc.mem_read(x1, &mut probe).is_ok();
+            let raw_path = if valid_ptr {
+                read_guest_cstr(uc, x1, 1024)
+            } else {
+                String::new()
+            };
+            let (errno_addr, res) = {
+                let (table, mem, vfs) = get_state(uc.get_data_mut());
+                let r = if !valid_ptr {
+                    -14 // -EFAULT
+                } else {
+                    vfs.faccessat(dirfd, &raw_path, mode, flags, mem)
+                };
+                (table.errno_addr, r)
+            };
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Sysinfo => {
+            // int sysinfo(struct sysinfo *info)
+            let (errno_addr, info_buf) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, crate::os::syscall::build_linux_sysinfo(vfs))
+            };
+            if x0 == 0 || uc.mem_write(x0, &info_buf).is_err() {
+                c_errno_ret(uc, errno_addr, -14)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::Getenv => {
+            // char *getenv(const char *name) — 从 Guest 内存 `*environ` 数组按原始字节检索 `<name>=<value>` 并返回指向 `<value>` 的指针
+            let name = if x0 == 0 {
+                Vec::new()
+            } else {
+                read_guest_cstr_bytes(uc, x0, 256)
+            };
+            if name.is_empty() || name.contains(&b'=') {
+                0
+            } else {
+                let env_var_addr = lookup_or_init_data_symbol(uc, get_state, "environ");
+                let mut found = 0u64;
+                if let Some(var_addr) = env_var_addr {
+                    let envp = read_guest_u64(uc, var_addr);
+                    if envp != 0 {
+                        for idx in 0..256u64 {
+                            let entry_ptr = read_guest_u64(uc, envp.wrapping_add(idx * 8));
+                            if entry_ptr == 0 {
+                                break;
+                            }
+                            let entry_bytes = read_guest_cstr_bytes(uc, entry_ptr, 1024);
+                            if entry_bytes.len() > name.len()
+                                && entry_bytes[..name.len()] == name[..]
+                                && entry_bytes[name.len()] == b'='
+                            {
+                                found = entry_ptr.wrapping_add((name.len() + 1) as u64);
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            }
+        }
         HleBuiltin::Mkdir => {
             let path = read_guest_cstr(uc, x0, 512);
             let (errno_addr, res) = {
@@ -2837,6 +3247,10 @@ where
             let (_, _, vfs) = get_state(uc.get_data_mut());
             vfs.pid as u64
         }
+        HleBuiltin::Getppid => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            vfs.ppid as u64
+        }
         HleBuiltin::Gettid | HleBuiltin::PthreadSelf => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
             vfs.tid as u64
@@ -2971,13 +3385,52 @@ where
         HleBuiltin::Syscall => {
             // long syscall(long number, ...)
             match x0 {
+                48 | 439 => {
+                    // SYS_faccessat(dirfd=x1, pathname=x2, mode=x3) / SYS_faccessat2(..., flags=x4)
+                    let dirfd = x1 as i32;
+                    let mode = x3 as u32;
+                    let flags = if x0 == 439 { x4 as u32 } else { 0 };
+                    let mut probe = [0u8; 1];
+                    let valid_ptr = x2 != 0 && uc.mem_read(x2, &mut probe).is_ok();
+                    let raw_path = if valid_ptr {
+                        read_guest_cstr(uc, x2, 1024)
+                    } else {
+                        String::new()
+                    };
+                    let (errno_addr, res) = {
+                        let (table, mem, vfs) = get_state(uc.get_data_mut());
+                        let r = if !valid_ptr {
+                            -14
+                        } else {
+                            vfs.faccessat(dirfd, &raw_path, mode, flags, mem)
+                        };
+                        (table.errno_addr, r)
+                    };
+                    c_errno_ret(uc, errno_addr, res)
+                }
                 172 => {
                     let (_, _, vfs) = get_state(uc.get_data_mut());
                     vfs.pid as u64
                 }
+                173 => {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    vfs.ppid as u64
+                }
                 178 => {
                     let (_, _, vfs) = get_state(uc.get_data_mut());
                     vfs.tid as u64
+                }
+                179 => {
+                    // SYS_sysinfo(info=x1)
+                    let (errno_addr, info_buf) = {
+                        let (table, _, vfs) = get_state(uc.get_data_mut());
+                        (table.errno_addr, crate::os::syscall::build_linux_sysinfo(vfs))
+                    };
+                    if x1 == 0 || uc.mem_write(x1, &info_buf).is_err() {
+                        c_errno_ret(uc, errno_addr, -14)
+                    } else {
+                        0
+                    }
                 }
                 278 => {
                     // SYS_getrandom(buf, buflen, flags)
@@ -4169,8 +4622,11 @@ where
                     || x0 == DL_HANDLE_SYS
                     || x0 == (-1i64) as u64
                 {
-                    // 2. 回退到内置 HLE 跳板表（返回真实可调用的 ARM64 跳板地址）
-                    if HleBuiltin::from_symbol(&sym).is_some() {
+                    // 2. 先查内置/已分配 HLE 数据符号（如 environ / stdin / __sF / __stack_chk_guard；兼容旧版 .rtape 延迟重建）
+                    let data_sym_addr = lookup_or_init_data_symbol(uc, get_state, &sym);
+                    if let Some(addr) = data_sym_addr {
+                        addr
+                    } else if HleBuiltin::from_symbol(&sym).is_some() {
                         let existing = get_state(uc.get_data_mut()).0.get_addr(&sym);
                         if let Some(addr) = existing {
                             addr

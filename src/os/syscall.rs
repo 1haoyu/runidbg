@@ -79,9 +79,43 @@ pub const SYS_UNLINKAT: u64 = 35;
 pub const SYS_STATFS: u64 = 43;
 pub const SYS_FSTATFS: u64 = 44;
 pub const SYS_FTRUNCATE: u64 = 46;
+pub const SYS_FACCESSAT: u64 = 48;
 pub const SYS_GETDENTS64: u64 = 61;
 pub const SYS_PREAD64: u64 = 67;
 pub const SYS_PWRITE64: u64 = 68;
+pub const SYS_SYSINFO: u64 = 179;
+pub const SYS_FACCESSAT2: u64 = 439;
+
+/// 构造 Linux AArch64 64-bit `struct sysinfo`（112 字节，`mem_unit = 1`），供 `SYS_sysinfo` 与 libc `sysinfo()` 共用
+pub fn build_linux_sysinfo(vfs: &mut VirtualFs) -> [u8; 112] {
+    let mut buf = [0u8; 112];
+    let uptime_sec: i64 = vfs.uptime_secs_recorded();
+    let loads: [u64; 3] = [98_304, 81_920, 65_536]; // ~1.50, 1.25, 1.00 (SI_LOAD_SHIFT = 16)
+    let totalram: u64 = vfs.device_profile().ram_total_kb.saturating_mul(1024).max(4 * 1024 * 1024 * 1024);
+    let freeram: u64 = totalram / 3;
+    let sharedram: u64 = 64 * 1024 * 1024;
+    let bufferram: u64 = 128 * 1024 * 1024;
+    let totalswap: u64 = 4 * 1024 * 1024 * 1024;
+    let freeswap: u64 = 3 * 1024 * 1024 * 1024;
+    let procs: u16 = 342;
+    let mem_unit: u32 = 1;
+
+    buf[0x00..0x08].copy_from_slice(&uptime_sec.to_le_bytes());
+    buf[0x08..0x10].copy_from_slice(&loads[0].to_le_bytes());
+    buf[0x10..0x18].copy_from_slice(&loads[1].to_le_bytes());
+    buf[0x18..0x20].copy_from_slice(&loads[2].to_le_bytes());
+    buf[0x20..0x28].copy_from_slice(&totalram.to_le_bytes());
+    buf[0x28..0x30].copy_from_slice(&freeram.to_le_bytes());
+    buf[0x30..0x38].copy_from_slice(&sharedram.to_le_bytes());
+    buf[0x38..0x40].copy_from_slice(&bufferram.to_le_bytes());
+    buf[0x40..0x48].copy_from_slice(&totalswap.to_le_bytes());
+    buf[0x48..0x50].copy_from_slice(&freeswap.to_le_bytes());
+    buf[0x50..0x52].copy_from_slice(&procs.to_le_bytes());
+    // +0x52..0x58: pad (u16) + 4B LP64 对齐填充
+    // +0x58..0x68: totalhigh (u64=0), freehigh (u64=0)
+    buf[0x68..0x6c].copy_from_slice(&mem_unit.to_le_bytes());
+    buf
+}
 
 /// 将 Linux `PROT_READ/WRITE/EXEC` 转换为 Unicorn `Prot`
 #[inline]
@@ -901,6 +935,39 @@ where
         SYS_GETTID => {
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.tid as i64
+        }
+        SYS_FACCESSAT | SYS_FACCESSAT2 => {
+            // faccessat(dirfd, pathname, mode) / faccessat2(dirfd, pathname, mode, flags)
+            let dirfd = args[0] as i32;
+            let path_ptr = args[1];
+            let mode = args[2] as u32;
+            let flags = if nr == SYS_FACCESSAT2 {
+                args[3] as u32
+            } else {
+                0
+            };
+            let mut probe = [0u8; 1];
+            if path_ptr == 0 || uc.mem_read(path_ptr, &mut probe).is_err() {
+                return -14; // -EFAULT
+            }
+            let raw_path = read_guest_c_string(uc, path_ptr, 1024);
+            let (mem, vfs) = get_state(uc.get_data_mut());
+            vfs.faccessat(dirfd, &raw_path, mode, flags, mem)
+        }
+        SYS_SYSINFO => {
+            // sysinfo(struct sysinfo *info)
+            let info_ptr = args[0];
+            if info_ptr == 0 {
+                return -14; // -EFAULT
+            }
+            let info_buf = {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                build_linux_sysinfo(vfs)
+            };
+            if uc.mem_write(info_ptr, &info_buf).is_err() {
+                return -14; // -EFAULT
+            }
+            0
         }
         SYS_CLOCK_GETTIME => {
             // clock_gettime(clk_id, struct timespec *tp) -> { tv_sec: i64, tv_nsec: i64 }

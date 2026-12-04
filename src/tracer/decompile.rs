@@ -26,6 +26,111 @@ use crate::tracer::taint::{
 // 1. 公共配置与输出报告类型
 // ============================================================================
 
+/// 只读 ELF 内存段镜像（供 `decompile --fold-rodata --elf` 直接读取只读段字节参与常量折叠与自校验回填）
+#[derive(Debug, Clone)]
+pub struct RodataSegment {
+    pub start: u64,
+    pub data: Vec<u8>,
+}
+
+/// 从 ELF 文件加载所有不可写 (`PF_W == 0`) 的 `PT_LOAD` 只读段映射到运行时 `base_addr`
+pub fn load_elf_rodata_segments(
+    elf_path: &std::path::Path,
+    base_addr: u64,
+) -> crate::error::EmuResult<Vec<RodataSegment>> {
+    const MAX_RODATA_SEG_BYTES: usize = 64 * 1024 * 1024;
+    let bytes = std::fs::read(elf_path)?;
+    let elf = goblin::elf::Elf::parse(&bytes)
+        .map_err(|e| crate::error::EmuError::InvalidElf(format!("解析 ELF 失败: {e}")))?;
+    let min_vaddr = elf
+        .program_headers
+        .iter()
+        .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD && ph.p_memsz > 0)
+        .map(|ph| ph.p_vaddr & !0xFFF)
+        .min()
+        .unwrap_or(0);
+    let mut segs = Vec::new();
+    for ph in &elf.program_headers {
+        if ph.p_type != goblin::elf::program_header::PT_LOAD {
+            continue;
+        }
+        if (ph.p_flags & goblin::elf::program_header::PF_W) != 0 || ph.p_memsz == 0 {
+            continue;
+        }
+        let Ok(f_off) = usize::try_from(ph.p_offset) else {
+            continue;
+        };
+        let mem_sz = usize::try_from(ph.p_memsz)
+            .unwrap_or(usize::MAX)
+            .min(MAX_RODATA_SEG_BYTES);
+        let f_sz = usize::try_from(ph.p_filesz)
+            .unwrap_or(usize::MAX)
+            .min(mem_sz);
+        let mut data = if f_sz > 0 && f_off < bytes.len() {
+            let end = f_off.saturating_add(f_sz).min(bytes.len());
+            bytes[f_off..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        if data.len() < mem_sz {
+            data.resize(mem_sz, 0);
+        }
+        if !data.is_empty() {
+            let start = base_addr.wrapping_add(ph.p_vaddr.wrapping_sub(min_vaddr));
+            segs.push(RodataSegment { start, data });
+        }
+    }
+    Ok(segs)
+}
+
+/// 为给定 ELF 文件解析运行时加载基址（优先显式 `@base` -> 按模块 basename 精确匹配 -> 子串匹配 -> 显式 `--base` -> 非 PIE `ET_EXEC` `min_vaddr` -> 单模块回退 -> 无模块表时的归档基址）
+pub fn resolve_elf_rodata_base(
+    elf_path: &std::path::Path,
+    base_override: Option<u64>,
+    explicit_base: Option<u64>,
+    reader: &TraceReader,
+) -> Option<u64> {
+    base_override
+        .or_else(|| {
+            let fname = elf_path.file_name()?.to_str()?;
+            reader
+                .modules()
+                .iter()
+                .find(|m| m.basename().eq_ignore_ascii_case(fname))
+                .or_else(|| {
+                    let lo = fname.to_ascii_lowercase();
+                    reader
+                        .modules()
+                        .iter()
+                        .find(|m| m.basename().to_ascii_lowercase().contains(&lo))
+                })
+                .map(|m| m.base)
+        })
+        .or(explicit_base)
+        .or_else(|| {
+            let bytes = std::fs::read(elf_path).ok()?;
+            let elf = goblin::elf::Elf::parse(&bytes).ok()?;
+            if elf.header.e_type == goblin::elf::header::ET_EXEC {
+                elf.program_headers
+                    .iter()
+                    .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD && ph.p_memsz > 0)
+                    .map(|ph| ph.p_vaddr & !0xFFF)
+                    .min()
+                    .filter(|&v| v != 0)
+            } else {
+                None
+            }
+        })
+        .or_else(|| (reader.modules().len() == 1).then(|| reader.modules()[0].base))
+        .or_else(|| {
+            reader
+                .modules()
+                .is_empty()
+                .then(|| reader.archive_base_addr())
+                .flatten()
+        })
+}
+
 /// 动态污点切片反编译（伪 C / SMT-LIB2）选项
 #[derive(Debug, Clone)]
 pub struct DecompileOptions {
@@ -55,6 +160,8 @@ pub struct DecompileOptions {
     pub emit_smt2: bool,
     /// 可选初始寄存器具体值（用于在 `idx == 0` 即读未改写参数寄存器时启用数值自校验）
     pub initial_regs: HashMap<u8, u64>,
+    /// 可选只读段镜像（配合 `--fold-rodata` 与 `--elf`，自动读取只读段字节参与常量折叠与自校验回填）
+    pub rodata_segments: Vec<RodataSegment>,
 }
 
 impl Default for DecompileOptions {
@@ -73,6 +180,7 @@ impl Default for DecompileOptions {
             simplify: true,
             emit_smt2: false,
             initial_regs: HashMap::new(),
+            rodata_segments: Vec::new(),
         }
     }
 }
@@ -260,6 +368,7 @@ enum BvNode {
     },
     SymMemByte {
         addr: u64,
+        epoch: u32,
         sample: Option<u8>,
     },
     UnOp {
@@ -456,15 +565,21 @@ impl BvArena {
         })
     }
 
+    #[cfg(test)]
     fn sym_mem_byte(&mut self, addr: u64, sample: Option<u8>) -> NodeId {
-        // 若同一地址已存在 SymMemByte 且之前无 sample 而现在有 sample，则补齐 sample
+        self.sym_mem_byte_epoch(addr, 0, sample)
+    }
+
+    fn sym_mem_byte_epoch(&mut self, addr: u64, epoch: u32, sample: Option<u8>) -> NodeId {
+        // 仅复用相同 `(addr, epoch)` 的 SymMemByte；跨越内存写版本必须分配新节点，防止写前/写后别名化与样本污染
         for (i, n) in self.nodes.iter_mut().enumerate() {
             if let BvNode::SymMemByte {
                 addr: a,
+                epoch: ep,
                 sample: s,
             } = n
             {
-                if *a == addr {
+                if *a == addr && *ep == epoch {
                     if s.is_none() && sample.is_some() {
                         *s = sample;
                     }
@@ -472,7 +587,19 @@ impl BvArena {
                 }
             }
         }
-        self.intern_node(BvNode::SymMemByte { addr, sample })
+        self.intern_node(BvNode::SymMemByte {
+            addr,
+            epoch,
+            sample,
+        })
+    }
+
+    fn backfill_sym_mem_sample(&mut self, id: NodeId, bval: u8) {
+        if let Some(BvNode::SymMemByte { sample, .. }) = self.nodes.get_mut(id) {
+            if sample.is_none() {
+                *sample = Some(bval);
+            }
+        }
     }
 
     fn get_or_create_table(
@@ -1444,7 +1571,7 @@ impl BvArena {
             return false;
         }
         // 排除纯连续 SymMemByte（已有更紧凑的 LOAD16/32/64_LE 表达式）
-        let mut mem_addrs: Vec<Option<u64>> = vec![None; byte_len];
+        let mut mem_addrs: Vec<Option<(u64, u32)>> = vec![None; byte_len];
         let mut all_sym_mem = terms.len() == byte_len;
         let mut kb_cache = HashMap::new();
         let mut used_lanes = 0u16;
@@ -1492,16 +1619,18 @@ impl BvArena {
                     } => *x,
                     _ => inner,
                 };
-                if let BvNode::SymMemByte { addr, .. } = self.get(leaf) {
-                    mem_addrs[lane] = Some(*addr);
+                if let BvNode::SymMemByte { addr, epoch, .. } = self.get(leaf) {
+                    mem_addrs[lane] = Some((*addr, *epoch));
                 } else {
                     all_sym_mem = false;
                 }
             }
         }
         if all_sym_mem {
-            if let Some(base) = mem_addrs[0] {
-                if (0..byte_len).all(|i| mem_addrs[i] == Some(base.wrapping_add(i as u64))) {
+            if let Some((base, epoch0)) = mem_addrs[0] {
+                if (0..byte_len)
+                    .all(|i| mem_addrs[i] == Some((base.wrapping_add(i as u64), epoch0)))
+                {
                     return false;
                 }
             }
@@ -2366,6 +2495,12 @@ struct SliceLifter<'a> {
     origin_mem_addrs: HashSet<u64>,
     /// 整个 Trace 中曾被写入过的内存字节集合（用于 `--fold-rodata` 区分只读 `.rodata`/字节码 与可写缓冲）
     ever_written_mem: HashSet<u64>,
+    /// 截至当前前向指令为止每个内存字节被覆写的版本号（0 表示尚未被写过；用于严格隔离写前/写后 `SymMemByte` 节点并保证回填时序正确）
+    mem_write_epoch: HashMap<u64, u32>,
+    /// 随前向仿真实时更新的字节级内存具体值镜像（融合 `MemRead` / `MemWrite` / HLE 合成写）
+    live_mem_bytes: HashMap<u64, u8>,
+    /// 可选 ELF 只读段镜像（用于 `--fold-rodata` / 自校验回填）
+    rodata_segments: Vec<RodataSegment>,
     /// 用户显式钉死为符号输入的内存区间（优先级高于 `fold_rodata`）
     stop_mem_ranges: Vec<(u64, usize)>,
     fold_rodata: bool,
@@ -2374,11 +2509,13 @@ struct SliceLifter<'a> {
 }
 
 impl<'a> SliceLifter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         reader: &'a TraceReader,
         origin_regs: HashSet<u8>,
         origin_mem_addrs: HashSet<u64>,
         stop_mem_ranges: Vec<(u64, usize)>,
+        rodata_segments: Vec<RodataSegment>,
         fold_rodata: bool,
         initial_regs: &HashMap<u8, u64>,
         track_sp: bool,
@@ -2399,11 +2536,43 @@ impl<'a> SliceLifter<'a> {
             origin_regs,
             origin_mem_addrs,
             ever_written_mem: HashSet::new(),
+            mem_write_epoch: HashMap::new(),
+            live_mem_bytes: HashMap::new(),
+            rodata_segments,
             stop_mem_ranges,
             fold_rodata,
             track_sp,
             entropy_counter: 0,
         }
+    }
+
+    #[inline]
+    fn is_written_so_far(&self, addr: u64) -> bool {
+        self.mem_write_epoch.get(&addr).copied().unwrap_or(0) > 0
+    }
+
+    #[inline]
+    fn bump_write_epoch(&mut self, addr: u64) {
+        let entry = self.mem_write_epoch.entry(addr).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn new_sym_mem_byte(&mut self, addr: u64, sample: Option<u8>) -> NodeId {
+        let epoch = self.mem_write_epoch.get(&addr).copied().unwrap_or(0);
+        self.arena.sym_mem_byte_epoch(addr, epoch, sample)
+    }
+
+    fn lookup_rodata_byte(&self, addr: u64) -> Option<u8> {
+        for seg in &self.rodata_segments {
+            if addr >= seg.start {
+                if let Ok(off) = usize::try_from(addr - seg.start) {
+                    if off < seg.data.len() {
+                        return Some(seg.data[off]);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn is_stop_mem(&self, addr: u64) -> bool {
@@ -2624,13 +2793,50 @@ impl<'a> SliceLifter<'a> {
         let mut bytes = Vec::with_capacity(byte_len);
         for i in 0..byte_len {
             let a = addr.wrapping_add(i as u64);
-            let sb = sample_val.map(|v| ((v >> (i * 8)) & 0xFF) as u8);
+            let sb = sample_val
+                .map(|v| ((v >> (i * 8)) & 0xFF) as u8)
+                .or_else(|| self.live_mem_bytes.get(&a).copied())
+                .or_else(|| {
+                    (!self.ever_written_mem.contains(&a))
+                        .then(|| self.lookup_rodata_byte(a))
+                        .flatten()
+                });
             if honor_stop_mem && self.is_stop_mem(a) {
                 // --stop-mem 钉死的内存边界优先于窗口内历史写入/HLE 填充，直接作为符号输入
-                let node = self.arena.sym_mem_byte(a, sb);
+                let node = self.new_sym_mem_byte(a, sb);
                 self.sym_mem.insert(a, node);
                 bytes.push(node);
             } else if let Some(&existing) = self.sym_mem.get(&a) {
+                // 若先前由 HLE memcpy 或缺失样本的加载遗留了 SymMemByte(sample=None)，立即按最新具体读值/rodata 回填或折叠
+                if let BvNode::SymMemByte {
+                    addr: orig_a,
+                    epoch: orig_epoch,
+                    sample: existing_s,
+                } = *self.arena.get(existing)
+                {
+                    let eff_b = existing_s.or(sb).or_else(|| {
+                        (orig_epoch == 0 && !self.ever_written_mem.contains(&orig_a))
+                            .then(|| self.lookup_rodata_byte(orig_a))
+                            .flatten()
+                    });
+                    if existing_s.is_none() {
+                        if let Some(bval) = eff_b {
+                            self.arena.backfill_sym_mem_sample(existing, bval);
+                        }
+                    }
+                    if self.fold_rodata
+                        && orig_epoch == 0
+                        && !self.ever_written_mem.contains(&orig_a)
+                        && !self.is_stop_mem(orig_a)
+                    {
+                        if let Some(bval) = eff_b {
+                            let cnode = self.arena.c(u64::from(bval), 8);
+                            self.sym_mem.insert(a, cnode);
+                            bytes.push(cnode);
+                            continue;
+                        }
+                    }
+                }
                 bytes.push(existing);
             } else if self.fold_rodata
                 && !self.ever_written_mem.contains(&a)
@@ -2640,18 +2846,18 @@ impl<'a> SliceLifter<'a> {
                     // --fold-rodata：Trace 中从未被写入过的只读内存（.rodata / VM 字节码）直接折叠为常量！
                     bytes.push(self.arena.c(u64::from(bval), 8));
                 } else {
-                    let node = self.arena.sym_mem_byte(a, None);
+                    let node = self.new_sym_mem_byte(a, None);
                     self.sym_mem.insert(a, node);
                     bytes.push(node);
                 }
             } else if self.origin_mem_addrs.contains(&a) {
-                let node = self.arena.sym_mem_byte(a, sb);
+                let node = self.new_sym_mem_byte(a, sb);
                 self.sym_mem.insert(a, node);
                 bytes.push(node);
             } else if let Some(bval) = sb {
                 bytes.push(self.arena.c(u64::from(bval), 8));
             } else {
-                let node = self.arena.sym_mem_byte(a, None);
+                let node = self.new_sym_mem_byte(a, None);
                 self.sym_mem.insert(a, node);
                 bytes.push(node);
             }
@@ -2659,51 +2865,102 @@ impl<'a> SliceLifter<'a> {
         self.arena.concat_le_bytes(&bytes)
     }
 
-    fn apply_hle_events(
-        &mut self,
-        events: &[HleTraceEvent],
-        last_mem_write_bytes: &HashMap<u64, u8>,
-    ) {
-        for ev in events {
-            match ev.op {
-                "memcpy" | "memmove" | "realloc_copy" => {
-                    let len = ev.len.min(64 * 1024);
-                    let snapshot: Vec<(u64, Option<NodeId>)> = (0..len)
-                        .map(|i| {
-                            let s = ev.src.wrapping_add(i);
-                            let sym = if self.is_stop_mem(s) {
-                                Some(
-                                    self.arena
-                                        .sym_mem_byte(s, last_mem_write_bytes.get(&s).copied()),
-                                )
+    fn apply_single_hle_event(&mut self, ev: &HleTraceEvent, synth_writes: &[ExtRecord]) {
+        match ev.op {
+            "memcpy" | "memmove" | "realloc_copy" => {
+                let len = ev.len.min(64 * 1024);
+                // HLE 合成写载荷直接携带了 memcpy 从 src（含 .rodata）拷入 dst 的精确具体字节
+                let mut synth_by_dst: HashMap<u64, u8> = HashMap::new();
+                for hw in synth_writes {
+                    let sz = (hw.size_or_reg as usize).clamp(1, 8);
+                    let bytes = hw.value.to_le_bytes();
+                    for (b, &byte) in bytes[..sz].iter().enumerate() {
+                        synth_by_dst.insert(hw.addr.wrapping_add(b as u64), byte);
+                    }
+                }
+                let snapshot: Vec<(u64, Option<NodeId>)> = (0..len)
+                    .map(|i| {
+                        let s = ev.src.wrapping_add(i);
+                        let d = ev.dst.wrapping_add(i);
+                        let concrete_b = synth_by_dst
+                            .get(&d)
+                            .copied()
+                            .or_else(|| self.live_mem_bytes.get(&s).copied())
+                            .or_else(|| {
+                                (!self.ever_written_mem.contains(&s))
+                                    .then(|| self.lookup_rodata_byte(s))
+                                    .flatten()
+                            });
+                        let sym = if self.is_stop_mem(s) {
+                            Some(self.new_sym_mem_byte(s, concrete_b))
+                        } else if let Some(&existing) = self.sym_mem.get(&s) {
+                            if let BvNode::SymMemByte {
+                                addr: orig_a,
+                                epoch: orig_epoch,
+                                sample: existing_s,
+                            } = *self.arena.get(existing)
+                            {
+                                let eff_b = existing_s.or(concrete_b).or_else(|| {
+                                    (orig_epoch == 0 && !self.ever_written_mem.contains(&orig_a))
+                                        .then(|| self.lookup_rodata_byte(orig_a))
+                                        .flatten()
+                                });
+                                if existing_s.is_none() {
+                                    if let Some(bval) = eff_b {
+                                        self.arena.backfill_sym_mem_sample(existing, bval);
+                                    }
+                                }
+                                if self.fold_rodata
+                                    && orig_epoch == 0
+                                    && !self.ever_written_mem.contains(&orig_a)
+                                    && !self.is_stop_mem(orig_a)
+                                {
+                                    if let Some(bval) = eff_b {
+                                        Some(self.arena.c(u64::from(bval), 8))
+                                    } else {
+                                        Some(existing)
+                                    }
+                                } else {
+                                    Some(existing)
+                                }
                             } else {
-                                self.sym_mem.get(&s).copied().or_else(|| {
-                                    self.origin_mem_addrs.contains(&s).then(|| {
-                                        self.arena
-                                            .sym_mem_byte(s, last_mem_write_bytes.get(&s).copied())
-                                    })
-                                })
-                            };
-                            (ev.dst.wrapping_add(i), sym)
-                        })
-                        .collect();
-                    for (d, sym) in snapshot {
-                        if let Some(n) = sym {
-                            self.sym_mem.insert(d, n);
+                                Some(existing)
+                            }
+                        } else if self.fold_rodata
+                            && !self.ever_written_mem.contains(&s)
+                            && !self.is_stop_mem(s)
+                        {
+                            if let Some(bval) = concrete_b {
+                                Some(self.arena.c(u64::from(bval), 8))
+                            } else {
+                                self.origin_mem_addrs
+                                    .contains(&s)
+                                    .then(|| self.new_sym_mem_byte(s, None))
+                            }
                         } else {
-                            self.sym_mem.remove(&d);
-                        }
+                            self.origin_mem_addrs
+                                .contains(&s)
+                                .then(|| self.new_sym_mem_byte(s, concrete_b))
+                        };
+                        (d, sym)
+                    })
+                    .collect();
+                for (d, sym) in snapshot {
+                    if let Some(n) = sym {
+                        self.sym_mem.insert(d, n);
+                    } else {
+                        self.sym_mem.remove(&d);
                     }
                 }
-                "memset" | "bzero" | "calloc_zero" => {
-                    let len = ev.len.min(64 * 1024);
-                    let fill = self.arena.c(ev.src & 0xFF, 8);
-                    for i in 0..len {
-                        self.sym_mem.insert(ev.dst.wrapping_add(i), fill);
-                    }
-                }
-                _ => {}
             }
+            "memset" | "bzero" | "calloc_zero" => {
+                let len = ev.len.min(64 * 1024);
+                let fill = self.arena.c(ev.src & 0xFF, 8);
+                for i in 0..len {
+                    self.sym_mem.insert(ev.dst.wrapping_add(i), fill);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3010,6 +3267,17 @@ impl<'a> SliceLifter<'a> {
         // 2.5 NEON / SIMD 向量与 ARMv8-CE AES 硬件指令（64-bit / 128-bit 通道精确提升）
         if self.try_lift_neon_insn(&mnem, ops) {
             return;
+        }
+
+        // 未建模但产生了内存写的指令（如原子指令 STXR/STLXR/CAS/SWP/LDADD 或 STTR）：
+        // 必须清除被写地址上的旧符号内存，防止后续读取沿用过期 SymMemByte 并通过 Priority 2 误回填出伪 verify=PASS
+        for ev in mem_events {
+            if ev.kind == ExtKind::MemWrite as u8 {
+                let sz = (ev.size_or_reg as usize).clamp(1, 16);
+                for b in 0..sz {
+                    self.sym_mem.remove(&ev.addr.wrapping_add(b as u64));
+                }
+            }
         }
 
         // 3. 通用数据处理指令（op[0] 为目的寄存器 Rd）
@@ -4280,6 +4548,7 @@ fn sample_16b_from_reads(reads: &[&ExtRecord], base_addr: u64) -> (Option<u64>, 
 
 struct MemBufGroup {
     name: String,
+    epoch: u32,
     base_addr: u64,
     len: usize,
     samples: Vec<Option<u8>>,
@@ -4307,8 +4576,8 @@ struct EmitMeta<'a> {
 
 struct CCodeEmitter<'a> {
     arena: &'a BvArena,
-    /// `addr -> (buf_idx, offset)`
-    mem_map: HashMap<u64, (usize, usize)>,
+    /// `(addr, epoch) -> (buf_idx, offset)`
+    mem_map: HashMap<(u64, u32), (usize, usize)>,
     mem_bufs: Vec<MemBufGroup>,
     sym_regs: Vec<(u8, String, u8, Option<u64>)>,
     used_tables: BTreeSet<usize>,
@@ -4370,14 +4639,18 @@ impl<'a> CCodeEmitter<'a> {
             arena.visit_reachable(r, &mut reachable);
         }
 
-        let mut raw_mem_addrs: BTreeMap<u64, Option<u8>> = BTreeMap::new();
+        let mut raw_mem_addrs: BTreeMap<(u32, u64), Option<u8>> = BTreeMap::new();
         let mut reg_map: BTreeMap<(u8, String), (String, u8, Option<u64>)> = BTreeMap::new();
         let mut used_tables = BTreeSet::new();
 
         for &id in &reachable {
             match arena.get(id) {
-                BvNode::SymMemByte { addr, sample } => {
-                    raw_mem_addrs.insert(*addr, *sample);
+                BvNode::SymMemByte {
+                    addr,
+                    epoch,
+                    sample,
+                } => {
+                    raw_mem_addrs.insert((*epoch, *addr), *sample);
                 }
                 BvNode::SymReg {
                     reg_slot,
@@ -4403,13 +4676,13 @@ impl<'a> CCodeEmitter<'a> {
             }
         }
 
-        // 将相邻（间隔 <= 16 字节）的符号输入内存归并成连续输入缓冲区 `in_0`, `in_1`
+        // 将同版本（同 epoch）且相邻（间隔 <= 16 字节）的符号输入内存归并成连续输入缓冲区 `in_0`, `in_1`
         let mut mem_bufs: Vec<MemBufGroup> = Vec::new();
-        let mut mem_map: HashMap<u64, (usize, usize)> = HashMap::new();
-        for (addr, sample) in raw_mem_addrs {
+        let mut mem_map: HashMap<(u64, u32), (usize, usize)> = HashMap::new();
+        for ((epoch, addr), sample) in raw_mem_addrs {
             let attach_prev = mem_bufs.last().and_then(|b| {
                 let end = b.base_addr.wrapping_add(b.len as u64);
-                if addr >= b.base_addr && addr <= end.wrapping_add(16) {
+                if b.epoch == epoch && addr >= b.base_addr && addr <= end.wrapping_add(16) {
                     Some(addr - b.base_addr)
                 } else {
                     None
@@ -4424,16 +4697,17 @@ impl<'a> CCodeEmitter<'a> {
                     buf.len = off_usize + 1;
                 }
                 buf.samples[off_usize] = sample;
-                mem_map.insert(addr, (bidx, off_usize));
+                mem_map.insert((addr, epoch), (bidx, off_usize));
             } else {
                 let bidx = mem_bufs.len();
                 mem_bufs.push(MemBufGroup {
                     name: format!("in_{bidx}"),
+                    epoch,
                     base_addr: addr,
                     len: 1,
                     samples: vec![sample],
                 });
-                mem_map.insert(addr, (bidx, 0));
+                mem_map.insert((addr, epoch), (bidx, 0));
             }
         }
 
@@ -4843,8 +5117,8 @@ impl<'a> CCodeEmitter<'a> {
                 }
                 _ => (term, 0usize),
             };
-            let addr = self.extract_sym_mem_addr(inner)?;
-            let &(bidx, off) = self.mem_map.get(&addr)?;
+            let (addr, epoch) = self.extract_sym_mem_key(inner)?;
+            let &(bidx, off) = self.mem_map.get(&(addr, epoch))?;
             if lane >= num_bytes || lanes[lane].is_some() {
                 return None;
             }
@@ -4860,13 +5134,13 @@ impl<'a> CCodeEmitter<'a> {
         Some((bidx0, off0))
     }
 
-    fn extract_sym_mem_addr(&self, mut id: NodeId) -> Option<u64> {
+    fn extract_sym_mem_key(&self, mut id: NodeId) -> Option<(u64, u32)> {
         loop {
             if self.cse_names.contains_key(&id) {
                 return None;
             }
             match self.arena.get(id) {
-                BvNode::SymMemByte { addr, .. } => return Some(*addr),
+                BvNode::SymMemByte { addr, epoch, .. } => return Some((*addr, *epoch)),
                 BvNode::UnOp {
                     op: BvUnOp::ZExt,
                     x,
@@ -4902,8 +5176,8 @@ impl<'a> CCodeEmitter<'a> {
                 }
             }
             BvNode::SymReg { name, .. } => name,
-            BvNode::SymMemByte { addr, .. } => {
-                if let Some(&(bidx, off)) = self.mem_map.get(&addr) {
+            BvNode::SymMemByte { addr, epoch, .. } => {
+                if let Some(&(bidx, off)) = self.mem_map.get(&(addr, epoch)) {
                     format!("{}[{off}]", self.mem_bufs[bidx].name)
                 } else {
                     format!("MEM_U8(0x{addr:x}ULL)")
@@ -5513,8 +5787,12 @@ fn emit_smt2_multi(arena: &BvArena, chunks: &[OutputChunkSpec]) -> String {
                 }
                 names.insert(id, name.clone());
             }
-            BvNode::SymMemByte { addr, .. } => {
-                let name = format!("mem_{addr:x}");
+            BvNode::SymMemByte { addr, epoch, .. } => {
+                let name = if *epoch == 0 {
+                    format!("mem_{addr:x}")
+                } else {
+                    format!("mem_{addr:x}_v{epoch}")
+                };
                 if declared_syms.insert(name.clone()) {
                     out.push_str(&format!("(declare-const {name} (_ BitVec 8))\n"));
                 }
@@ -5799,12 +6077,13 @@ impl TraceReader {
             origin_regs,
             origin_mem_addrs,
             opts.stop_mem_ranges.clone(),
+            opts.rodata_segments.clone(),
             opts.fold_rodata,
             &opts.initial_regs,
             opts.track_sp,
         );
 
-        let mut last_mem_write_bytes: HashMap<u64, u8> = HashMap::new();
+        let mut first_unread_init_bytes: HashMap<u64, u8> = HashMap::new();
 
         // P1-3: 当开启 --fold-rodata 时，单遍线性 O(E) 预扫描整个 Trace 的 .ext 写事件（含全部 HLE），
         // 避免逐条指令二分/分配开销，并防止「先读后写」（含 --at 之后才写入）的可变内存被误折成常量。
@@ -5946,8 +6225,24 @@ impl TraceReader {
                 let mem_evs = self.mem_events_for(idx);
                 let post_deltas = self.reg_deltas_for(idx);
 
+                // 先记录本条指令的 MemRead 具体值到 live_mem_bytes（及首次未写前的初始镜像 first_unread_init_bytes），
+                // 使 lift_insn / load_sym_bytes_ex 即使遇到跨页/局部读也能逐字节拿到观测到的真实值。
+                for ev in &mem_evs {
+                    if ev.kind == ExtKind::MemRead as u8 {
+                        let sz = (ev.size_or_reg as usize).clamp(1, 8);
+                        let bytes = ev.value.to_le_bytes();
+                        for (b, &byte) in bytes[..sz].iter().enumerate() {
+                            let a = ev.addr.wrapping_add(b as u64);
+                            lifter.live_mem_bytes.insert(a, byte);
+                            if !lifter.is_written_so_far(a) {
+                                first_unread_init_bytes.entry(a).or_insert(byte);
+                            }
+                        }
+                    }
+                }
+
                 // 记录指令自身内存写具体值与曾被写入的地址集合（mem_events_for 已排除 HLE 合成写，
-                // 避免在 hle_by_seq 之前提前改写 last_mem_write_bytes 导致重叠 memmove 双重移位！）
+                // 避免在 hle_by_seq 之前提前改写 live_mem_bytes 导致重叠 memmove 双重移位！）
                 for ev in &mem_evs {
                     if ev.kind == ExtKind::MemWrite as u8 {
                         let sz = (ev.size_or_reg as usize).clamp(1, 16);
@@ -5955,10 +6250,10 @@ impl TraceReader {
                             let a = ev.addr.wrapping_add(b as u64);
                             lifter.ever_written_mem.insert(a);
                             if b < 8 {
-                                last_mem_write_bytes
-                                    .insert(a, ((ev.value >> (b * 8)) & 0xFF) as u8);
+                                let byte = ((ev.value >> (b * 8)) & 0xFF) as u8;
+                                lifter.live_mem_bytes.insert(a, byte);
                             } else {
-                                last_mem_write_bytes.remove(&a);
+                                lifter.live_mem_bytes.remove(&a);
                             }
                         }
                     }
@@ -6042,11 +6337,21 @@ impl TraceReader {
                         }
                     }
                 }
-                if let Some(evs) = hle_by_seq.get(&seq) {
-                    if idx >= stop_idx {
-                        lifter.apply_hle_events(evs, &last_mem_write_bytes);
-                        // 外部熵源/时钟源 HLE：直接将 X0 或写入缓冲提升为具名符号（如 rand_0 / time_0），并保留真实样本值！
-                        for ev in evs {
+                // 本条指令执行完毕后递增被写字节的版本号（使后续写后读与写前符号严格隔离）
+                for ev in &mem_evs {
+                    if ev.kind == ExtKind::MemWrite as u8 {
+                        let sz = (ev.size_or_reg as usize).clamp(1, 16);
+                        for b in 0..sz {
+                            lifter.bump_write_epoch(ev.addr.wrapping_add(b as u64));
+                        }
+                    }
+                }
+                if hle_by_seq.contains_key(&seq) {
+                    // 按同 seq 内精确流顺序逐条同步符号态与具体内存镜像（确保链式 HLE 与重叠 memmove 严格顺序一致）
+                    for (ev, synth_writes) in self.hle_events_with_writes_for(idx) {
+                        if idx >= stop_idx {
+                            lifter.apply_single_hle_event(&ev, &synth_writes);
+                            // 外部熵源/时钟源 HLE：直接将 X0 提升为具名符号（如 rand_0 / time_0），并保留真实样本值！
                             if is_hle_entropy_or_time_reg(ev.op) && slice_idxs.contains(&idx) {
                                 let sample = post_deltas
                                     .iter()
@@ -6056,52 +6361,51 @@ impl TraceReader {
                                 let sym = lifter.alloc_entropy_sym(ev.op, 64, sample);
                                 lifter.sym_regs[0] = Some(sym);
                             }
-                            let is_hle_mem_source = (is_hle_entropy_or_time_mem(ev.op)
-                                || ev.op == "time")
-                                && ev.dst != 0
-                                && ev.len > 0;
-                            if is_hle_mem_source {
-                                let len = ev.len.min(64 * 1024);
-                                let first8 = ev.src.to_le_bytes();
-                                for b in 0..len {
-                                    let a = ev.dst.wrapping_add(b);
-                                    if b < 8 && slice_idxs.contains(&idx) {
-                                        let node = lifter
-                                            .arena
-                                            .sym_mem_byte(a, Some(first8[b as usize]));
-                                        lifter.sym_mem.insert(a, node);
-                                    } else {
-                                        // bytes >= 8（如 tv_usec/tv_nsec/getrandom[8..]）：清除旧 sym_mem 并标记为起源地址，
-                                        // 令后续 LDR 从真实 MemRead 样本中延迟构造精确 SymMemByte！
-                                        lifter.sym_mem.remove(&a);
-                                        if slice_idxs.contains(&idx) {
-                                            lifter.origin_mem_addrs.insert(a);
+                        }
+                        // 在推进 dst 写版本之前，先从 synth_writes 记录重叠 memmove/memcpy 的未写源初始字节
+                        if matches!(ev.op, "memcpy" | "memmove" | "realloc_copy") {
+                            for hw in &synth_writes {
+                                let sz = (hw.size_or_reg as usize).clamp(1, 8);
+                                let bytes = hw.value.to_le_bytes();
+                                for (b, &byte) in bytes[..sz].iter().enumerate() {
+                                    let a = hw.addr.wrapping_add(b as u64);
+                                    if a >= ev.dst && a < ev.dst.saturating_add(ev.len) {
+                                        let src_a = ev.src.wrapping_add(a - ev.dst);
+                                        if !lifter.is_written_so_far(src_a) {
+                                            first_unread_init_bytes.entry(src_a).or_insert(byte);
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    // 按同 seq 内精确流顺序同步具体内存镜像（每条 HLE 事件紧接叠加其专属合成 MemWrite 字节，避免跨事件覆写）
-                    for (ev, synth_writes) in self.hle_events_with_writes_for(idx) {
+                        let mut hle_bumped_range: Option<(u64, u64)> = None;
                         match ev.op {
                             "memcpy" | "memmove" | "realloc_copy" => {
                                 let len = ev.len.min(64 * 1024);
                                 let snap: Vec<(u64, Option<u8>)> = (0..len)
                                     .map(|i| {
-                                        (
-                                            ev.dst.wrapping_add(i),
-                                            last_mem_write_bytes.get(&ev.src.wrapping_add(i)).copied(),
-                                        )
+                                        let s = ev.src.wrapping_add(i);
+                                        let val = lifter.live_mem_bytes.get(&s).copied().or_else(
+                                            || {
+                                                (!lifter.ever_written_mem.contains(&s))
+                                                    .then(|| lifter.lookup_rodata_byte(s))
+                                                    .flatten()
+                                            },
+                                        );
+                                        (ev.dst.wrapping_add(i), val)
                                     })
                                     .collect();
                                 for (d, v) in snap {
+                                    lifter.bump_write_epoch(d);
                                     lifter.ever_written_mem.insert(d);
                                     if let Some(b) = v {
-                                        last_mem_write_bytes.insert(d, b);
+                                        lifter.live_mem_bytes.insert(d, b);
                                     } else {
-                                        last_mem_write_bytes.remove(&d);
+                                        lifter.live_mem_bytes.remove(&d);
                                     }
+                                }
+                                if len > 0 {
+                                    hle_bumped_range = Some((ev.dst, ev.dst.saturating_add(len)));
                                 }
                             }
                             "memset" | "bzero" | "calloc_zero" => {
@@ -6109,24 +6413,46 @@ impl TraceReader {
                                 let fill = (ev.src & 0xFF) as u8;
                                 for i in 0..len {
                                     let d = ev.dst.wrapping_add(i);
+                                    lifter.bump_write_epoch(d);
                                     lifter.ever_written_mem.insert(d);
-                                    last_mem_write_bytes.insert(d, fill);
+                                    lifter.live_mem_bytes.insert(d, fill);
+                                }
+                                if len > 0 {
+                                    hle_bumped_range = Some((ev.dst, ev.dst.saturating_add(len)));
                                 }
                             }
                             op if (is_hle_entropy_or_time_mem(op) || op == "time")
-                                && ev.dst != 0 =>
+                                && ev.dst != 0
+                                && ev.len > 0 =>
                             {
                                 let len = ev.len.min(64 * 1024);
                                 let first8 = ev.src.to_le_bytes();
                                 for i in 0..len {
                                     let d = ev.dst.wrapping_add(i);
+                                    // 先推进写版本再创建新 SymMemByte，确保同地址二次 gettimeofday/getrandom 绝不别名化
+                                    lifter.bump_write_epoch(d);
                                     lifter.ever_written_mem.insert(d);
                                     if i < 8 {
-                                        last_mem_write_bytes.insert(d, first8[i as usize]);
+                                        lifter.live_mem_bytes.insert(d, first8[i as usize]);
                                     } else {
-                                        last_mem_write_bytes.remove(&d);
+                                        lifter.live_mem_bytes.remove(&d);
+                                    }
+                                    if idx >= stop_idx {
+                                        if i < 8 && slice_idxs.contains(&idx) {
+                                            let node = lifter
+                                                .new_sym_mem_byte(d, Some(first8[i as usize]));
+                                            lifter.sym_mem.insert(d, node);
+                                        } else {
+                                            // bytes >= 8（如 tv_usec/tv_nsec/getrandom[8..]）：清除旧 sym_mem 并标记为起源地址，
+                                            // 令后续 LDR 从真实 MemRead 样本中以当前写版本延迟构造精确 SymMemByte！
+                                            lifter.sym_mem.remove(&d);
+                                            if slice_idxs.contains(&idx) {
+                                                lifter.origin_mem_addrs.insert(d);
+                                            }
+                                        }
                                     }
                                 }
+                                hle_bumped_range = Some((ev.dst, ev.dst.saturating_add(len)));
                             }
                             _ => {}
                         }
@@ -6135,8 +6461,11 @@ impl TraceReader {
                             let bytes = hw.value.to_le_bytes();
                             for (b, &byte) in bytes[..sz].iter().enumerate() {
                                 let a = hw.addr.wrapping_add(b as u64);
+                                if hle_bumped_range.is_none_or(|(s, e)| a < s || a >= e) {
+                                    lifter.bump_write_epoch(a);
+                                }
                                 lifter.ever_written_mem.insert(a);
-                                last_mem_write_bytes.insert(a, byte);
+                                lifter.live_mem_bytes.insert(a, byte);
                             }
                         }
                     }
@@ -6182,18 +6511,15 @@ impl TraceReader {
             }
             TaintSeed::Mem { addr, len } => {
                 let len = len.max(1);
-                if len <= 8 {
-                    let eff_len = match len {
-                        1 => 1,
-                        2 => 2,
-                        3..=4 => 4,
-                        _ => 8,
-                    };
+                // 仅 1/2/4/8 字节走标量返回；3/5/6/7 及 >8 字节均走精确长度缓冲模式，避免向上取整多读未写尾字节产生伪 `in_k=[??]`
+                if matches!(len, 1 | 2 | 4 | 8) {
+                    let eff_len = len;
                     output_len = eff_len;
                     let mut exp_acc = 0u64;
                     let mut all_known = true;
                     for i in 0..eff_len {
-                        if let Some(&b) = last_mem_write_bytes.get(&addr.wrapping_add(i as u64)) {
+                        let a = addr.wrapping_add(i as u64);
+                        if let Some(b) = lifter.live_mem_bytes.get(&a).copied() {
                             exp_acc |= u64::from(b) << (i * 8);
                         } else {
                             all_known = false;
@@ -6214,11 +6540,8 @@ impl TraceReader {
                     output_len = eff_len;
                     let mut raw_exp_bytes = Vec::with_capacity(eff_len);
                     for i in 0..eff_len {
-                        raw_exp_bytes.push(
-                            last_mem_write_bytes
-                                .get(&addr.wrapping_add(i as u64))
-                                .copied(),
-                        );
+                        let a = addr.wrapping_add(i as u64);
+                        raw_exp_bytes.push(lifter.live_mem_bytes.get(&a).copied());
                     }
                     expected_bytes_opt = Some(raw_exp_bytes);
 
@@ -6237,9 +6560,8 @@ impl TraceReader {
                         let mut exp_acc = 0u64;
                         let mut all_known = true;
                         for b in 0..clen {
-                            if let Some(&val_b) =
-                                last_mem_write_bytes.get(&addr.wrapping_add((off + b) as u64))
-                            {
+                            let a = addr.wrapping_add((off + b) as u64);
+                            if let Some(val_b) = lifter.live_mem_bytes.get(&a).copied() {
                                 exp_acc |= u64::from(val_b) << (b * 8);
                             } else {
                                 all_known = false;
@@ -6260,6 +6582,44 @@ impl TraceReader {
                             evaluated: None,
                         });
                         off += clen;
+                    }
+                }
+            }
+        }
+
+        // 提升结束后兜底回填仍为 `sample=None` 的符号内存字节：
+        // 严格仅对「首次写入前创建（epoch == 0）」的节点回填 `first_unread_init_bytes`，防止写前旧值污染写后新建符号；
+        // 对全 Trace 未曾写过的只读地址则回退只读 ELF `.rodata` 段。
+        let rodata_segs = &lifter.rodata_segments;
+        let ever_written = &lifter.ever_written_mem;
+        let lookup_ro = |addr: u64| -> Option<u8> {
+            for seg in rodata_segs {
+                if addr >= seg.start {
+                    if let Ok(off) = usize::try_from(addr - seg.start) {
+                        if off < seg.data.len() {
+                            return Some(seg.data[off]);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        for node in &mut lifter.arena.nodes {
+            if let BvNode::SymMemByte {
+                addr,
+                epoch,
+                sample,
+            } = node
+            {
+                if sample.is_none() && *epoch == 0 {
+                    if let Some(&b) = first_unread_init_bytes.get(addr) {
+                        *sample = Some(b);
+                        continue;
+                    }
+                    if !ever_written.contains(addr) {
+                        if let Some(b) = lookup_ro(*addr) {
+                            *sample = Some(b);
+                        }
                     }
                 }
             }

@@ -187,7 +187,7 @@ fn print_usage() {
            runidbg-cli search|find <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--val <hex>] [--addr <hex> [--len N]] [--pc <hex>]\n\
                      [--ascii <text>] [--bytes <hex>] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--limit N]\n\
            runidbg-cli strings <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--min-len N] [--max-len N]\n\
-                     [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--utf16] [--filter <text>] [--sort seq|hits|len] [--limit N]\n\
+                     [--seq-range <start>..<end>] [--only-writes|--only-reads] [--final-only] [--dedup-addr] [--no-hle] [--utf16] [--filter <text>] [--sort seq|hits|len] [--limit N] [--json]\n\
            runidbg-cli funcs <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--seq-range <start>..<end>]\n\
                      [--min-calls N] [--min-insns N] [--sort insns|calls|seq|addr] [--limit|--top N]\n\
            runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
@@ -199,7 +199,7 @@ fn print_usage() {
            runidbg-cli taint <trace.idx> [--ext <trace.ext>] [--mode <forward|backward>] (--addr <hex> [--len N] | --reg <x0>)\n\
                      [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--max-insns N] [--limit N] [--base <hex>] [--no-mem-index] [--track-sp] [--json]\n\
            runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>)\n\
-                     [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--verify-trace <ref.rtrace>] [--fn <name>] [--no-simplify] [--smt2] [--out <slice.c>]\n\
+                     [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--elf <so>[@base]] [--base <hex>] [--verify-trace <ref.rtrace>] [--fn <name>] [--no-simplify] [--smt2] [--out <slice.c>]\n\
            runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref]\n\
                      [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8]\n\
                      [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--elf <lib.so[@base]>] [--limit N] [--max-insns N] [--json]\n\
@@ -1294,7 +1294,7 @@ fn format_taint_json(
 }
 
 fn decompile_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--verify-trace <ref.rtrace>] [--max-insns N] [--max-steps N] [--fn <name>] [--no-simplify] [--smt2] [--no-mem-index] [--track-sp] [--out <slice.c>]";
+    let usage = "用法: runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--elf <so>[@base]] [--base <hex>] [--verify-trace <ref.rtrace>] [--max-insns N] [--max-steps N] [--fn <name>] [--no-simplify] [--smt2] [--no-mem-index] [--track-sp] [--out <slice.c>]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1310,6 +1310,8 @@ fn decompile_command(args: &[String]) -> Result<()> {
     let mut opts = runidbg_arm64_emu_tracer::tracer::DecompileOptions::default();
     let mut stop_at_pc_specs: Vec<String> = Vec::new();
     let mut ref_trace_paths: Vec<PathBuf> = Vec::new();
+    let mut elf_sources = Vec::new();
+    let mut explicit_base: Option<u64> = None;
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 1;
@@ -1356,6 +1358,14 @@ fn decompile_command(args: &[String]) -> Result<()> {
             "--fold-rodata" => {
                 opts.fold_rodata = true;
                 i += 1;
+            }
+            "--base" => {
+                let v = take_flag_value(args, &mut i, "decompile", "--base")?;
+                explicit_base = Some(parse_u64_hex_or_dec(v)?);
+            }
+            "--elf" => {
+                let v = take_flag_value(args, &mut i, "decompile", "--elf")?;
+                elf_sources.push(parse_elf_source_spec(v).map_err(anyhow::Error::msg)?);
             }
             "--verify-trace" | "--ref-trace" => {
                 let flag = args[i].as_str();
@@ -1425,7 +1435,25 @@ fn decompile_command(args: &[String]) -> Result<()> {
     let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
     warn_if_missing_ext(&reader, &idx_path);
     for spec in &stop_at_pc_specs {
-        opts.stop_at_pcs.push(resolve_pc_spec(spec, &reader, None)?);
+        opts.stop_at_pcs
+            .push(resolve_pc_spec(spec, &reader, explicit_base)?);
+    }
+    // 加载显式 --elf 只读段镜像，供 --fold-rodata 常量折叠与 verify 具体值回填使用
+    for src in &elf_sources {
+        let Some(base) = runidbg_arm64_emu_tracer::tracer::resolve_elf_rodata_base(
+            &src.path,
+            src.base_override,
+            explicit_base,
+            &reader,
+        ) else {
+            bail!(
+                "无法确定 --elf {} 的运行时基址，请附加 @0x<base> 或传入 --base 0x<base>",
+                src.path.display()
+            );
+        };
+        let segs = runidbg_arm64_emu_tracer::tracer::load_elf_rodata_segments(&src.path, base)
+            .with_context(|| format!("读取 ELF 只读段失败: {}", src.path.display()))?;
+        opts.rodata_segments.extend(segs);
     }
     let mut opened_refs: Vec<(String, TraceReader)> = Vec::with_capacity(ref_trace_paths.len());
     for rp in &ref_trace_paths {
@@ -1694,14 +1722,21 @@ fn format_vm_json(
                     } else {
                         None
                     };
+                    let nested_ds: Vec<String> = ex
+                        .nested_vmp_dispatchers
+                        .iter()
+                        .map(|d| format!("\"0x{d:x}\""))
+                        .collect();
                     format!(
-                        "{{\"idx\":{},\"kind\":{},\"target_pc\":\"0x{:x}\",\"symbol\":{},\"detail\":{},\"ret_x0\":{}}}",
+                        "{{\"idx\":{},\"kind\":{},\"target_pc\":\"0x{:x}\",\"symbol\":{},\"detail\":{},\"ret_x0\":{},\"nested_vmp_reentrant\":{},\"nested_vmp_dispatchers\":[{}]}}",
                         ex.trace_idx,
                         json_str(ex.kind),
                         ex.target_pc,
                         json_opt_str(sym.as_deref()),
                         json_opt_str(ex.detail.as_deref()),
                         json_opt_u64_hex(ex.ret_x0),
+                        ex.nested_vmp_reentrant,
+                        nested_ds.join(","),
                     )
                 })
                 .collect();
@@ -1737,8 +1772,36 @@ fn format_vm_json(
             )
         })
         .collect();
+    let vm_exit_totals: Vec<String> = report
+        .vm_exit_totals
+        .iter()
+        .map(|(ex, cnt)| {
+            let sym = if ex.target_pc != 0 {
+                let s = resolver.format_rel_and_sym(ex.target_pc);
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            } else {
+                None
+            };
+            let nested_ds: Vec<String> = ex
+                .nested_vmp_dispatchers
+                .iter()
+                .map(|d| format!("\"0x{d:x}\""))
+                .collect();
+            format!(
+                "{{\"kind\":{},\"target_pc\":\"0x{:x}\",\"symbol\":{},\"detail\":{},\"count\":{},\"nested_vmp_reentrant\":{},\"nested_vmp_dispatchers\":[{}]}}",
+                json_str(ex.kind),
+                ex.target_pc,
+                json_opt_str(sym.as_deref()),
+                json_opt_str(ex.detail.as_deref()),
+                cnt,
+                ex.nested_vmp_reentrant,
+                nested_ds.join(","),
+            )
+        })
+        .collect();
     format!(
-        "{{\"scanned_insns\":{},\"selected_dispatcher\":{},\"merged_dispatchers\":[{}],\"detected_bc_reg\":{},\"detected_bc_mem_addr\":{},\"recommended_base_reg\":{rec_base},\"recommended_layout\":{},\"total_vm_steps\":{},\"dispatchers\":[{}],\"handlers\":[{}],\"steps\":[{}]}}",
+        "{{\"scanned_insns\":{},\"selected_dispatcher\":{},\"merged_dispatchers\":[{}],\"detected_bc_reg\":{},\"detected_bc_mem_addr\":{},\"recommended_base_reg\":{rec_base},\"recommended_layout\":{},\"total_vm_steps\":{},\"dispatchers\":[{}],\"handlers\":[{}],\"steps\":[{}],\"vm_exit_totals\":[{}]}}",
         report.scanned_insns,
         json_opt_u64_hex(report.selected_dispatcher),
         merged.join(","),
@@ -1749,7 +1812,44 @@ fn format_vm_json(
         disps.join(","),
         handlers.join(","),
         steps.join(","),
+        vm_exit_totals.join(","),
     )
+}
+
+/// 扫描目录下的轨迹主文件（支持 `.rtrace` / `.trace` / `.idx`，忽略伴生 `.ext` / `.modules` / `.rtape` 等文件；
+/// 若同目录同时存在 `<stem>.idx` 或 `<stem>.trace` 与打包后的 RTRC `<stem>.rtrace`，自动去重并优先保留 `.rtrace` 归档）
+fn collect_trace_files_in_dir(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let mut dir_files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|x| {
+            x.is_file()
+                && x.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("rtrace")
+                        || e.eq_ignore_ascii_case("trace")
+                        || e.eq_ignore_ascii_case("idx")
+                })
+        })
+        .collect();
+    dir_files.sort();
+    let packed_stems: std::collections::HashSet<std::ffi::OsString> = dir_files
+        .iter()
+        .filter(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rtrace"))
+                && runidbg_arm64_emu_tracer::tracer::TraceArchive::is_rtrace_file(p)
+        })
+        .filter_map(|p| p.file_stem().map(|s| s.to_os_string()))
+        .collect();
+    if !packed_stems.is_empty() {
+        dir_files.retain(|p| {
+            let is_raw = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("idx") || e.eq_ignore_ascii_case("trace")
+            });
+            !(is_raw && p.file_stem().is_some_and(|s| packed_stems.contains(s)))
+        });
+    }
+    Ok(dir_files)
 }
 
 fn batch_diff_command(args: &[String]) -> Result<()> {
@@ -1829,16 +1929,7 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
             path_arg => {
                 let p = PathBuf::from(path_arg);
                 if p.is_dir() {
-                    let mut dir_files: Vec<PathBuf> = fs::read_dir(&p)?
-                        .filter_map(|e| e.ok().map(|x| x.path()))
-                        .filter(|x| {
-                            x.extension()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|e| matches!(e, "rtrace" | "idx"))
-                        })
-                        .collect();
-                    dir_files.sort();
-                    trace_paths.extend(dir_files);
+                    trace_paths.extend(collect_trace_files_in_dir(&p)?);
                 } else {
                     trace_paths.push(p);
                 }
@@ -1957,16 +2048,7 @@ fn triage_command(args: &[String]) -> Result<()> {
             path_arg => {
                 let p = PathBuf::from(path_arg);
                 if p.is_dir() {
-                    let mut dir_files: Vec<PathBuf> = fs::read_dir(&p)?
-                        .filter_map(|e| e.ok().map(|x| x.path()))
-                        .filter(|x| {
-                            x.extension()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|e| matches!(e, "rtrace" | "idx"))
-                        })
-                        .collect();
-                    dir_files.sort();
-                    trace_paths.extend(dir_files);
+                    trace_paths.extend(collect_trace_files_in_dir(&p)?);
                 } else {
                     trace_paths.push(p);
                 }
@@ -1975,7 +2057,7 @@ fn triage_command(args: &[String]) -> Result<()> {
         }
     }
     if trace_paths.is_empty() {
-        bail!("未找到任何 .rtrace / .idx 轨迹文件");
+        bail!("未找到任何 .rtrace / .trace / .idx 轨迹文件");
     }
 
     struct TriageRow {
@@ -2237,8 +2319,8 @@ fn mem_command(args: &[String]) -> Result<()> {
 
 fn strings_command(args: &[String]) -> Result<()> {
     let usage = "用法: runidbg-cli strings <trace.idx|.rtrace> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
-                   [--min-len N] [--max-len N] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--utf16]\n\
-                   [--filter <substr>] [--sort seq|hits|len] [--limit N]";
+                   [--min-len N] [--max-len N] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--final-only] [--dedup-addr]\n\
+                   [--no-hle] [--utf16] [--filter <substr>] [--sort seq|hits|len] [--limit N] [--json]";
     if args.is_empty() {
         bail!("{usage}");
     }
@@ -2291,6 +2373,14 @@ fn strings_command(args: &[String]) -> Result<()> {
             }
             "--only-reads" => {
                 only_reads = true;
+                i += 1;
+            }
+            "--final-only" => {
+                opts.final_only = true;
+                i += 1;
+            }
+            "--dedup-addr" => {
+                opts.dedup_addr = true;
                 i += 1;
             }
             "--no-hle" => {

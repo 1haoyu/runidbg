@@ -1444,6 +1444,25 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     //     持久化独立 libc `rand()`/`srand()` PRNG 状态，与 OS 熵源 `rng_state` 严格分离
     w.u32(0x524E_4732);
     w.u64(c.vfs.libc_rand_state);
+    // 11. 可选尾部扩展块（魔数 "HLED" = 0x484C_4544，完全向后兼容旧版 .rtape）：
+    //     持久化 HLE 数据符号区元数据（`data_symbols`、`next_data_addr`、`data_mapped_end`），防止倒带/恢复后地址重叠或未映射崩溃
+    if let Some(ref hd) = c.trampolines.hle_data {
+        w.u32(0x484C_4544);
+        w.u64(hd.next_data_addr);
+        w.u64(hd.data_mapped_end);
+        w.len_u32(hd.data_symbols.len())?;
+        for (name, addr, sz) in &hd.data_symbols {
+            w.str(name)?;
+            w.u64(*addr);
+            w.u64(*sz);
+        }
+    }
+    // 12. 可选尾部扩展块（魔数 "BCLK" = 0x4243_4C4B，完全向后兼容旧版 .rtape）：
+    //     持久化虚拟开机时间戳 `boot_clock_ns`，确保 TT 关键帧/微快照跨 `sleep` 恢复后 `sysinfo().uptime` 严格一致
+    if let Some(boot_ns) = c.vfs.boot_clock_ns {
+        w.u32(0x4243_4C4B);
+        w.u64(boot_ns);
+    }
     Ok(())
 }
 
@@ -1835,7 +1854,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     }
     let lcg48_state = r.u64()?;
     let errno_addr = r.u64()?;
-    let trampolines = TrampolineTapeState {
+    let mut trampolines = TrampolineTapeState {
         slot_names,
         pthread_keys,
         next_pthread_key,
@@ -1854,6 +1873,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         loaded_modules,
         lcg48_state,
         errno_addr,
+        hle_data: None,
     };
 
     // 7. JNI
@@ -2002,6 +2022,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         rng_state,
         libc_rand_state: 1,
         mono_clock_ns,
+        boot_clock_ns: None,
         use_real_clock,
         net,
         popen_outputs,
@@ -2012,6 +2033,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     let mut freeze_layout = None;
     let mut seen_scrt = false;
     let mut seen_rng2 = false;
+    let mut seen_hled = false;
+    let mut seen_bclk = false;
     while r.remaining() > 0 {
         let tag = r.u32()?;
         match tag {
@@ -2058,6 +2081,47 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
                 seen_rng2 = true;
                 let lr = r.u64()?;
                 vfs.libc_rand_state = if lr == 0 { 1 } else { lr };
+            }
+            0x484C_4544 if !seen_hled => {
+                seen_hled = true;
+                let next_data_addr = r.u64()?;
+                let data_mapped_end = r.u64()?;
+                let hle_base = crate::loader::trampoline::HLE_DATA_BASE;
+                let hle_limit = hle_base + crate::loader::trampoline::HLE_DATA_SIZE;
+                if next_data_addr < hle_base
+                    || next_data_addr > data_mapped_end
+                    || data_mapped_end > hle_limit
+                    || (data_mapped_end & (PAGE_SIZE - 1)) != 0
+                {
+                    return Err(EmuError::Backend(format!(
+                        "HLED 尾部块 HLE 数据区元数据越界或未对齐: next=0x{next_data_addr:x}, mapped_end=0x{data_mapped_end:x}"
+                    )));
+                }
+                let (ds_len, ds_cap) = r.read_count(20)?;
+                let mut data_symbols = Vec::with_capacity(ds_cap);
+                for _ in 0..ds_len {
+                    let name = r.str()?;
+                    let addr = r.u64()?;
+                    let sz = r.u64()?;
+                    if sz == 0
+                        || addr < hle_base
+                        || addr.checked_add(sz).is_none_or(|end| end > next_data_addr)
+                    {
+                        return Err(EmuError::Backend(format!(
+                            "HLED 尾部块数据符号地址或尺寸越界: {name} @ 0x{addr:x} (sz={sz}, next=0x{next_data_addr:x})"
+                        )));
+                    }
+                    data_symbols.push((name, addr, sz));
+                }
+                trampolines.hle_data = Some(crate::loader::trampoline::HleDataTapeState {
+                    data_symbols,
+                    next_data_addr,
+                    data_mapped_end,
+                });
+            }
+            0x4243_4C4B if !seen_bclk => {
+                seen_bclk = true;
+                vfs.boot_clock_ns = Some(r.u64()?);
             }
             other => {
                 return Err(EmuError::Backend(format!(

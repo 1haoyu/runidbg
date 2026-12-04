@@ -1723,6 +1723,12 @@ impl McpServer {
                 if let Some(v) = opt_bool_strict(args, "utf16")? {
                     opts.include_utf16 = v;
                 }
+                if let Some(v) = opt_bool_strict(args, "finalOnly")? {
+                    opts.final_only = v;
+                }
+                if let Some(v) = opt_bool_strict(args, "dedupAddr")? {
+                    opts.dedup_addr = v;
+                }
                 if let Some(s) = opt_str_strict(args, "filter")? {
                     if !s.trim().is_empty() {
                         opts.filter = Some(s.to_string());
@@ -2656,7 +2662,7 @@ fn tool_definitions() -> Value {
                     "idxPath": { "type": "string", "description": "Path to trace.idx file" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
                     "addr": { "description": "Target output memory address (integer or '0x...' hex string; mutually exclusive with reg)" },
-                    "len": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Output memory width in bytes (1..8 scalar return, 9..64 multi-output uint8_t *out buffer; default 4)" },
+                    "len": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Output memory width in bytes (1/2/4/8 scalar return; 3/5/6/7 and 9..64 exact-length uint8_t *out buffer; default 4)" },
                     "reg": { "type": "string", "description": "Target output register (e.g. 'x0', 'w0'; mutually exclusive with addr)" },
                     "atIdx": { "type": "integer", "minimum": 0, "description": "Observation instruction index (default last instruction)" },
                     "fromIdx": { "type": "integer", "minimum": 0, "description": "Optional slice lower bound index (inclusive) to isolate a single loop round or phase" },
@@ -2708,6 +2714,8 @@ fn tool_definitions() -> Value {
                     "onlyReads": { "type": "boolean" },
                     "includeHle": { "type": "boolean" },
                     "utf16": { "type": "boolean", "description": "Also scan UTF-16LE strings (default false)" },
+                    "finalOnly": { "type": "boolean", "description": "Only scan final memory state (plus pre-free heap buffers), skipping overwrite churn (default false)" },
+                    "dedupAddr": { "type": "boolean", "description": "Deduplicate overlapping writes by address, keeping only the latest state per memory range (default false)" },
                     "filter": { "type": "string", "description": "Case-insensitive substring filter" },
                     "sort": { "type": "string", "enum": ["seq", "hits", "len"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }

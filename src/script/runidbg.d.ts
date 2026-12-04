@@ -117,6 +117,10 @@ interface RegisteredNativeInfo {
   name: string;
   sig: string;
   fnPtr: number;
+  /** 命中的已加载 ELF 模块名（未命中模块时为 `null`） */
+  module: string | null;
+  /** 相对所属模块基址的偏移（`fnPtr - module.baseAddr`，未命中模块时为 `null`） */
+  offset: number | null;
 }
 
 interface UnhandledJniInfo {
@@ -1154,7 +1158,7 @@ interface TraceTaintReport {
 interface TraceDecompileOptions {
   /** 目标观测内存地址（与 `reg` 二选一） */
   addr?: number | bigint | string;
-  /** 目标内存宽度（1..=64 字节，1..=8 返回标量，9..=64 联合反编译为 `void fn(..., uint8_t *out)`；默认 4） */
+  /** 目标内存宽度（1..=64 字节；1/2/4/8 返回标量，3/5/6/7 与 9..=64 联合反编译为精确长度 `void fn(..., uint8_t *out)`；默认 4） */
   len?: number;
   /** 目标观测寄存器名（如 `"x0"`, `"w0"`；与 `addr` 二选一） */
   reg?: string;
@@ -1168,6 +1172,10 @@ interface TraceDecompileOptions {
   stopMem?: Array<{ addr: number | bigint | string; len?: number }>;
   /** 将整个 Trace 中从未被写过的只读内存（如 `.rodata` / VM 字节码）折叠为常量（默认 false） */
   foldRodata?: boolean;
+  /** 可选只读段 ELF 文件路径（支持 `"path"` 或 `"path@0xbase"`，单个或数组），供 `foldRodata` 折叠与自校验回填 */
+  elf?: string | string[];
+  /** 可选回退模块基址（与 `elf` 配合使用） */
+  base?: number | bigint | string;
   /** 最大扫描指令数（0 表示全部） */
   maxInsns?: number;
   /** 最大切片步数（默认 4096） */
@@ -1367,6 +1375,10 @@ interface TraceStringScanOptions {
   onlyReads?: boolean;
   includeHle?: boolean;
   utf16?: boolean;
+  /** 仅扫描最终内存态（及 `free()` 释放前堆块），过滤覆写中间态噪声 */
+  finalOnly?: boolean;
+  /** 按地址区间去重并吞并重叠旧态，每个地址仅保留最后一次写入态 */
+  dedupAddr?: boolean;
   filter?: string;
   sort?: "seq" | "hits" | "len";
   limit?: number;

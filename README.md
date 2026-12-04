@@ -7,7 +7,7 @@
 `Rust + unidbg + ... = runidbg`
 
 <p>
-  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.0-FF6B2C?style=flat-square" alt="Release v0.6.0" /></a>
+  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.1-FF6B2C?style=flat-square" alt="Release v0.6.1" /></a>
   <img src="https://img.shields.io/badge/Rust-2021-E6522C?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/Target-Android%20ARM64-34D399?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
@@ -18,7 +18,7 @@
   <a href="./README_EN.md">English</a> &nbsp;·&nbsp;
   <a href="./CHANGELOG.md">更新日志</a> &nbsp;·&nbsp;
   <a href="./docs/GUIDE.md">完整使用指南</a> &nbsp;·&nbsp;
-  <a href="./docs/SKILL.md">AI Agent Skill</a> &nbsp;·&nbsp;
+  <a href="./skills/runidbg/SKILL.md">AI Agent Skill</a> &nbsp;·&nbsp;
   <a href="https://github.com/tiwe0/runidbg/releases">预编译下载</a>
 </p>
 
@@ -87,7 +87,7 @@ runidbg-cli mcp        --cwd .                                                  
 
 ---
 
-## `runidbg-zygisk`：真机进程内 1:1 零拷贝混合 Trace (v0.6.0 · Unicorn + 可选 QBDI 双后端)
+## `runidbg-zygisk`：真机进程内 1:1 零拷贝混合 Trace (v0.6.1 · Unicorn + 可选 QBDI 双后端)
 
 面对强环境校验（Binder / Keystore / TEE / 设备指纹 / 深度 JNI 回调）难以离线补环境的 `.so`，`runidbg-zygisk` 将 `runidbg` 引擎直接带入真实 Android 进程：**目标 `.so` 及其同应用私有依赖在 Unicorn 2.1 中以 1:1 零拷贝方式精确录制指令与访存，而所有系统库（`libc` / `libart` / `JNIEnv`）与内核 `SVC #0` 透明逃逸至真机原生运行时**，彻底告别无休止补环境。
 
@@ -112,7 +112,7 @@ flowchart LR
 
 ### 真机 3 步快速上手
 
-1. **安装模块**：从 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 下载标准版 `runidbg-zygisk-v0.6.0.zip`（1.3 MB）或双后端 QBDI 版 `runidbg-zygisk-qbdi-v0.6.0.zip`（2.8 MB，支持全局或单 Hook 级别按 `"backend": "unicorn" | "qbdi"`、`"mode": "probe"` 探针模式与寄存器/内存/字符串触发过滤配置；或安装 NDK 后运行 `./scripts/build-zygisk.sh [--with-qbdi]` 自构建），在 Magisk / KernelSU / APatch 中刷入并重启。
+1. **安装模块**：从 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 下载标准版 `runidbg-zygisk-v0.6.1.zip`（1.3 MB）或双后端 QBDI 版 `runidbg-zygisk-qbdi-v0.6.1.zip`（2.8 MB，支持全局或单 Hook 级别按 `"backend": "unicorn" | "qbdi"`、`"mode": "probe"` 探针模式与寄存器/内存/字符串触发过滤配置；或安装 NDK 后运行 `./scripts/build-zygisk.sh [--with-qbdi]` 自构建），在 Magisk / KernelSU / APatch 中刷入并重启。
 2. **编写目标配置**（`/data/adb/runidbg/config.json`，仅 Root Companion 可读；`package_name` 为空时模块自动休眠；支持 `skip_hits` 跳过首调 C++ 静态初始化、`skip_reentrant: true` 防止同线程重入触发 `__cxa_guard_acquire` abort，以及 `start_paused: true` 启动后按键/命令随时开启或暂停录制）：
    ```json
    {
@@ -172,7 +172,7 @@ flowchart LR
 | 文档 | 内容 |
 | :--- | :--- |
 | [**完整使用指南**](./docs/GUIDE.md) | 多后端选型与签名、`runidbg-zygisk` 真机混合 Trace、QuickJS API 字典、`good64` 汇编与 Inline Hook、Trace / 污点 / 切片伪 C / Diff / VM、`.rtape` 时间旅行与 GDB RSP |
-| [**AI Agent Skill**](./docs/SKILL.md) | 面向 Claude / Cursor / Codex 的 41 个 MCP 工具参考与自动化逆向工作流 |
+| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | 面向 Antigravity / Claude / Cursor / Codex 的 `v0.6.1` 标准技能包（支持 `npx skills add tiwe0/runidbg`，含离线分析、VMP/密码学实战手册、Zygisk 真机录制与 41 个 MCP 工具） |
 | [**GitHub Releases**](https://github.com/tiwe0/runidbg/releases) | 全平台桌面预编译二进制、`runidbg-zygisk` 刷入包与 `SHA256SUMS.txt` |
 
 ---
